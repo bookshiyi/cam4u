@@ -32,6 +32,8 @@ pub struct Cam4uApp {
     focused: Option<PathBuf>,
     /// 参数设置视图对应的相机。
     settings: Option<PathBuf>,
+    /// 正在等待旧采集线程释放设备的相机。
+    pending_retries: BTreeSet<PathBuf>,
     /// 整个应用的资源占用采样。
     app_metrics: AppMetrics,
     /// 整个应用最近一次采样值。
@@ -52,6 +54,7 @@ impl Cam4uApp {
             enabled: BTreeSet::new(),
             focused: None,
             settings: None,
+            pending_retries: BTreeSet::new(),
             app_metrics: AppMetrics::new(),
             summary: MetricsPoint::default(),
             summary_history: VecDeque::with_capacity(SUMMARY_HISTORY_LEN),
@@ -203,6 +206,12 @@ impl Cam4uApp {
             self.reaper.reap(session);
         }
 
+        self.pending_retries.remove(device);
+        self.remove_camera_tile(device, cx);
+    }
+
+    /// 移除相机磁贴并清理相关的聚焦/设置视图，不处理采集会话。
+    fn remove_camera_tile(&mut self, device: &Path, cx: &mut Context<Self>) {
         if let Some(index) = self
             .cameras
             .iter()
@@ -276,6 +285,7 @@ impl Cam4uApp {
                 self.enabled.contains(*device)
                     && !self.sessions.contains_key(*device)
                     && !self.cameras.iter().any(|tile| tile.info.device == **device)
+                    && !self.pending_retries.contains(*device)
             })
             .map(|(_, info)| info.clone())
             .collect();
@@ -476,10 +486,36 @@ impl Cam4uApp {
             return;
         };
 
-        self.remove_camera(device, cx);
-        self.start_camera(info, cx);
-        self.sort_cameras();
-        cx.notify();
+        // 先移除磁贴，但不要立刻重开设备：旧采集线程可能仍持有句柄，
+        // 必须等 reaper 完成 Drop（关闭设备）后再启动新会话，否则会 EBUSY。
+        let session = self.sessions.remove(device);
+        self.remove_camera_tile(device, cx);
+        self.pending_retries.insert(device.to_path_buf());
+
+        let done = session.map(|session| self.reaper.reap_and_signal(session));
+        let retry_device = device.to_path_buf();
+        cx.spawn(async move |this, cx| {
+            if let Some(done) = done {
+                let _ = done.recv().await;
+            }
+
+            let _ = this.update(cx, |app, cx| {
+                app.pending_retries.remove(&retry_device);
+                let can_start = app.enabled.contains(&retry_device)
+                    && app.discovered.contains_key(&retry_device)
+                    && !app.sessions.contains_key(&retry_device)
+                    && !app
+                        .cameras
+                        .iter()
+                        .any(|tile| tile.info.device == retry_device);
+                if can_start {
+                    app.start_camera(info, cx);
+                    app.sort_cameras();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// 重启所有处于 Error 状态的已启用相机（例如带宽释放后）。
@@ -580,6 +616,11 @@ fn write_snapshot(tile: &CameraTile) -> Result<std::path::PathBuf, String> {
     let pixels = image.as_bytes(0).ok_or("no frame available yet")?;
 
     let path = snapshot_path(tile.info.index);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("create snapshot directory: {error}"))?;
+    }
+
     image::save_buffer_with_format(
         &path,
         pixels,
