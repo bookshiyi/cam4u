@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
 
+# 同一分支/PR 只保留最新一次运行，取消已被新提交取代的任务。
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -24,18 +29,24 @@ jobs:
           components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # 失败时也保存依赖缓存，重试/修复后可直接复用。
+          cache-on-failure: true
+          # PR 只复用 main 的缓存，避免每个 PR 都写入独立的大缓存、挤占配额。
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang libclang-dev pkg-config \
-            libxkbcommon-dev libxkbcommon-x11-dev \
-            libwayland-dev libvulkan-dev \
-            libfontconfig1-dev libfreetype-dev \
-            libx11-dev libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev \
+        uses: awalsh128/cache-apt-pkgs-action@v2
+        with:
+          packages: >-
+            clang libclang-dev pkg-config
+            libxkbcommon-dev libxkbcommon-x11-dev
+            libwayland-dev libvulkan-dev
+            libfontconfig1-dev libfreetype-dev
+            libx11-dev libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev
             libssl-dev
+          version: 1.0
 
       - name: Format
         if: runner.os == 'Linux'
