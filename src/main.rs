@@ -1,7 +1,3 @@
-// 非 Linux 平台的采集后端尚未实现，录像 / 会话 / 视觉相关类型暂时不会被构造，
-// 统一允许 dead_code，避免 macOS / Windows 构建产生无用警告。
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
-
 mod app;
 mod camera;
 mod ui;
@@ -14,6 +10,9 @@ use crate::app::Cam4uApp;
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
+    // macOS 首次运行会请求相机权限；其他平台为空操作。
+    nokhwa::nokhwa_initialize(|granted| log::info!("camera permission granted: {granted}"));
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)

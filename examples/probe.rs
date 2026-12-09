@@ -1,59 +1,63 @@
-//! V4L2 采集诊断工具（仅 Linux）。
+//! 相机采集诊断工具。
 //!
-//! 用法：cargo run --example probe -- [/dev/video2]
+//! 用法：cargo run --example probe
 
-#[cfg(target_os = "linux")]
-fn main() -> anyhow::Result<()> {
-    use v4l::Format;
-    use v4l::buffer::Type;
-    use v4l::io::mmap::Stream as MmapStream;
-    use v4l::io::traits::CaptureStream;
-    use v4l::prelude::Device;
-    use v4l::video::Capture;
-    use v4l::video::capture::Parameters;
+use anyhow::{Context as _, Result, anyhow};
+use nokhwa::pixel_format::RgbAFormat;
+use nokhwa::utils::{ApiBackend, CameraFormat, RequestedFormat, RequestedFormatType, Resolution};
+use nokhwa::{Camera, nokhwa_initialize, query};
 
-    let path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "/dev/video2".to_string());
-    let device = Device::with_path(&path)?;
-    println!("caps: {:?}", device.query_caps()?);
+fn main() -> Result<()> {
+    nokhwa_initialize(|granted| println!("camera permission granted: {granted}"));
 
-    for format in device.enum_formats()? {
-        println!("format: {:?}", format);
+    let mut cameras = query(ApiBackend::Auto)?;
+    cameras.sort_by_key(|camera| camera.index().as_index().unwrap_or(u32::MAX));
+
+    if cameras.is_empty() {
+        println!("no cameras found");
+        return Ok(());
     }
 
-    let requested = Format::new(1280, 720, v4l::FourCC::new(b"MJPG"));
-    let actual = device.set_format(&requested)?;
-    println!("actual: {actual:?}");
+    for camera in &cameras {
+        println!(
+            "camera {:?}: {} ({}) misc={}",
+            camera.index(),
+            camera.human_name(),
+            camera.description(),
+            camera.misc()
+        );
+    }
 
-    let params = device.set_params(&Parameters::with_fps(30));
-    println!("set_params: {params:?}");
-    println!("params now: {:?}", device.params());
+    for info in &cameras {
+        let requested =
+            RequestedFormat::new::<RgbAFormat>(RequestedFormatType::Closest(CameraFormat::new(
+                Resolution::new(1280, 720),
+                nokhwa::utils::FrameFormat::MJPEG,
+                30,
+            )));
 
-    let mut stream = MmapStream::with_buffers(&device, Type::VideoCapture, 4)?;
-    stream.set_timeout(std::time::Duration::from_millis(500));
+        let Ok(mut camera) = Camera::new(info.index().clone(), requested) else {
+            continue;
+        };
 
-    for index in 0..3 {
-        match stream.next() {
-            Ok((buffer, metadata)) => {
-                println!(
-                    "frame {index}: {} bytes, bytesused={}, seq={}",
-                    buffer.len(),
-                    metadata.bytesused,
-                    metadata.sequence
-                );
-            }
-            Err(error) => {
-                println!("frame {index} error: {error:?}");
-                break;
-            }
+        println!("using {:?}: {:?}", info.index(), camera.camera_format());
+        camera.open_stream().context("open stream")?;
+
+        for index in 0..3 {
+            let buffer = camera.frame().context("read frame")?;
+            let image = buffer
+                .decode_image::<RgbAFormat>()
+                .map_err(|error| anyhow!("decode frame: {error}"))?;
+            println!(
+                "frame {index}: {:?}, {:?}, {} bytes",
+                buffer.resolution(),
+                buffer.source_frame_format(),
+                image.len()
+            );
         }
+
+        return Ok(());
     }
 
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn main() {
-    eprintln!("probe example is only supported on Linux");
+    Err(anyhow!("no camera could be opened"))
 }

@@ -1,111 +1,125 @@
-//! 单个相机的采集线程：打开设备、协商格式、循环取帧并解码。
+//! 单个相机的采集线程：nokhwa 取帧、解码、发布和录像。
 
+use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver as CommandReceiver;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use anyhow::{Context as _, Result, bail};
-use libc::POLLIN;
-use v4l::Format;
-use v4l::buffer::Type;
-use v4l::io::mmap::Stream as MmapStream;
-use v4l::io::traits::CaptureStream;
-use v4l::prelude::Device;
-use v4l::video::Capture;
-use v4l::video::capture::Parameters;
+use anyhow::{Context as _, Result, anyhow};
+use nokhwa::pixel_format::RgbAFormat;
+use nokhwa::utils::{
+    CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType, Resolution,
+};
+use nokhwa::{Buffer, Camera};
 
 use super::decode;
-use super::format::{self, CaptureLimits};
-use super::recording::{FfmpegRecorder, RecordingCommand, RecordingState};
+use super::recording::{FfmpegRecorder, RecordingState};
 use super::session::FramePublisher;
-use super::{CameraInfo, CameraStatus, Frame, PixelFormat, StreamInfo};
+use super::{
+    CameraCapabilities, CameraCommand, CameraInfo, CameraStatus, ControlInfo, Frame, StreamInfo,
+};
 
-/// 等待首帧的时间；首帧超时说明设备状态异常，直接报错交给 UI 重试。
-const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
-/// 正常运行时每次 poll 的等待时间，用于定期检查停止标志。
-const IDLE_POLL_MS: i32 = 100;
-const BUFFER_COUNT: u32 = 4;
+const PREFERRED_WIDTH: u32 = 1280;
+const PREFERRED_HEIGHT: u32 = 720;
+const PREFERRED_FPS: u32 = 30;
 
 pub(super) fn run(
     info: CameraInfo,
     publisher: FramePublisher,
     stop: Arc<AtomicBool>,
-    recording_rx: CommandReceiver<RecordingCommand>,
+    recording_rx: CommandReceiver<CameraCommand>,
 ) {
-    if let Err(error) = capture_loop(&info, &publisher, &stop, recording_rx) {
-        // 主动停止（Drop）时不要把错误状态发给已经离开的 UI。
-        if !stop.load(Ordering::Relaxed) {
-            log::error!("camera {}: {error:#}", info.device.display());
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        capture_loop(&info, &publisher, &stop, recording_rx)
+    }));
+
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) if !stop.load(Ordering::Relaxed) => {
+            log::error!("camera {}: {error:#}", info.name);
             publisher.set_status(CameraStatus::Error(format!("{error:#}")));
         }
+        Ok(Err(_)) => {}
+        Err(_) if !stop.load(Ordering::Relaxed) => {
+            log::error!("camera {}: capture thread panicked", info.name);
+            publisher.set_status(CameraStatus::Error(
+                "camera capture thread panicked".to_string(),
+            ));
+        }
+        Err(_) => {}
     }
+}
+
+fn open_camera(index: &CameraIndex) -> Result<Camera> {
+    let mut last_error = None;
+    for format in [
+        FrameFormat::MJPEG,
+        FrameFormat::YUYV,
+        FrameFormat::NV12,
+        FrameFormat::GRAY,
+        FrameFormat::RAWRGB,
+        FrameFormat::RAWBGR,
+    ] {
+        let requested =
+            RequestedFormat::new::<RgbAFormat>(RequestedFormatType::Closest(CameraFormat::new(
+                Resolution::new(PREFERRED_WIDTH, PREFERRED_HEIGHT),
+                format,
+                PREFERRED_FPS,
+            )));
+
+        match Camera::new(index.clone(), requested) {
+            Ok(camera) => return Ok(camera),
+            Err(error) => last_error = Some(error),
+        }
+    }
+
+    Err(anyhow!(
+        "no supported camera format: {}",
+        last_error
+            .map(|error| error.to_string())
+            .unwrap_or_else(|| "unknown error".to_string())
+    ))
 }
 
 fn capture_loop(
     info: &CameraInfo,
     publisher: &FramePublisher,
     stop: &AtomicBool,
-    recording_rx: CommandReceiver<RecordingCommand>,
+    recording_rx: CommandReceiver<CameraCommand>,
 ) -> Result<()> {
-    let device = Device::with_path(&info.device)
-        .with_context(|| format!("open {}", info.device.display()))?;
+    let mut camera =
+        open_camera(&info.nokhwa_index).with_context(|| format!("open camera {}", info.name))?;
 
-    let negotiated = format::negotiate(&device, &CaptureLimits::default())
-        .with_context(|| format!("negotiate format for {}", info.device.display()))?;
+    let initial_format = camera.camera_format();
+    let mut source_format = initial_format.format();
+    let mut width = initial_format.resolution().width_x;
+    let mut height = initial_format.resolution().height_y;
+    let mut actual_fps = initial_format.frame_rate() as f32;
 
-    let requested = Format::new(
-        negotiated.width,
-        negotiated.height,
-        negotiated.format.fourcc(),
-    );
-    let actual = device
-        .set_format(&requested)
-        .with_context(|| "apply capture format")?;
-    let format = PixelFormat::from_fourcc(actual.fourcc).ok_or_else(|| {
-        anyhow::anyhow!("driver selected unsupported pixel format {}", actual.fourcc)
-    })?;
-
-    // 尽量把帧率设置到协商值；部分驱动不支持该 ioctl，失败时沿用驱动默认值。
-    let requested_fps = negotiated.fps.round().clamp(1.0, 240.0) as u32;
-    if device
-        .set_params(&Parameters::with_fps(requested_fps))
-        .is_err()
-    {
-        log::debug!(
-            "camera {}: driver does not support setting frame interval",
-            info.device.display()
-        );
-    }
-
-    let actual_fps = device
-        .params()
-        .ok()
-        .map(|params| fraction_to_fps(params.interval))
-        .filter(|fps| fps.is_finite() && *fps > 0.0)
-        .unwrap_or(negotiated.fps);
-
-    let mut stream = MmapStream::with_buffers(&device, Type::VideoCapture, BUFFER_COUNT)
-        .with_context(|| "start V4L2 mmap stream")?;
-    stream.set_timeout(FIRST_FRAME_TIMEOUT);
-    let handle = device.handle();
+    camera
+        .open_stream()
+        .with_context(|| format!("open camera stream {}", info.name))?;
 
     log::info!(
         "camera {} streaming {}x{} {} @ {:.0} fps",
-        info.device.display(),
-        actual.width,
-        actual.height,
-        format.as_str(),
+        info.name,
+        width,
+        height,
+        source_format,
         actual_fps
     );
     publisher.set_status(CameraStatus::Streaming(StreamInfo {
-        width: actual.width,
-        height: actual.height,
-        format,
+        width,
+        height,
+        format: source_format.to_string(),
     }));
 
+    let mut capabilities = Arc::new(read_capabilities(&mut camera));
+    publisher.set_capabilities(Arc::clone(&capabilities));
+
     let mut fps_meter = FpsMeter::default();
-    let mut first_frame = true;
     let mut frame_count = 0u64;
     let mut recorder: Option<FfmpegRecorder> = None;
 
@@ -116,24 +130,20 @@ fn capture_loop(
 
         while let Ok(command) = recording_rx.try_recv() {
             match command {
-                RecordingCommand::Start(path) => {
+                CameraCommand::StartRecording(path) => {
                     if let Some(mut previous) = recorder.take() {
                         let _ = previous.finalize();
                     }
 
                     match FfmpegRecorder::create(
                         &path,
-                        format,
-                        actual.width,
-                        actual.height,
+                        source_format == FrameFormat::MJPEG,
+                        width,
+                        height,
                         actual_fps,
                     ) {
                         Ok(created) => {
-                            log::info!(
-                                "camera {}: recording to {}",
-                                info.device.display(),
-                                path.display()
-                            );
+                            log::info!("camera {}: recording to {}", info.name, path.display());
                             recorder = Some(created);
                             publisher.set_recording(RecordingState::Recording {
                                 path,
@@ -143,7 +153,7 @@ fn capture_loop(
                         Err(error) => {
                             log::error!(
                                 "camera {}: failed to start recording {}: {error}",
-                                info.device.display(),
+                                info.name,
                                 path.display()
                             );
                             publisher.set_recording(RecordingState::Error(format!(
@@ -152,15 +162,16 @@ fn capture_loop(
                         }
                     }
                 }
-                RecordingCommand::Stop => {
+                CameraCommand::StopRecording => {
                     if let Some(mut active) = recorder.take() {
                         match active.finalize() {
                             Ok(summary) => {
                                 log::info!(
-                                    "camera {}: recording saved to {} ({} frames, {:.1}s, {:.1} MB)",
-                                    info.device.display(),
+                                    "camera {}: recording saved to {} ({} frames, {} dropped, {:.1}s, {:.1} MB)",
+                                    info.name,
                                     summary.path.display(),
                                     summary.frames,
+                                    summary.dropped,
                                     summary.duration.as_secs_f32(),
                                     summary.bytes as f64 / 1_048_576.0
                                 );
@@ -169,7 +180,7 @@ fn capture_loop(
                             Err(error) => {
                                 log::error!(
                                     "camera {}: failed to finalize recording: {error}",
-                                    info.device.display()
+                                    info.name
                                 );
                                 publisher.set_recording(RecordingState::Error(format!(
                                     "failed to finalize recording: {error}"
@@ -180,100 +191,213 @@ fn capture_loop(
                         publisher.set_recording(RecordingState::Idle);
                     }
                 }
-            }
-        }
-
-        // v4l 的 `next()` 内部会先入队上一次的 buffer 再阻塞等待新帧。
-        // 如果它等到超时，内部索引状态会停在“已入队”的 buffer 上，
-        // 再次调用就会重复入队并得到 EINVAL。因此这里自己先 poll 可读，
-        // 保证 `next()` 不会在其内部超时；同时用短 poll 维持停止响应。
-        if !first_frame {
-            match handle.poll(POLLIN, IDLE_POLL_MS) {
-                Ok(0) => continue,
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error).context("poll camera"),
-            }
-        }
-
-        match stream.next() {
-            Ok((buffer, metadata)) => {
-                first_frame = false;
-                let used = (metadata.bytesused as usize).min(buffer.len());
-                if used == 0 {
-                    continue;
-                }
-
-                match decode::decode(
-                    &buffer[..used],
-                    format,
-                    actual.width,
-                    actual.height,
-                    actual.stride,
-                ) {
-                    Ok(decoded) => {
-                        frame_count += 1;
-
-                        if let Some(active) = recorder.as_mut()
-                            && let Err(error) = active.push_frame(&buffer[..used], &decoded.pixels)
-                        {
-                            log::error!(
-                                "camera {}: recording failed: {error:#}",
-                                info.device.display()
-                            );
-                            publisher.set_recording(RecordingState::Error(format!(
-                                "recording failed: {error:#}"
-                            )));
-                            recorder = None;
-                        }
-
-                        let mut frame = Frame {
-                            width: decoded.width,
-                            height: decoded.height,
-                            pixels: decoded.pixels,
-                            capture_fps: fps_meter.tick(),
-                            detections: Vec::new(),
-                        };
-                        // 未来的 ROI / 条码分析阶段；当前返回空结果。
-                        frame.detections = crate::vision::analyze(&frame);
-
-                        if frame_count == 1 || frame_count.is_multiple_of(60) {
-                            log::debug!(
-                                "camera {}: published frame #{frame_count} ({}x{}, {:.1} fps)",
-                                info.device.display(),
-                                frame.width,
-                                frame.height,
-                                frame.capture_fps
-                            );
-                        }
-
-                        publisher.publish(frame);
+                CameraCommand::SetFormat(requested) => {
+                    if let Some(mut active) = recorder.take() {
+                        let _ = active.finalize();
+                        publisher.set_recording(RecordingState::Idle);
                     }
-                    Err(error) => {
+
+                    let previous_format = camera.camera_format();
+                    if let Err(error) = camera.stop_stream() {
                         log::warn!(
-                            "camera {}: dropping undecodable frame: {error:#}",
-                            info.device.display()
+                            "camera {}: failed to stop stream before format change: {error}",
+                            info.name
                         );
                     }
+
+                    let formats = [requested.format()];
+                    let request = RequestedFormat::with_formats(
+                        RequestedFormatType::Exact(requested),
+                        &formats,
+                    );
+
+                    match camera.set_camera_requset(request) {
+                        Ok(updated) => match camera.open_stream() {
+                            Ok(()) => {
+                                source_format = updated.format();
+                                width = updated.resolution().width_x;
+                                height = updated.resolution().height_y;
+                                actual_fps = updated.frame_rate() as f32;
+
+                                log::info!(
+                                    "camera {} streaming {}x{} {} @ {:.0} fps",
+                                    info.name,
+                                    width,
+                                    height,
+                                    source_format,
+                                    actual_fps
+                                );
+                                publisher.set_status(CameraStatus::Streaming(StreamInfo {
+                                    width,
+                                    height,
+                                    format: source_format.to_string(),
+                                }));
+                                capabilities = Arc::new(read_capabilities(&mut camera));
+                                publisher.set_capabilities(Arc::clone(&capabilities));
+                            }
+                            Err(error) => {
+                                return Err(anyhow!("reopen stream after format change: {error}"));
+                            }
+                        },
+                        Err(error) => {
+                            log::error!(
+                                "camera {}: failed to set format {requested}: {error}",
+                                info.name
+                            );
+                            if let Err(reopen_error) = camera.open_stream() {
+                                return Err(anyhow!(
+                                    "restore stream after failed format change ({previous_format}): {reopen_error}"
+                                ));
+                            }
+                        }
+                    }
                 }
-            }
-            Err(error) => {
-                // 首帧或运行中出错都不再继续复用同一个 stream，避免 V4L2
-                // buffer 状态不一致；会话会进入 Error，用户可重试。
-                if first_frame {
-                    bail!("timed out or failed while waiting for the first frame: {error}");
+                CameraCommand::SetControl { id, value } => {
+                    if let Err(error) = camera.set_camera_control(id, value) {
+                        log::error!(
+                            "camera {}: failed to set control {id:?}: {error}",
+                            info.name
+                        );
+                    }
+
+                    if let Ok(control) = camera.camera_control(id)
+                        && let Some(info) = ControlInfo::from_control(&control)
+                    {
+                        let active = Arc::make_mut(&mut capabilities);
+                        if let Some(existing) =
+                            active.controls.iter_mut().find(|item| item.id == id)
+                        {
+                            *existing = info;
+                        }
+                        publisher.set_capabilities(Arc::clone(&capabilities));
+                    }
                 }
-                return Err(error).context("read frame from device");
             }
         }
+
+        let buffer = match camera.frame() {
+            Ok(buffer) => buffer,
+            Err(error) => {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                return Err(anyhow!("read frame: {error}"));
+            }
+        };
+
+        let resolution = buffer.resolution();
+        let frame_format = buffer.source_frame_format();
+        let mjpeg =
+            (frame_format == FrameFormat::MJPEG).then(|| decode::mjpeg_payload(buffer.buffer()));
+        let decoded = match frame_format {
+            FrameFormat::MJPEG => decode::decode_mjpeg(buffer.buffer())?,
+            FrameFormat::YUYV => {
+                decode::decode_yuyv(buffer.buffer(), resolution.width_x, resolution.height_y)?
+            }
+            _ => {
+                let data = buffer.buffer();
+                let needed = expected_frame_size(frame_format, resolution)
+                    .map_or(data.len(), |expected| expected.min(data.len()));
+                let normalized = Buffer::new(resolution, &data[..needed], frame_format);
+                let image = normalized
+                    .decode_image::<RgbAFormat>()
+                    .map_err(|error| anyhow!("decode {frame_format}: {error}"))?;
+                let (width, height) = image.dimensions();
+                decode::DecodedFrame {
+                    width,
+                    height,
+                    pixels: image.into_raw(),
+                }
+            }
+        };
+
+        if let Some(active) = recorder.as_mut()
+            && let Err(error) = active.push_frame(mjpeg.unwrap_or(buffer.buffer()), &decoded.pixels)
+        {
+            log::error!("camera {}: recording failed: {error:#}", info.name);
+            publisher.set_recording(RecordingState::Error(format!("recording failed: {error}")));
+            recorder = None;
+        }
+
+        frame_count += 1;
+        let mut frame = Frame {
+            width: decoded.width,
+            height: decoded.height,
+            pixels: decoded.pixels,
+            capture_fps: fps_meter.tick(),
+            detections: Vec::new(),
+        };
+        frame.detections = crate::vision::analyze(&frame);
+
+        if frame_count == 1 || frame_count.is_multiple_of(60) {
+            log::debug!(
+                "camera {}: published frame #{frame_count} ({}x{}, {:.1} fps)",
+                info.name,
+                frame.width,
+                frame.height,
+                frame.capture_fps
+            );
+        }
+
+        publisher.publish(frame);
     }
 }
 
-fn fraction_to_fps(fraction: v4l::fraction::Fraction) -> f32 {
-    if fraction.numerator == 0 {
-        return 0.0;
+fn read_capabilities(camera: &mut Camera) -> CameraCapabilities {
+    let current = camera.camera_format();
+
+    let mut best: BTreeMap<(u32, u32, String), CameraFormat> = BTreeMap::new();
+    if let Ok(formats) = camera.compatible_camera_formats() {
+        for candidate in formats {
+            let key = (
+                candidate.resolution().width_x,
+                candidate.resolution().height_y,
+                candidate.format().to_string(),
+            );
+            match best.get(&key) {
+                Some(existing) if existing.frame_rate() >= candidate.frame_rate() => {}
+                _ => {
+                    best.insert(key, candidate);
+                }
+            }
+        }
     }
-    fraction.denominator as f32 / fraction.numerator as f32
+
+    let mut formats: Vec<CameraFormat> = best.into_values().collect();
+    formats.sort_by_key(|candidate| {
+        (
+            candidate.resolution().width_x * candidate.resolution().height_y,
+            candidate.format().to_string(),
+            candidate.frame_rate(),
+        )
+    });
+
+    let mut controls = Vec::new();
+    if let Ok(ids) = camera.supported_camera_controls() {
+        for id in ids {
+            if let Ok(control) = camera.camera_control(id)
+                && let Some(info) = ControlInfo::from_control(&control)
+            {
+                controls.push(info);
+            }
+        }
+    }
+
+    CameraCapabilities {
+        current,
+        formats,
+        controls,
+    }
+}
+
+fn expected_frame_size(format: FrameFormat, resolution: Resolution) -> Option<usize> {
+    let pixels = resolution.width_x as usize * resolution.height_y as usize;
+    match format {
+        FrameFormat::NV12 => Some(pixels * 3 / 2),
+        FrameFormat::GRAY => Some(pixels),
+        FrameFormat::RAWRGB | FrameFormat::RAWBGR => Some(pixels * 3),
+        FrameFormat::MJPEG | FrameFormat::YUYV => None,
+    }
 }
 
 /// 平滑帧率统计，避免 UI 上的数字频繁跳动。

@@ -1,7 +1,10 @@
 //! 应用 UI：顶栏、相机网格与空状态。
 
+pub mod camera_settings;
 pub mod camera_tile;
 pub mod theme;
+
+pub use camera_settings::settings_view;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -139,15 +142,10 @@ pub fn empty_state(has_discovered: bool) -> AnyElement {
             "No cameras selected",
             "Enable at least one camera from the selector above.",
         )
-    } else if crate::camera::CAPTURE_SUPPORTED {
-        (
-            "No cameras found",
-            "Connect a UVC camera. Devices are detected automatically.",
-        )
     } else {
         (
             "No cameras found",
-            "The UI and recording layers are ready. Camera capture on this platform is not implemented yet.",
+            "Connect a camera. Devices are detected automatically.",
         )
     };
 

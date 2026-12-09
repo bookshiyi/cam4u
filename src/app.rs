@@ -9,20 +9,24 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::{Context, IntoElement, Render, Window, div, prelude::*, px};
 
 use crate::camera::{
-    CameraInfo, CameraSnapshot, CaptureSession, list_cameras, recording_path, snapshot_path,
+    CameraInfo, CameraSnapshot, CaptureSession, SessionReaper, list_cameras, recording_path,
+    snapshot_path,
 };
 use crate::ui::{self, camera_tile::CameraTile, theme};
 
 pub struct Cam4uApp {
     cameras: Vec<CameraTile>,
-    /// 会话必须由应用持有；Drop 时会等待采集线程退出并关闭设备。
+    /// 会话必须由应用持有；Drop 时移交给 reaper，避免阻塞 UI。
     sessions: BTreeMap<PathBuf, CaptureSession>,
+    reaper: SessionReaper,
     /// 当前插着的全部相机（包括被用户关闭的）。
     discovered: BTreeMap<PathBuf, CameraInfo>,
     /// 用户选择要显示的相机。
     enabled: BTreeSet<PathBuf>,
     /// 单相机聚焦视图。
     focused: Option<PathBuf>,
+    /// 参数设置视图对应的相机。
+    settings: Option<PathBuf>,
 }
 
 impl Cam4uApp {
@@ -30,12 +34,24 @@ impl Cam4uApp {
         let mut app = Self {
             cameras: Vec::new(),
             sessions: BTreeMap::new(),
+            reaper: SessionReaper::new(),
             discovered: BTreeMap::new(),
             enabled: BTreeSet::new(),
             focused: None,
+            settings: None,
         };
 
-        app.apply_scan(list_cameras(), true, cx);
+        app.apply_scan(
+            match list_cameras() {
+                Ok(infos) => infos,
+                Err(error) => {
+                    log::warn!("camera enumeration failed: {error:#}");
+                    Vec::new()
+                }
+            },
+            true,
+            cx,
+        );
 
         // 定时检查热插拔/异常相机；只有设备集合或状态变化时才重建。
         cx.spawn(async move |this, cx| {
@@ -99,8 +115,10 @@ impl Cam4uApp {
     }
 
     fn remove_camera(&mut self, device: &Path, cx: &mut Context<Self>) {
-        // 先等待采集线程退出，确保设备节点已关闭。
-        self.sessions.remove(device);
+        // 会话的 join 可能等待驱动返回，交给后台 reaper，避免冻结 UI。
+        if let Some(session) = self.sessions.remove(device) {
+            self.reaper.reap(session);
+        }
 
         if let Some(index) = self
             .cameras
@@ -113,6 +131,9 @@ impl Cam4uApp {
 
         if self.focused.as_deref() == Some(device) {
             self.focused = None;
+        }
+        if self.settings.as_deref() == Some(device) {
+            self.settings = None;
         }
     }
 
@@ -178,9 +199,53 @@ impl Cam4uApp {
     }
 
     pub(crate) fn show_grid(&mut self, cx: &mut Context<Self>) {
-        if self.focused.take().is_some() {
+        let had_focus = self.focused.take().is_some();
+        let had_settings = self.settings.take().is_some();
+        if had_focus || had_settings {
             cx.notify();
         }
+    }
+
+    pub(crate) fn open_settings(&mut self, device: &Path, cx: &mut Context<Self>) {
+        self.focused = None;
+        self.settings = Some(device.to_path_buf());
+        cx.notify();
+    }
+
+    pub(crate) fn close_settings(&mut self, cx: &mut Context<Self>) {
+        if self.settings.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_camera_format(
+        &mut self,
+        device: &Path,
+        format: nokhwa::utils::CameraFormat,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(session) = self.sessions.get(device) {
+            session.set_format(format);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_camera_control(
+        &mut self,
+        device: &Path,
+        id: nokhwa::utils::KnownCameraControl,
+        value: nokhwa::utils::ControlValueSetter,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(session) = self.sessions.get(device) {
+            session.set_control(id, value);
+        }
+        cx.notify();
+    }
+
+    fn settings_tile(&self) -> Option<&CameraTile> {
+        let device = self.settings.as_deref()?;
+        self.cameras.iter().find(|tile| tile.info.device == device)
     }
 
     fn focused_tile(&self) -> Option<&CameraTile> {
@@ -350,7 +415,13 @@ impl Cam4uApp {
     /// 自动扫描不会移除仍在出流的相机，避免一次枚举抖动导致预览被中断；
     /// 相机真正掉线后采集线程会进入 Error，下一轮扫描再清理。
     fn auto_refresh(&mut self, cx: &mut Context<Self>) {
-        let infos = list_cameras();
+        let infos = match list_cameras() {
+            Ok(infos) => infos,
+            Err(error) => {
+                log::warn!("camera enumeration failed; keeping current state: {error:#}");
+                return;
+            }
+        };
         let discovered: BTreeSet<PathBuf> = infos.iter().map(|info| info.device.clone()).collect();
         let known: BTreeSet<PathBuf> = self.discovered.keys().cloned().collect();
 
@@ -415,6 +486,15 @@ impl Cam4uApp {
     }
 }
 
+impl Drop for Cam4uApp {
+    fn drop(&mut self) {
+        let sessions = std::mem::take(&mut self.sessions);
+        for (_, session) in sessions {
+            self.reaper.reap(session);
+        }
+    }
+}
+
 fn write_snapshot(tile: &CameraTile) -> Result<std::path::PathBuf, String> {
     let image = tile.image().ok_or("no frame available yet")?;
     let size = image.size(0);
@@ -439,7 +519,9 @@ fn write_snapshot(tile: &CameraTile) -> Result<std::path::PathBuf, String> {
 impl Render for Cam4uApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focused.is_some();
-        let body = if let Some(tile) = self.focused_tile() {
+        let body = if let Some(tile) = self.settings_tile() {
+            ui::settings_view(tile, cx)
+        } else if let Some(tile) = self.focused_tile() {
             div().size_full().child(tile.render(cx)).into_any_element()
         } else if self.cameras.is_empty() {
             ui::empty_state(!self.discovered.is_empty())
@@ -465,7 +547,7 @@ impl Render for Cam4uApp {
                         .filter(|tile| tile.is_recording())
                         .count(),
                     has_frames: self.cameras.iter().any(|tile| tile.has_image()),
-                    focused,
+                    focused: focused || self.settings.is_some(),
                 },
                 cx,
             ))
