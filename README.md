@@ -161,5 +161,4 @@ vision/
 - 相机控制项由 nokhwa/驱动决定；未暴露的曝光、对焦等参数无法调节。
 - macOS 需要相机权限和正确的应用打包配置；Windows/macOS 的采集实机验证待 CI/用户机器确认。
 - 每帧在 CPU 上解码；相机数量很多或分辨率很高时可考虑 GPU 解码/上传。
-- `gpui_http_client → zed-async-tar → xattr 0.2.3` 需要 `libc::ENOATTR`，
-  因此 Linux 下把 `libc` 固定在 `0.2.186`；上游修复后可移除。
+- Windows/macOS 的采集仍需在对应机器上验证权限和打包配置。

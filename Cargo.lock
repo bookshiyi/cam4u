@@ -901,7 +901,6 @@ dependencies = [
  "env_logger",
  "gpui-kit",
  "image",
- "libc",
  "log",
  "nokhwa",
  "v4l",
