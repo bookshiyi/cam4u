@@ -77,15 +77,19 @@ pub fn metric_card(
                 .gap_2()
                 .child(
                     div()
+                        .min_w_0()
                         .text_xs()
                         .text_color(theme::muted())
+                        .truncate()
                         .child(SharedString::from(title.to_string())),
                 )
                 .child(
                     div()
+                        .flex_none()
                         .text_xs()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(color)
+                        .truncate()
                         .child(SharedString::from(value)),
                 ),
         )

@@ -36,7 +36,7 @@ macOS / Windows 目前由 `camera/pipeline_unsupported.rs` 提供可编译的占
 - 响应式网格布局（1 / 2 / 3 列）
 - 点击画面进入单相机聚焦视图，`Grid` 返回网格
 - 实时帧率、分辨率、像素格式状态展示
-- 每相机 CPU / GPU / 内存占用统计：`Stats` 展开最近一分钟 FPS / CPU / GPU / RAM 曲线（基于 gpui-kit 的 `LineChart`）
+- 每相机 CPU / GPU / 内存占用统计：默认显示最近一分钟 FPS / CPU / GPU / RAM 历史曲线（基于 gpui-kit 的 `LineChart`），`Stats` 按钮可收起/展开
   - CPU：采集线程的 `/proc/self/task/<tid>/stat` 差值
   - GPU：通过 `sysinfo` 的 `gpu` feature 读取进程 GPU 占用（Linux 走 DRM fdinfo，Windows 走 GPU Engine 计数器），再按「分辨率 × 帧率」分摊到各相机（单相机数值为估算）
   - RAM：按采集线程归属的 Rust 堆内存（`tracking-allocator` 分配组；不含内核 mmap 缓冲、GPU 纹理和 ffmpeg 子进程）

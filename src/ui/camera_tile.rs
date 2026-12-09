@@ -57,7 +57,8 @@ impl CameraTile {
             gpu_percent: 0.0,
             gpu_available: false,
             memory_bytes: 0,
-            show_metrics: false,
+            // 默认展开每个相机的历史曲线；空间紧张时可以点 Stats 收起。
+            show_metrics: true,
         }
     }
 
@@ -287,7 +288,7 @@ impl CameraTile {
         }
 
         let gpu_value = if self.gpu_available {
-            format!("{:.1}%", self.gpu_percent)
+            format!("~{:.1}%", self.gpu_percent)
         } else {
             "N/A".to_string()
         };
@@ -296,7 +297,7 @@ impl CameraTile {
             .child(
                 div()
                     .flex()
-                    .gap_3()
+                    .gap_2()
                     .child(metric_card(
                         format!("fps-chart-{device}"),
                         "FPS",
@@ -304,7 +305,7 @@ impl CameraTile {
                         theme::success().into(),
                         fps_data,
                         None,
-                        48.0,
+                        36.0,
                     ))
                     .child(metric_card(
                         format!("cpu-chart-{device}"),
@@ -313,21 +314,16 @@ impl CameraTile {
                         theme::warning().into(),
                         cpu_data,
                         Some((0.0, 100.0)),
-                        48.0,
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_3()
+                        36.0,
+                    ))
                     .child(metric_card(
                         format!("gpu-chart-{device}"),
-                        "GPU est.",
+                        "GPU",
                         gpu_value,
                         theme::qr().into(),
                         gpu_data,
                         Some((0.0, 100.0)),
-                        48.0,
+                        36.0,
                     ))
                     .child(metric_card(
                         format!("ram-chart-{device}"),
@@ -336,7 +332,7 @@ impl CameraTile {
                         theme::memory().into(),
                         ram_data,
                         None,
-                        48.0,
+                        36.0,
                     )),
             )
             .into_any_element()
