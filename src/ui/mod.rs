@@ -117,7 +117,11 @@ pub fn header(stats: HeaderStats, cx: &mut Context<Cam4uApp>) -> AnyElement {
         .into_any_element()
 }
 
-pub fn camera_grid(cameras: &[CameraTile], cx: &mut Context<Cam4uApp>) -> AnyElement {
+pub fn camera_grid(
+    cameras: &[CameraTile],
+    auto_show_metrics: bool,
+    cx: &mut Context<Cam4uApp>,
+) -> AnyElement {
     let columns = match cameras.len() {
         0 | 1 => 1,
         2..=4 => 2,
@@ -136,10 +140,12 @@ pub fn camera_grid(cameras: &[CameraTile], cx: &mut Context<Cam4uApp>) -> AnyEle
                 .gap_3()
                 .flex_1()
                 .min_h_0()
-                .children(
-                    row.iter()
-                        .map(|camera| div().flex_1().min_w_0().child(camera.render(cx))),
-                )
+                .children(row.iter().map(|camera| {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(camera.render(cx, auto_show_metrics))
+                }))
                 .children((row.len()..columns).map(|_| div().flex_1()))
         }))
         .into_any_element()

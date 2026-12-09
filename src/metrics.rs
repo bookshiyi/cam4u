@@ -38,6 +38,11 @@ impl AllocationTracker for CameraTracker {
         _wrapped_size: usize,
         group_id: AllocationGroupId,
     ) {
+        // 非相机线程的分配都归到 ROOT；不记录它们，避免给 UI/GPUI 的每次分配
+        // 都增加一次共享原子操作。
+        if group_id == AllocationGroupId::ROOT {
+            return;
+        }
         if let Some(counter) = GROUP_MEMORY.get(group_id.as_usize().get()) {
             counter.fetch_add(object_size as u64, Ordering::Relaxed);
         }
@@ -51,6 +56,9 @@ impl AllocationTracker for CameraTracker {
         source_group_id: AllocationGroupId,
         _current_group_id: AllocationGroupId,
     ) {
+        if source_group_id == AllocationGroupId::ROOT {
+            return;
+        }
         if let Some(counter) = GROUP_MEMORY.get(source_group_id.as_usize().get()) {
             counter.fetch_sub(object_size as u64, Ordering::Relaxed);
         }
@@ -140,7 +148,9 @@ impl CameraMetrics {
             }
 
             let Some(ticks) = read_thread_ticks(tid) else {
-                // 线程已经退出（或 /proc 读不到）：占用率归零。
+                // 线程已经退出（或 /proc 读不到）：占用率归零，并清掉 TID，
+                // 避免 TID 被系统复用后把其他线程的 CPU 记到这个相机上。
+                self.tid.store(0, Ordering::Relaxed);
                 self.cpu_percent_bits
                     .store(0.0f32.to_bits(), Ordering::Relaxed);
                 return;

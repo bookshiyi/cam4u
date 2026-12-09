@@ -164,12 +164,13 @@ impl Cam4uApp {
 
     /// 展开/收起某个相机的资源曲线。
     pub(crate) fn toggle_metrics(&mut self, device: &Path, cx: &mut Context<Self>) {
+        let auto_show = self.focused.as_deref() == Some(device) || self.cameras.len() <= 2;
         if let Some(tile) = self
             .cameras
             .iter_mut()
             .find(|tile| tile.info.device == device)
         {
-            tile.toggle_metrics();
+            tile.toggle_metrics(auto_show);
             cx.notify();
         }
     }
@@ -524,11 +525,14 @@ impl Render for Cam4uApp {
 
         let focused = self.focused.is_some();
         let body = if let Some(tile) = self.focused_tile() {
-            div().size_full().child(tile.render(cx)).into_any_element()
+            div()
+                .size_full()
+                .child(tile.render(cx, true))
+                .into_any_element()
         } else if self.cameras.is_empty() {
             ui::empty_state(!self.discovered.is_empty())
         } else {
-            ui::camera_grid(&self.cameras, cx)
+            ui::camera_grid(&self.cameras, self.cameras.len() <= 2, cx)
         };
         let selector = (!self.discovered.is_empty())
             .then(|| ui::camera_selector(&self.discovered, &self.enabled, cx));

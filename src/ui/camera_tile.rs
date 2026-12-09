@@ -39,7 +39,8 @@ pub struct CameraTile {
     gpu_percent: f32,
     gpu_available: bool,
     memory_bytes: u64,
-    show_metrics: bool,
+    /// `None` 表示自动：网格里收起，聚焦视图里展开。
+    show_metrics: Option<bool>,
 }
 
 impl CameraTile {
@@ -57,8 +58,9 @@ impl CameraTile {
             gpu_percent: 0.0,
             gpu_available: false,
             memory_bytes: 0,
-            // 默认展开每个相机的历史曲线；空间紧张时可以点 Stats 收起。
-            show_metrics: true,
+            // 网格里默认收起历史曲线，避免多相机/小窗口时压掉预览；
+            // 进入单相机聚焦视图时会自动展开。
+            show_metrics: None,
         }
     }
 
@@ -116,8 +118,13 @@ impl CameraTile {
         sample
     }
 
-    pub fn toggle_metrics(&mut self) {
-        self.show_metrics = !self.show_metrics;
+    pub fn toggle_metrics(&mut self, auto_show: bool) {
+        let shown = self.show_metrics.unwrap_or(auto_show);
+        self.show_metrics = Some(!shown);
+    }
+
+    fn metrics_visible(&self, auto_show: bool) -> bool {
+        self.metrics.is_some() && self.show_metrics.unwrap_or(auto_show)
     }
 
     pub fn status(&self) -> &CameraStatus {
@@ -187,9 +194,10 @@ impl CameraTile {
         self.detections.clear();
     }
 
-    pub fn render(&self, cx: &mut Context<Cam4uApp>) -> AnyElement {
+    pub fn render(&self, cx: &mut Context<Cam4uApp>, auto_show_metrics: bool) -> AnyElement {
         let live = self.status.is_live();
         let device = self.info.device.clone();
+        let metrics_visible = self.metrics_visible(auto_show_metrics);
 
         div()
             .flex()
@@ -227,10 +235,10 @@ impl CameraTile {
                     })
                     .when(!live, |element| element.child(self.render_overlay(cx))),
             )
-            .when(self.show_metrics, |element| {
+            .when(metrics_visible, |element| {
                 element.child(self.render_metrics_panel())
             })
-            .child(self.render_footer(cx))
+            .child(self.render_footer(cx, metrics_visible))
             .into_any_element()
     }
 
@@ -504,7 +512,7 @@ impl CameraTile {
             .into_any_element()
     }
 
-    fn render_footer(&self, cx: &mut Context<Cam4uApp>) -> AnyElement {
+    fn render_footer(&self, cx: &mut Context<Cam4uApp>, metrics_shown: bool) -> AnyElement {
         let device = self.info.device.display().to_string();
         let live = self.status.is_live();
         let has_image = self.image.is_some();
@@ -513,7 +521,6 @@ impl CameraTile {
         let snapshot_device = self.info.device.clone();
         let record_device = self.info.device.clone();
         let metrics_device = self.info.device.clone();
-        let metrics_shown = self.show_metrics;
 
         let mut record_button = Button::new(format!("record-{}", device))
             .xsmall()
@@ -530,11 +537,22 @@ impl CameraTile {
             record_button = record_button.danger();
         }
 
+        let gpu = if self.gpu_available {
+            format!("G~{:.0}%", self.gpu_percent)
+        } else {
+            "G N/A".to_string()
+        };
+        let metrics = format!(
+            "{:.0} fps · C{:.0}% · {gpu} · {}",
+            self.capture_fps,
+            self.cpu_percent,
+            format_bytes(self.memory_bytes)
+        );
+
         div()
             .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
+            .flex_col()
+            .gap_1()
             .px_3()
             .py_2()
             .border_t_1()
@@ -542,9 +560,9 @@ impl CameraTile {
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .flex_1()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
                     .child(
                         div()
                             .text_sm()
@@ -555,59 +573,57 @@ impl CameraTile {
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme::muted())
-                            .truncate()
-                            .child(SharedString::from(device)),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_none()
+                            .child(
+                                Button::new(format!("metrics-{}", self.info.device.display()))
+                                    .xsmall()
+                                    .label(if metrics_shown { "Hide" } else { "Stats" })
+                                    .disabled(self.metrics.is_none())
+                                    .tooltip("Toggle FPS / CPU / GPU / RAM charts")
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        app.toggle_metrics(&metrics_device, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(format!("snapshot-{}", self.info.device.display()))
+                                    .xsmall()
+                                    .label("PNG")
+                                    .disabled(!has_image)
+                                    .tooltip("Save snapshot")
+                                    .on_click(cx.listener(move |app, _, window, cx| {
+                                        app.save_snapshot(&snapshot_device, window, cx);
+                                    })),
+                            )
+                            .child(record_button.on_click(cx.listener(move |app, _, _, cx| {
+                                app.toggle_recording(&record_device, cx);
+                            }))),
                     ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap_2()
-                    .flex_none()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
+                            .flex_1()
+                            .min_w_0()
                             .text_xs()
                             .text_color(theme::muted())
-                            .child(SharedString::from(format!(
-                                "{:.0} fps · CPU {:.0}% · {} · {}",
-                                self.capture_fps,
-                                self.cpu_percent,
-                                if self.gpu_available {
-                                    format!("GPU ~{:.0}%", self.gpu_percent)
-                                } else {
-                                    "GPU N/A".to_string()
-                                },
-                                format_bytes(self.memory_bytes)
-                            ))),
+                            .truncate()
+                            .child(SharedString::from(device)),
                     )
                     .child(
-                        Button::new(format!("metrics-{}", self.info.device.display()))
-                            .xsmall()
-                            .label(if metrics_shown { "Hide" } else { "Stats" })
-                            .tooltip("Toggle CPU / memory charts")
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                app.toggle_metrics(&metrics_device, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(format!("snapshot-{}", self.info.device.display()))
-                            .xsmall()
-                            .label("PNG")
-                            .disabled(!has_image)
-                            .tooltip("Save snapshot")
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                app.save_snapshot(&snapshot_device, window, cx);
-                            })),
-                    )
-                    .child(record_button.on_click(cx.listener(move |app, _, _, cx| {
-                        app.toggle_recording(&record_device, cx);
-                    }))),
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(theme::muted())
+                            .child(SharedString::from(metrics)),
+                    ),
             )
             .into_any_element()
     }
