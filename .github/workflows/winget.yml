@@ -1,0 +1,36 @@
+name: WinGet
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "要发布到 WinGet 的 release tag（例如 v0.1.0）"
+        required: true
+        type: string
+    secrets:
+      WINGET_TOKEN:
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布到 WinGet 的 release tag（例如 v0.1.0）"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: submit to winget-pkgs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Update WinGet manifest
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: Bookshiyi.Cam4u
+          installers-regex: 'cam4u-windows-(x86_64|aarch64)\.zip$'
+          release-tag: ${{ inputs.tag }}
+          token: ${{ secrets.WINGET_TOKEN }}
+          fork-user: bookshiyi
+          max-versions-to-keep: 5

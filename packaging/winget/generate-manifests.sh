@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# 为已经发布的 tag 生成 WinGet 三件套 manifest。
+#
+# 用法：packaging/winget/generate-manifests.sh v0.1.0
+# 依赖：gh（已登录）、sha256sum 或 shasum
+set -euo pipefail
+
+tag="${1:?usage: packaging/winget/generate-manifests.sh <tag, e.g. v0.1.0>}"
+version="${tag#v}"
+repo="${GITHUB_REPOSITORY:-bookshiyi/cam4u}"
+identifier="Bookshiyi.Cam4u"
+publisher="bookshiyi"
+out_dir="packaging/winget/${identifier}/${version}"
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf "$tmp_dir"' EXIT
+
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256() { sha256sum "$1" | awk '{print toupper($1)}'; }
+else
+    sha256() { shasum -a 256 "$1" | awk '{print toupper($1)}'; }
+fi
+
+echo "Downloading Windows assets for ${tag} from ${repo}..."
+gh release download "$tag" --repo "$repo" \
+    --pattern 'cam4u-windows-x86_64.zip' \
+    --pattern 'cam4u-windows-aarch64.zip' \
+    --dir "$tmp_dir"
+
+sha_x64="$(sha256 "$tmp_dir/cam4u-windows-x86_64.zip")"
+sha_arm64="$(sha256 "$tmp_dir/cam4u-windows-aarch64.zip")"
+base_url="https://github.com/${repo}/releases/download/${tag}"
+mkdir -p "$out_dir"
+
+cat > "$out_dir/${identifier}.yaml" <<EOF
+PackageIdentifier: ${identifier}
+PackageVersion: ${version}
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.10.0
+EOF
+
+cat > "$out_dir/${identifier}.installer.yaml" <<EOF
+PackageIdentifier: ${identifier}
+PackageVersion: ${version}
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: cam4u.exe
+    PortableCommandAlias: cam4u
+Installers:
+  - Architecture: x64
+    InstallerUrl: ${base_url}/cam4u-windows-x86_64.zip
+    InstallerSha256: ${sha_x64}
+  - Architecture: arm64
+    InstallerUrl: ${base_url}/cam4u-windows-aarch64.zip
+    InstallerSha256: ${sha_arm64}
+ManifestType: installer
+ManifestVersion: 1.10.0
+EOF
+
+cat > "$out_dir/${identifier}.locale.en-US.yaml" <<EOF
+PackageIdentifier: ${identifier}
+PackageVersion: ${version}
+PackageLocale: en-US
+Publisher: ${publisher}
+PublisherUrl: https://github.com/${publisher}
+PublisherSupportUrl: https://github.com/${repo}/issues
+PackageName: cam4u
+PackageUrl: https://github.com/${repo}
+License: MIT
+LicenseUrl: https://github.com/${repo}/blob/main/LICENSE
+ShortDescription: Multi-camera USB preview app built with Rust and GPUI
+Description: Multi-camera preview app for USB/UVC cameras with live metrics, screenshots and recording.
+Tags:
+  - camera
+  - webcam
+  - preview
+  - usb
+  - rust
+  - gpui
+ReleaseNotesUrl: https://github.com/${repo}/releases/tag/${tag}
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0
+EOF
+
+echo "Generated manifests in ${out_dir}"
+echo
+echo "Submit with:"
+echo "  wingetcreate submit ${out_dir} --token <YOUR_PAT>"
