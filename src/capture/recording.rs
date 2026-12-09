@@ -14,31 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-/// 录像状态，随采集快照同步给 UI。
-#[derive(Clone, Debug, Default)]
-pub enum RecordingState {
-    #[default]
-    Idle,
-    Recording {
-        path: PathBuf,
-        started_at: Instant,
-    },
-    Error(String),
-}
-
-impl RecordingState {
-    pub fn is_recording(&self) -> bool {
-        matches!(self, Self::Recording { .. })
-    }
-}
-
-pub struct RecordingSummary {
-    pub path: PathBuf,
-    pub frames: u64,
-    pub dropped: u64,
-    pub duration: std::time::Duration,
-    pub bytes: u64,
-}
+use crate::domain::recording::RecordingSummary;
 
 /// 一个正在运行的 ffmpeg 录像进程。
 pub struct FfmpegRecorder {
@@ -65,60 +41,10 @@ impl FfmpegRecorder {
             fs::create_dir_all(parent)?;
         }
 
-        let fps = if fps.is_finite() && fps > 0.0 {
-            fps
-        } else {
-            30.0
-        };
-        let fps_arg = format!("{fps:.3}");
-        let size_arg = format!("{width}x{height}");
-
+        let args = FfmpegArgs::new(mjpeg_input, width, height, fps);
         let mut command = Command::new("ffmpeg");
-        command.args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-use_wallclock_as_timestamps",
-            "1",
-            "-fflags",
-            "+genpts",
-        ]);
-
-        if mjpeg_input {
-            command.args(["-f", "mjpeg", "-framerate", &fps_arg]);
-        } else {
-            command.args([
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgba",
-                "-s",
-                &size_arg,
-                "-framerate",
-                &fps_arg,
-            ]);
-        }
-
-        command.args(["-i", "pipe:0"]);
-
-        if mjpeg_input {
-            command.args(["-c:v", "copy"]);
-        } else {
-            command.args([
-                "-fps_mode",
-                "vfr",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-pix_fmt",
-                "yuv420p",
-            ]);
-        }
-
         command
-            .args(["-f", "matroska"])
+            .args(args.as_slice())
             .arg(path)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -252,5 +178,125 @@ impl Drop for FfmpegRecorder {
                 self.path.display()
             );
         }
+    }
+}
+
+/// ffmpeg 输入/编码参数。
+///
+/// 单独抽出来是为了能在不启动 ffmpeg 的情况下做单元测试。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FfmpegArgs {
+    args: Vec<String>,
+}
+
+impl FfmpegArgs {
+    pub(crate) fn new(mjpeg_input: bool, width: u32, height: u32, fps: f32) -> Self {
+        let fps = if fps.is_finite() && fps > 0.0 {
+            fps
+        } else {
+            30.0
+        };
+        let fps_arg = format!("{fps:.3}");
+        let size_arg = format!("{width}x{height}");
+
+        let mut args: Vec<String> = [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-use_wallclock_as_timestamps",
+            "1",
+            "-fflags",
+            "+genpts",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        if mjpeg_input {
+            args.extend(["-f", "mjpeg", "-framerate", &fps_arg].map(str::to_string));
+        } else {
+            args.extend(
+                [
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgba",
+                    "-s",
+                    &size_arg,
+                    "-framerate",
+                    &fps_arg,
+                ]
+                .map(str::to_string),
+            );
+        }
+
+        args.extend(["-i", "pipe:0"].map(str::to_string));
+
+        if mjpeg_input {
+            args.extend(["-c:v", "copy"].map(str::to_string));
+        } else {
+            args.extend(
+                [
+                    "-fps_mode",
+                    "vfr",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-pix_fmt",
+                    "yuv420p",
+                ]
+                .map(str::to_string),
+            );
+        }
+
+        // 输出容器固定为 matroska；具体文件路径由调用方追加。
+        args.extend(["-f", "matroska"].map(str::to_string));
+
+        Self { args }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[String] {
+        &self.args
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mjpeg_is_copied_without_reencoding() {
+        let args = FfmpegArgs::new(true, 1280, 720, 30.0);
+        let args = args.as_slice().join(" ");
+        assert!(args.contains("-f mjpeg"));
+        assert!(args.contains("-c:v copy"));
+        assert!(!args.contains("rawvideo"));
+        assert!(!args.contains("libx264"));
+    }
+
+    #[test]
+    fn raw_frames_are_encoded_as_h264() {
+        let args = FfmpegArgs::new(false, 640, 480, 15.0);
+        let args = args.as_slice().join(" ");
+        assert!(args.contains("-f rawvideo"));
+        assert!(args.contains("-pix_fmt rgba"));
+        assert!(args.contains("-s 640x480"));
+        assert!(args.contains("-framerate 15.000"));
+        assert!(args.contains("-c:v libx264"));
+        assert!(!args.contains("copy"));
+    }
+
+    #[test]
+    fn invalid_fps_falls_back_to_thirty() {
+        let args = FfmpegArgs::new(false, 640, 480, f32::NAN);
+        assert!(args.as_slice().join(" ").contains("-framerate 30.000"));
+    }
+
+    #[test]
+    fn output_container_is_appended_before_path() {
+        let args = FfmpegArgs::new(true, 640, 480, 30.0);
+        assert_eq!(args.as_slice().last().map(String::as_str), Some("matroska"));
     }
 }

@@ -4,12 +4,13 @@
 
 [![CI](https://github.com/bookshiyi/cam4u/actions/workflows/ci.yml/badge.svg)](https://github.com/bookshiyi/cam4u/actions/workflows/ci.yml)
 
-当前阶段聚焦两件事：
+当前聚焦三件事：
 
-- 搭建清晰、可扩展的采集/UI 架构
+- 清晰的采集 / UI 分层与可测试性
 - 同时预览多个 USB（UVC / V4L2）相机
+- 自动 ROI 与条形码 / 二维码识别
 
-未来要接入的 ROI 区域监测、条形码 / 二维码识别，已经预留了数据流和叠加层位置（见下文）。
+ROI 与条码识别已经接入，检测结果会实时叠加到相机预览上（见下文）。
 
 ---
 
@@ -28,8 +29,8 @@ macOS 首次运行需要授予相机权限；正式打包时需要在 `Info.plis
 ## 功能现状
 
 - 自动枚举相机；Linux 下过滤 UVC 的 metadata 节点
-- 通过 nokhwa 自动协商格式，优先 `MJPEG`，回退 `YUYV` 等其他格式
-- 每相机独立采集线程，MJPEG / YUYV 解码为 RGBA
+- 通过 nokhwa 枚举设备真实支持的格式，再逐个 `Exact` 尝试，优先 `MJPEG`；不依赖 `Closest`，解决只支持 640×480 YUYV 的 UVC 相机打不开的问题
+- 每相机独立采集线程，MJPEG / YUYV / NV12 等格式解码为 RGBA
 - 「只保留最新一帧」的邮箱机制，UI 卡顿时自动丢帧，不累积延迟
 - 响应式网格布局（1 / 2 / 3 列）
 - 点击画面进入单相机聚焦视图，`Grid` 返回网格
@@ -47,15 +48,22 @@ macOS 首次运行需要授予相机权限；正式打包时需要在 `Info.plis
 - 指标实现尽量复用上游：GPU 用 [sysinfo](https://crates.io/crates/sysinfo) 的 `gpu` feature，堆内存用 [tracking-allocator](https://crates.io/crates/tracking-allocator)，图表用 gpui-kit 的 `LineChart`，性能 HUD 用 `gpui-fps`
 - 设备自动检测：每 2 秒检查插拔；顶部复选框选择启用哪些相机，未启用的相机不采集、不显示
 - 单相机异常可在磁贴内 `Retry`，禁用其他相机释放带宽后会自动重试失败相机
-- 点击磁贴底部 `Settings` 可切换分辨率/帧率/像素格式，并调节 nokhwa 提供的相机控制（亮度、对比度、曝光等）
+- 点击磁贴底部 `Settings` 可分别用「分辨率 / 格式 / FPS」三个下拉框切换组合，并调节 nokhwa 提供的相机控制（亮度、对比度、曝光等）
+  - 下拉框共享相机真实 capabilities；切换分辨率/格式时自动选择合法 FPS，不会产生相机不支持的组合
 - 截图：保存当前画面为 PNG
 - 录像：通过 ffmpeg 写成 MKV（MJPG 直接 copy，YUYV 编码为 H.264），不自己实现封装
+- 自动 ROI + 条形码/二维码识别：使用 [zxing-cpp](https://crates.io/crates/zxing-cpp) 的上游检测器，后台 vision 线程隔帧分析
+  - 检测器直接返回四角定位；绿色框会跟随条码/二维码的摆放角度旋转，而不是只有横平竖直的外接框
+  - 识别成功后，条码内容直接绘制在四角框上方（顶部空间不足时放到下方）
+  - 低清晰度时上游可能返回「检测到但解码失败」的位置；找不到则返回空，不再手搓覆盖大半画面的假 ROI
+  - 分析线程与采集线程解耦，队列容量 1；识别慢时只丢分析请求，不影响预览帧率
 - UI 使用 [gpui-kit](https://github.com/longbridge/gpui-kit) 的 `Button` / `Tag` / `Empty` 组件
 
 ## 快速开始
 
 Linux 需要 V4L2、Vulkan，以及 Wayland 或 X11；macOS / Windows 通过 nokhwa 使用系统相机后端。
 录像需要系统安装 `ffmpeg`（在 `PATH` 中）。Rust 版本要求 1.100+。
+条形码检测使用 `zxing-cpp` 的 bundled 构建，首次编译会同时编译 C++ 源码，时间会比之前长。
 
 ```bash
 # 开发验证：编译速度优先
@@ -100,25 +108,43 @@ git push origin v0.1.0
 
 ```
 src/
+├── lib.rs                  # 库入口：模块分层 + 全局 allocator
 ├── main.rs                 # 应用入口：gpui-kit 初始化、主题、窗口
-├── app.rs                  # 根视图：相机集合、启停、设备发现/重试
-├── metrics.rs              # 每相机 CPU / 堆内存统计（tracking-allocator 分配组）
-├── app_metrics.rs          # 整个应用的 FPS / CPU / GPU / RSS 采样（sysinfo）
-├── vision.rs               # 检测结果类型 + 帧分析入口（未来 ROI/条码）
-├── camera/
-│   ├── mod.rs              # 对外类型：CameraInfo / Frame / CameraStatus ...
-│   ├── enumerate.rs        # nokhwa 相机枚举 + Linux metadata 过滤
+├── domain/                 # 纯领域模型，不依赖 nokhwa / GPUI / ffmpeg
+│   ├── camera.rs           # CameraId / CameraInfo / StreamFormat / CameraStatus
+│   ├── control.rs          # ControlId / ControlValue / ControlInfo
+│   ├── detection.rs        # Detection / NormalizedRect / NormalizedQuad
+│   ├── frame.rs            # Frame 与 RGBA 校验
+│   ├── recording.rs        # 录像状态与统计
+│   └── error.rs            # CaptureError
+├── capture/                # 采集适配器：nokhwa / ffmpeg / 平台设备
+│   ├── nokhwa.rs           # 枚举、格式协商/打开、后端类型转换
+│   ├── pipeline.rs         # 采集线程主循环 + vision worker 提交
+│   ├── session.rs          # 会话生命周期 + 最新帧邮箱
 │   ├── decode.rs           # MJPEG / YUYV → RGBA
-│   ├── recording.rs        # ffmpeg 子进程录像 + 录像状态
-│   ├── storage.rs          # 截图/录像输出路径
-│   ├── pipeline.rs         # nokhwa 采集线程主循环
-│   └── session.rs          # 会话生命周期 + 最新帧邮箱
-└── ui/
-    ├── mod.rs              # 顶栏、网格、空状态
-    ├── metrics.rs          # 指标卡片、顶部汇总栏、图表格式化
-    ├── camera_tile.rs      # 相机磁贴、图像绘制、检测叠加框
-    ├── camera_settings.rs  # 格式选择 + 相机控制面板
-    └── theme.rs            # 配色常量
+│   ├── recording.rs        # ffmpeg 子进程录像
+│   ├── capabilities.rs     # 格式组合去重/排序/打开优先级
+│   ├── fps.rs              # 平滑帧率
+│   ├── frame_size.rs       # 原始帧期望长度
+│   └── storage.rs          # 截图/录像输出路径
+├── platform/               # 平台/运行时观测
+│   ├── metrics.rs          # 每相机 CPU / 堆内存（tracking-allocator）
+│   └── app_metrics.rs      # 应用 FPS / CPU / GPU / RSS（sysinfo）
+├── app/                    # 应用编排 + GPUI 视图
+│   ├── mod.rs              # 根视图、生命周期、指标采样
+│   ├── registry.rs         # 设备发现差量 + 用户启用状态
+│   ├── actions.rs          # 截图、录像、重试
+│   ├── view.rs             # 顶栏、网格、选择器、Render
+│   ├── camera_tile.rs      # 相机磁贴、图像绘制、ROI/识别文字
+│   └── camera_settings.rs  # 分辨率/格式/FPS 下拉框 + 相机控制面板
+├── ui/                     # 可复用展示组件，不反向依赖 app
+│   ├── metrics.rs          # 指标卡片、图表格式化
+│   └── theme.rs            # 配色常量
+└── vision/                 # 条形码/二维码检测
+    ├── mod.rs              # analyze 入口
+    ├── prepare.rs          # RGBA→灰度、缩放
+    ├── decode.rs           # zxing-cpp 检测/识别 + 四角坐标
+    └── worker.rs           # 每相机分析线程 + 最新结果邮箱
 ```
 
 数据流：
@@ -127,9 +153,15 @@ src/
 nokhwa 相机
    │  Camera::frame()
    ▼
-采集线程 ── 解码为 RGBA ── vision::analyze(&frame)
+采集线程 ── 解码为 RGBA ── 隔帧提交到 vision worker
+   │                              │
+   │                              ▼
+   │                    灰度化 / 缩放
+   │                    → zxing-cpp 检测/识别 → 四角框 + 文本 → 结果邮箱
+   │                              │
+   ▼                              │
+邮箱只保存最新一帧（Mutex<Option<Frame>>）
    │
-   │  邮箱只保存最新一帧（Mutex<Option<Frame>>）
    ▼
 async-channel 唤醒（容量 1，合并通知）
    │
@@ -137,13 +169,15 @@ async-channel 唤醒（容量 1，合并通知）
 GPUI 任务 ── 替换 RenderImage ── cx.notify()
    │
    ▼
-Canvas 绘制图像 + 检测叠加框
+Canvas 绘制图像 + 绿色旋转框 + 紧邻框的识别文字
 ```
 
 关键设计点：
 
 - **采集与 UI 解耦**：采集线程不接触 GPUI，UI 只消费 `CameraSnapshot`。
+- **采集与分析解耦**：`vision::VisionWorker` 独立线程，队列容量 1；识别慢时丢分析请求，不拖慢预览。
 - **背压策略**：UI 永远只取最新帧，不会因为渲染慢而排队积压。
+- **上游检测**：使用 zxing-cpp 的 TryHarder / TryRotate / TryInvert / TryDownscale / TryDenoise / ReturnErrors，减少手写图像算法和误报。
 - **资源释放**：每帧替换 `RenderImage` 时调用 `App::drop_image`，释放旧的 sprite atlas 贴图。
 - **设备占用**：`CaptureSession` Drop 时通知线程退出并 `join`，保证重试/重新启用前设备节点已关闭。
 
@@ -156,34 +190,29 @@ Canvas 绘制图像 + 检测叠加框
 - 顶栏的 `Snapshot all` / `Record all` 对全部相机统一操作：一键保存所有画面截图，或对所有正在出流的相机同时开始/停止录像。
 - 录像使用 ffmpeg 的 wallclock 时间戳，低光下相机自动降帧也不会导致播放速度异常。
 
-## 后续：ROI + 条形码 / 二维码
+## 条形码 / 二维码
 
-预留的扩展点：
+已经接入自动检测，不需要手动画框：
 
-1. **检测入口**：`vision::analyze(frame: &Frame) -> Vec<Detection>`，目前返回空数组。
-2. **检测结果**：`Detection { rect: NormalizedRect, kind, payload }`，坐标是 0..1 归一化值。
-3. **数据流**：`pipeline.rs` 在发布帧前调用分析入口，把结果写入 `Frame::detections`。
-4. **UI**：`ui/camera_tile.rs` 已支持：
-   - 根据 `kind` 绘制 ROI / 条码 / 二维码叠加框
-   - 在画面左下角显示识别内容
+1. **检测/识别**：`vision::decode` 使用 [zxing-cpp](https://crates.io/crates/zxing-cpp) 识别 Code 128 / Code 39 / Code 93 / EAN / UPC / ITF / Codabar / QR。
+2. **旋转框**：上游返回四角坐标，`Detection.quad` 保存归一化四角框，UI 用描边路径绘制绿色旋转框。
+3. **低清晰度**：开启 `return_errors`；上游能找到候选位置但解不出内容时，只画绿色框、不显示文本。找不到就返回空，避免假 ROI。
+4. **数据流**：`VisionWorker` 独立线程分析，结果写入 `Frame::detections`；UI 在框上方绘制识别内容，顶部空间不足时绘制到框下方。
+5. **坐标**：`Detection.rect` 是四角框的轴对齐外接框，`Detection.quad` 是实际旋转框；两者都是 0..1 归一化坐标。
 
-建议的后续拆分：
+测试覆盖：
 
-```
-vision/
-├── mod.rs          # Detection、NormalizedRect、analyze()
-├── detect.rs       # 自动检测条码/二维码区域
-├── barcode.rs      # 一维码识别（如 rxing）
-└── qrcode.rs       # 二维码识别（如 quircs / zxing-cpp）
-```
+- `tests/barcode_decode.rs` 使用真实 Code 128 图片（`tests/fixtures/code128.png`）验证端到端识别；
+- 把条码缩小后嵌入 1280×720 画面，验证小目标识别；
+- 旋转 90° 后验证返回四角框是倾斜的，而不是横平竖直；
+- 极小/模糊条码不产生覆盖大半画面的假 ROI。
 
-检测区域由算法自动给出，不做手动画框。真实条码识别通常需要灰度图，
-可以在 `analyze` 内先做 RGBA→灰度，再对候选区域识别，避免整帧开销。
+> 低分辨率/强模糊的条码可能完全检测不到。这时优先提高相机分辨率、缩短曝光、改善对焦或让条码占画面更大比例，而不是继续堆图像算法。
 
 ## 已知限制
 
-- 格式选择优先 MJPEG/1280×720，切换格式时会先停止流再重新打开；部分驱动仍可能拒绝某些组合。
+- 格式选择默认优先 MJPEG 与可用分辨率；切换格式时会先停止流再重新打开，部分驱动仍可能拒绝某些组合。
 - 相机控制项由 nokhwa/驱动决定；未暴露的曝光、对焦等参数无法调节。
-- macOS 需要相机权限和正确的应用打包配置；Windows/macOS 的采集实机验证待 CI/用户机器确认。
+- macOS 需要相机权限和正确的应用打包配置；Windows/macOS 的采集仍需在对应机器上验证权限和打包配置。
 - 每帧在 CPU 上解码；相机数量很多或分辨率很高时可考虑 GPU 解码/上传。
-- Windows/macOS 的采集仍需在对应机器上验证权限和打包配置。
+- 低分辨率/强模糊条码可能完全检测不到，或只能返回候选框；优先提高分辨率、曝光和对焦，而不是继续堆图像算法。

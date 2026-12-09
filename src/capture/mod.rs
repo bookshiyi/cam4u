@@ -1,0 +1,33 @@
+//! 相机采集层。
+//!
+//! `nokhwa` / `ffmpeg` / 平台 API 只出现在本模块内部；对外暴露的是
+//! [`crate::domain`] 中的领域类型。UI 只通过 [`CaptureSession`] 发送命令、
+//! 从 [`CameraSnapshot`] 读取状态和画面。
+
+mod capabilities;
+mod decode;
+mod fps;
+mod frame_size;
+mod nokhwa;
+mod pipeline;
+mod recording;
+mod session;
+mod storage;
+
+use std::path::PathBuf;
+
+use crate::domain::camera::StreamFormat;
+use crate::domain::control::{ControlId, ControlValue};
+
+pub use nokhwa::{initialize, list_cameras};
+pub use session::{CameraSnapshot, CaptureSession, SessionReaper};
+pub use storage::{recording_path, snapshot_path};
+
+/// UI → 采集线程的命令。
+#[derive(Debug)]
+pub(crate) enum CameraCommand {
+    StartRecording(PathBuf),
+    StopRecording,
+    SetFormat(StreamFormat),
+    SetControl { id: ControlId, value: ControlValue },
+}

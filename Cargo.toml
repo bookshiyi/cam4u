@@ -26,11 +26,14 @@ nokhwa = { version = "0.10.11", default-features = false, features = [
     "decoding",
     "input-native",
 ] }
+# 条形码/二维码检测：使用 zxing-cpp 上游检测器，返回四角定位。
+zxing-cpp = { version = "0.5", features = ["bundled"] }
 # 进程级 GPU 占用（Linux 读 DRM fdinfo，Windows 读 GPU Engine 计数器）。
 sysinfo = { version = "0.40", default-features = false, features = [
     "system",
     "gpu",
 ] }
+thiserror = "2"
 tracking-allocator = { version = "0.4", default-features = false }
 yuvutils-rs = "0.8"
 zune-jpeg = "0.5.15"

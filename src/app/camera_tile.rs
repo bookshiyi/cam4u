@@ -7,19 +7,21 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, Corners, Hsla, ObjectFit, Pixels, RenderImage, SharedString,
-    canvas, div, point, prelude::*, px, quad, size,
+    AnyElement, App, Bounds, Context, Corners, Hsla, ObjectFit, PathBuilder, Pixels, RenderImage,
+    SharedString, TextAlign, TextRun, Window, canvas, div, font as text_font, point, prelude::*,
+    px, quad, size,
 };
 use image::{Frame as ImageFrame, RgbaImage};
 
-use crate::app::Cam4uApp;
-use crate::camera::{
-    CameraCapabilities, CameraInfo, CameraSnapshot, CameraStatus, RecordingState, StreamInfo,
-};
-use crate::metrics::CameraMetrics;
-use crate::ui::metrics::{MetricsPoint, format_bytes, metric_card};
+use super::Cam4uApp;
+use crate::capture::CameraSnapshot;
+use crate::domain::camera::{CameraCapabilities, CameraInfo, CameraStatus, StreamInfo};
+use crate::domain::detection::{Detection, NormalizedPoint, NormalizedRect};
+use crate::domain::frame::Frame;
+use crate::domain::recording::RecordingState;
+use crate::platform::metrics::CameraMetrics;
+use crate::ui::metrics::{MetricsPoint, chart_data, format_bytes, metric_card};
 use crate::ui::theme;
-use crate::vision::{Detection, DetectionKind, NormalizedRect};
 
 /// 每个相机保留的历史采样点数（1 秒一个点，即最近一分钟）。
 const HISTORY_LEN: usize = 60;
@@ -163,12 +165,12 @@ impl CameraTile {
             return;
         };
 
-        let expected = frame.width as usize * frame.height as usize * 4;
-        if frame.pixels.len() != expected {
+        if !frame.has_valid_pixels() {
             log::warn!(
-                "camera {}: invalid frame size {} (expected {expected})",
-                self.info.device.display(),
-                frame.pixels.len()
+                "camera {}: invalid frame size {} (expected {:?})",
+                self.info.id,
+                frame.pixels.len(),
+                Frame::expected_pixel_len(frame.width, frame.height)
             );
             return;
         }
@@ -188,7 +190,7 @@ impl CameraTile {
         self.detections = frame.detections;
         log::trace!(
             "camera {}: applied frame {}x{} ({:.1} fps)",
-            self.info.device.display(),
+            self.info.id,
             frame.width,
             frame.height,
             frame.capture_fps
@@ -205,7 +207,7 @@ impl CameraTile {
 
     pub fn render(&self, cx: &mut Context<Cam4uApp>, auto_show_metrics: bool) -> AnyElement {
         let live = self.status.is_live();
-        let device = self.info.device.clone();
+        let device = self.info.id.clone();
         let metrics_visible = self.metrics_visible(auto_show_metrics);
 
         div()
@@ -224,10 +226,7 @@ impl CameraTile {
             })
             .child(
                 div()
-                    .id(SharedString::from(format!(
-                        "surface-{}",
-                        self.info.device.display()
-                    )))
+                    .id(SharedString::from(format!("surface-{}", self.info.id)))
                     .relative()
                     .flex_1()
                     .min_h_0()
@@ -239,9 +238,6 @@ impl CameraTile {
                     })
                     .child(self.render_surface())
                     .child(self.render_badges())
-                    .when(!self.detections.is_empty(), |element| {
-                        element.child(self.render_detection_badge())
-                    })
                     .when(!live, |element| element.child(self.render_overlay(cx))),
             )
             .when(metrics_visible, |element| {
@@ -253,31 +249,11 @@ impl CameraTile {
 
     /// FPS / CPU / GPU / RAM 最近一分钟的曲线。
     fn render_metrics_panel(&self) -> AnyElement {
-        let device = self.info.device.display().to_string();
-        let fps_data: Vec<(usize, f32)> = self
-            .history
-            .iter()
-            .enumerate()
-            .map(|(index, point)| (index, point.fps))
-            .collect();
-        let cpu_data: Vec<(usize, f32)> = self
-            .history
-            .iter()
-            .enumerate()
-            .map(|(index, point)| (index, point.cpu))
-            .collect();
-        let gpu_data: Vec<(usize, f32)> = self
-            .history
-            .iter()
-            .enumerate()
-            .map(|(index, point)| (index, point.gpu))
-            .collect();
-        let ram_data: Vec<(usize, f32)> = self
-            .history
-            .iter()
-            .enumerate()
-            .map(|(index, point)| (index, point.ram_bytes as f32 / 1_048_576.0))
-            .collect();
+        let device = self.info.id.to_string();
+        let fps_data = chart_data(&self.history, |point| point.fps);
+        let cpu_data = chart_data(&self.history, |point| point.cpu);
+        let gpu_data = chart_data(&self.history, |point| point.gpu);
+        let ram_data = chart_data(&self.history, |point| point.ram_bytes as f32 / 1_048_576.0);
 
         let panel = div()
             .flex()
@@ -361,7 +337,7 @@ impl CameraTile {
 
         canvas(
             |_, _, _| (),
-            move |bounds, _, window, _| {
+            move |bounds, _, window, cx| {
                 let Some(image) = image.as_ref() else {
                     return;
                 };
@@ -380,15 +356,32 @@ impl CameraTile {
                 }
 
                 for detection in &detections {
+                    let color: Hsla = theme::success().into();
                     let rect = detection_bounds(detection.rect, image_bounds);
-                    window.paint_quad(quad(
-                        rect,
-                        px(2.0),
-                        detection_color(detection.kind).opacity(0.12),
-                        px(2.0),
-                        detection_color(detection.kind),
-                        Default::default(),
-                    ));
+
+                    // 上游返回四角框时绘制旋转绿色框；没有角点时退回轴对齐框。
+                    if let Some(quad) = detection.quad {
+                        let points = quad.points().map(|point| image_point(point, image_bounds));
+                        let mut path = PathBuilder::stroke(px(2.0));
+                        path.add_polygon(&points, true);
+                        if let Ok(path) = path.build() {
+                            window.paint_path(path, color);
+                        }
+                    } else {
+                        window.paint_quad(quad(
+                            rect,
+                            px(2.0),
+                            color.opacity(0.12),
+                            px(2.0),
+                            color,
+                            Default::default(),
+                        ));
+                    }
+
+                    // 识别内容紧贴在 ROI 框上方；顶部空间不足时放到框下方。
+                    if let Some(payload) = detection.payload.as_deref() {
+                        paint_detection_label(window, cx, rect, payload, color);
+                    }
                 }
             },
         )
@@ -458,7 +451,7 @@ impl CameraTile {
             CameraStatus::Streaming(_) => ("", String::new()),
         };
 
-        let device = self.info.device.clone();
+        let device = self.info.id.clone();
 
         div()
             .absolute()
@@ -493,7 +486,7 @@ impl CameraTile {
             )
             .when(is_error, |element| {
                 element.child(
-                    Button::new(format!("retry-{}", self.info.device.display()))
+                    Button::new(format!("retry-{}", self.info.id))
                         .primary()
                         .small()
                         .label("Retry")
@@ -505,43 +498,17 @@ impl CameraTile {
             .into_any_element()
     }
 
-    /// 未来接入条码/二维码后，在画面左下角展示识别结果。
-    fn render_detection_badge(&self) -> AnyElement {
-        let count = self.detections.len();
-        let payload = self
-            .detections
-            .iter()
-            .find_map(|detection| detection.payload.clone());
-
-        div()
-            .absolute()
-            .bottom_2()
-            .left_2()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(
-                Tag::info()
-                    .rounded_full()
-                    .child(format!("{count} detection(s)")),
-            )
-            .when_some(payload, |element, payload| {
-                element.child(Tag::secondary().rounded_full().child(payload))
-            })
-            .into_any_element()
-    }
-
     fn render_footer(&self, cx: &mut Context<Cam4uApp>, metrics_shown: bool) -> AnyElement {
-        let device = self.info.device.display().to_string();
+        let device = self.info.id.to_string();
         let detail = self.info.detail().to_string();
         let live = self.status.is_live();
         let has_image = self.image.is_some();
         let is_recording = self.recording.is_recording();
 
-        let snapshot_device = self.info.device.clone();
-        let record_device = self.info.device.clone();
-        let metrics_device = self.info.device.clone();
-        let settings_device = self.info.device.clone();
+        let snapshot_device = self.info.id.clone();
+        let record_device = self.info.id.clone();
+        let metrics_device = self.info.id.clone();
+        let settings_device = self.info.id.clone();
 
         let mut record_button = Button::new(format!("record-{}", device))
             .xsmall()
@@ -601,7 +568,7 @@ impl CameraTile {
                             .gap_2()
                             .flex_none()
                             .child(
-                                Button::new(format!("metrics-{}", self.info.device.display()))
+                                Button::new(format!("metrics-{}", self.info.id))
                                     .xsmall()
                                     .label(if metrics_shown { "Hide" } else { "Stats" })
                                     .disabled(self.metrics.is_none())
@@ -611,7 +578,7 @@ impl CameraTile {
                                     })),
                             )
                             .child(
-                                Button::new(format!("snapshot-{}", self.info.device.display()))
+                                Button::new(format!("snapshot-{}", self.info.id))
                                     .xsmall()
                                     .label("PNG")
                                     .disabled(!has_image)
@@ -624,7 +591,7 @@ impl CameraTile {
                                 app.toggle_recording(&record_device, cx);
                             })))
                             .child(
-                                Button::new(format!("settings-{}", self.info.device.display()))
+                                Button::new(format!("settings-{}", self.info.id))
                                     .xsmall()
                                     .label("Settings")
                                     .disabled(!live)
@@ -657,23 +624,76 @@ impl CameraTile {
     }
 }
 
-fn detection_color(kind: DetectionKind) -> Hsla {
-    match kind {
-        DetectionKind::Roi => theme::warning().into(),
-        DetectionKind::Barcode => theme::success().into(),
-        DetectionKind::QrCode => theme::qr().into(),
-    }
+fn image_point(point: NormalizedPoint, frame: Bounds<Pixels>) -> gpui_kit::Point<Pixels> {
+    gpui_kit::point(
+        frame.origin.x + frame.size.width * point.x,
+        frame.origin.y + frame.size.height * point.y,
+    )
 }
 
 fn detection_bounds(rect: NormalizedRect, frame: Bounds<Pixels>) -> Bounds<Pixels> {
     let rect = rect.clamped();
-    let origin = point(
-        frame.origin.x + frame.size.width * rect.x,
-        frame.origin.y + frame.size.height * rect.y,
+    let origin = image_point(NormalizedPoint::new(rect.x, rect.y), frame);
+    let end = image_point(
+        NormalizedPoint::new(rect.x + rect.width, rect.y + rect.height),
+        frame,
     );
-    let size = size(
-        frame.size.width * rect.width,
-        frame.size.height * rect.height,
+    Bounds {
+        origin,
+        size: size(end.x - origin.x, end.y - origin.y),
+    }
+}
+
+/// 在 ROI 框旁边绘制识别内容。
+fn paint_detection_label(
+    window: &mut Window,
+    cx: &mut App,
+    bounds: Bounds<Pixels>,
+    payload: &str,
+    color: Hsla,
+) {
+    let font_size = px(12.0);
+    let padding = px(4.0);
+    let gap = px(4.0);
+    let text = SharedString::from(payload.to_string());
+
+    let line = window.text_system().shape_line(
+        text.clone(),
+        font_size,
+        &[TextRun {
+            len: text.len(),
+            font: text_font(".SystemUIFont"),
+            color: theme::text().into(),
+            ..TextRun::default()
+        }],
+        None,
     );
-    Bounds { origin, size }
+
+    let label_height = line.ascent + line.descent + padding * 2.0;
+    let label_width = line.width() + padding * 2.0;
+    let above_y = bounds.origin.y - label_height - gap;
+    let y = if above_y >= px(0.0) {
+        above_y
+    } else {
+        bounds.origin.y + bounds.size.height + gap
+    };
+    let x = bounds.origin.x.max(px(0.0));
+    let label_bounds = Bounds {
+        origin: point(x, y),
+        size: size(label_width, label_height),
+    };
+
+    window.paint_quad(quad(
+        label_bounds,
+        px(4.0),
+        gpui_kit::rgba(0x0b0f14e6),
+        px(1.0),
+        color,
+        Default::default(),
+    ));
+
+    let origin = point(x + padding, y + padding + line.ascent);
+    if let Err(error) = line.paint(origin, label_height, TextAlign::Left, None, window, cx) {
+        log::warn!("failed to paint detection label: {error:#}");
+    }
 }

@@ -7,10 +7,13 @@ use std::thread::{self, JoinHandle};
 
 use async_channel::{Receiver, Sender};
 
+use super::CameraCommand;
 use super::pipeline;
-use super::recording::RecordingState;
-use super::{CameraCapabilities, CameraCommand, CameraInfo, CameraStatus, Frame};
-use crate::metrics::CameraMetrics;
+use crate::domain::camera::{CameraCapabilities, CameraInfo, CameraStatus};
+use crate::domain::error::CaptureResult;
+use crate::domain::frame::Frame;
+use crate::domain::recording::RecordingState;
+use crate::platform::metrics::CameraMetrics;
 
 /// UI 每次唤醒时取走的一份快照。
 ///
@@ -60,32 +63,27 @@ impl CameraMailbox {
         }
     }
 
-    fn store_status(&self, status: CameraStatus, wake: &Sender<()>) {
+    fn update(&self, wake: &Sender<()>, mutate: impl FnOnce(&mut MailboxState)) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.status = status;
+        mutate(&mut state);
         drop(state);
         wake_ui(wake);
+    }
+
+    fn store_status(&self, status: CameraStatus, wake: &Sender<()>) {
+        self.update(wake, |state| state.status = status);
     }
 
     fn store_frame(&self, frame: Frame, wake: &Sender<()>) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.frame = Some(frame);
-        drop(state);
-        wake_ui(wake);
+        self.update(wake, |state| state.frame = Some(frame));
     }
 
     fn store_recording(&self, recording: RecordingState, wake: &Sender<()>) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.recording = recording;
-        drop(state);
-        wake_ui(wake);
+        self.update(wake, |state| state.recording = recording);
     }
 
     fn store_capabilities(&self, capabilities: Arc<CameraCapabilities>, wake: &Sender<()>) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.capabilities = Some(capabilities);
-        drop(state);
-        wake_ui(wake);
+        self.update(wake, |state| state.capabilities = Some(capabilities));
     }
 }
 
@@ -121,21 +119,17 @@ impl FramePublisher {
 
 /// 在后台线程回收采集会话，避免 `join` 阻塞 GPUI 主线程。
 pub struct SessionReaper {
-    tx: CommandSender<(CaptureSession, Option<Sender<()>>)>,
+    tx: CommandSender<CaptureSession>,
 }
 
 impl SessionReaper {
     pub fn new() -> Self {
-        let (tx, rx) = mpsc::channel::<(CaptureSession, Option<Sender<()>>)>();
+        let (tx, rx) = mpsc::channel::<CaptureSession>();
         thread::Builder::new()
             .name("camera-reaper".to_string())
             .spawn(move || {
-                while let Ok((session, done)) = rx.recv() {
-                    // Drop 会等待采集线程退出并关闭设备，必须在后台完成。
+                while let Ok(session) = rx.recv() {
                     drop(session);
-                    if let Some(done) = done {
-                        let _ = done.try_send(());
-                    }
                 }
             })
             .expect("failed to spawn camera reaper");
@@ -143,16 +137,7 @@ impl SessionReaper {
     }
 
     pub fn reap(&self, session: CaptureSession) {
-        let _ = self.tx.send((session, None));
-    }
-
-    /// 回收会话，并在采集线程完全退出、设备已关闭后通知调用方。
-    ///
-    /// 重新打开同一个设备前必须等待这个信号，否则可能拿到 `EBUSY`。
-    pub fn reap_and_signal(&self, session: CaptureSession) -> Receiver<()> {
-        let (done, rx) = async_channel::bounded(1);
-        let _ = self.tx.send((session, Some(done)));
-        rx
+        let _ = self.tx.send(session);
     }
 }
 
@@ -176,7 +161,7 @@ pub struct CaptureSession {
 
 impl CaptureSession {
     /// 启动采集线程并立即返回。
-    pub fn start(info: CameraInfo) -> std::io::Result<(Self, Receiver<()>)> {
+    pub fn start(info: CameraInfo) -> CaptureResult<(Self, Receiver<()>)> {
         let (wake_tx, wake_rx) = async_channel::bounded(1);
         let mailbox = Arc::new(CameraMailbox::new());
         let stop = Arc::new(AtomicBool::new(false));
@@ -230,14 +215,14 @@ impl CaptureSession {
         let _ = self.command_tx.send(CameraCommand::StopRecording);
     }
 
-    pub fn set_format(&self, format: nokhwa::utils::CameraFormat) {
+    pub fn set_format(&self, format: crate::domain::camera::StreamFormat) {
         let _ = self.command_tx.send(CameraCommand::SetFormat(format));
     }
 
     pub fn set_control(
         &self,
-        id: nokhwa::utils::KnownCameraControl,
-        value: nokhwa::utils::ControlValueSetter,
+        id: crate::domain::control::ControlId,
+        value: crate::domain::control::ControlValue,
     ) {
         let _ = self
             .command_tx
@@ -251,5 +236,73 @@ impl Drop for CaptureSession {
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::camera::{PixelFormat, StreamFormat};
+
+    fn frame(value: u8) -> Frame {
+        Frame {
+            width: 1,
+            height: 1,
+            pixels: vec![value; 4],
+            capture_fps: 30.0,
+            detections: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mailbox_keeps_only_the_latest_frame() {
+        let mailbox = CameraMailbox::new();
+        let (wake, rx) = async_channel::bounded(1);
+
+        mailbox.store_frame(frame(1), &wake);
+        mailbox.store_frame(frame(2), &wake);
+
+        // 两次写入只保留一个唤醒通知，但 UI 取到的是最新帧。
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+
+        let snapshot = mailbox.take();
+        assert_eq!(snapshot.frame.unwrap().pixels[0], 2);
+    }
+
+    #[test]
+    fn take_clears_pending_frame() {
+        let mailbox = CameraMailbox::new();
+        let (wake, _rx) = async_channel::bounded(1);
+        mailbox.store_frame(frame(3), &wake);
+
+        assert!(mailbox.take().frame.is_some());
+        assert!(mailbox.take().frame.is_none());
+    }
+
+    #[test]
+    fn status_and_capabilities_are_kept_between_takes() {
+        let mailbox = CameraMailbox::new();
+        let (wake, _rx) = async_channel::bounded(1);
+        let capabilities = Arc::new(CameraCapabilities {
+            current: StreamFormat::new(640, 480, PixelFormat::Mjpeg, 30),
+            formats: Vec::new(),
+            controls: Vec::new(),
+        });
+
+        mailbox.store_status(CameraStatus::Connecting, &wake);
+        mailbox.store_capabilities(Arc::clone(&capabilities), &wake);
+
+        let snapshot = mailbox.take();
+        assert_eq!(snapshot.status, CameraStatus::Connecting);
+        assert!(Arc::ptr_eq(
+            snapshot.capabilities.as_ref().unwrap(),
+            &capabilities
+        ));
+
+        // 状态和 capabilities 不是「一次性」的，下一次 take 仍然可见。
+        let snapshot = mailbox.take();
+        assert_eq!(snapshot.status, CameraStatus::Connecting);
+        assert!(snapshot.capabilities.is_some());
     }
 }

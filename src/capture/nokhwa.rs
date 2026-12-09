@@ -1,0 +1,417 @@
+//! nokhwa 采集适配器。
+//!
+//! 本文件是唯一允许直接使用 `nokhwa` 类型的地方（解码/录像模块使用其帧格式
+//! 常量除外）。对外只返回 [`crate::domain`] 类型。
+
+use nokhwa::query;
+use nokhwa::utils::{
+    ApiBackend, CameraControl, CameraFormat, CameraIndex, ControlValueDescription,
+    ControlValueSetter, FrameFormat, KnownCameraControl, KnownCameraControlFlag, Resolution,
+};
+use nokhwa::{
+    Camera, pixel_format::RgbAFormat, utils::RequestedFormat, utils::RequestedFormatType,
+};
+
+use crate::capture::capabilities::{normalize_formats, rank_formats};
+use crate::domain::camera::{CameraCapabilities, CameraId, CameraInfo, PixelFormat, StreamFormat};
+use crate::domain::control::{ControlId, ControlInfo, ControlKind, ControlValue};
+use crate::domain::error::{CaptureError, CaptureResult};
+
+/// 初始化平台相机后端（macOS 首次运行会请求权限）。
+pub fn initialize() {
+    nokhwa::nokhwa_initialize(|granted| log::info!("camera permission granted: {granted}"));
+}
+
+/// 枚举相机并转换成领域模型。
+pub fn list_cameras() -> CaptureResult<Vec<CameraInfo>> {
+    let infos =
+        query(ApiBackend::Auto).map_err(|error| CaptureError::Enumerate(error.to_string()))?;
+
+    let mut cameras: Vec<CameraInfo> = infos
+        .into_iter()
+        .enumerate()
+        .filter_map(|(position, info)| {
+            let nokhwa_index = info.index().clone();
+            let index = nokhwa_index.as_index().unwrap_or(position as u32);
+            let description = info.description().to_string();
+            let location = info.misc();
+            let path = device_path(&description);
+
+            // 优先使用后端提供的稳定设备标识；其次使用设备路径；最后退回 index。
+            let key = if !location.is_empty() {
+                location.clone()
+            } else if let Some(path) = path {
+                path.to_string()
+            } else {
+                format!("camera-{index}")
+            };
+
+            let camera = CameraInfo::new(
+                CameraId::new(key),
+                index,
+                info.human_name(),
+                description,
+                location,
+                encode_backend_id(&nokhwa_index),
+            );
+
+            is_capture_device(&camera).then_some(camera)
+        })
+        .collect();
+
+    cameras.sort_by_key(|camera| camera.index);
+    Ok(cameras)
+}
+
+/// 从 nokhwa 设备描述中取出 `... @ /dev/videoN` 后面的路径。
+fn device_path(description: &str) -> Option<&str> {
+    description
+        .rsplit('@')
+        .next()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+}
+
+fn encode_backend_id(index: &CameraIndex) -> String {
+    match index {
+        CameraIndex::Index(value) => format!("index:{value}"),
+        CameraIndex::String(value) => format!("string:{value}"),
+    }
+}
+
+fn decode_backend_id(value: &str) -> CaptureResult<CameraIndex> {
+    if let Some(raw) = value.strip_prefix("index:") {
+        raw.parse::<u32>().map(CameraIndex::Index).map_err(|error| {
+            CaptureError::camera("unknown", format!("invalid camera index {raw}: {error}"))
+        })
+    } else if let Some(raw) = value.strip_prefix("string:") {
+        Ok(CameraIndex::String(raw.to_string()))
+    } else {
+        Err(CaptureError::camera(
+            "unknown",
+            format!("invalid backend camera id: {value}"),
+        ))
+    }
+}
+
+/// 用 V4L2 capabilities 过滤掉 UVC metadata 节点，
+/// 同时保留真正的采集节点（包括多采集流设备）。
+#[cfg(target_os = "linux")]
+fn is_capture_device(camera: &CameraInfo) -> bool {
+    let Some(path) = device_path(&camera.description) else {
+        return true;
+    };
+
+    match v4l::Device::with_path(path) {
+        Ok(device) => match device.query_caps() {
+            Ok(caps) => {
+                let flags = caps.capabilities;
+                (flags.contains(v4l::capability::Flags::VIDEO_CAPTURE)
+                    || flags.contains(v4l::capability::Flags::VIDEO_CAPTURE_MPLANE))
+                    && !flags.contains(v4l::capability::Flags::META_CAPTURE)
+            }
+            Err(_) => true,
+        },
+        Err(_) => true,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_capture_device(_camera: &CameraInfo) -> bool {
+    true
+}
+
+/// 打开相机并启动出流，返回实际使用的格式。
+///
+/// 不直接依赖 `RequestedFormatType::Closest`：nokhwa 0.10 的 `Closest` 在
+/// 相机没有请求的精确分辨率时会返回 “Failed to Fufill”（例如只支持
+/// 640x480 YUYV 的 UVC 相机）。这里先枚举设备真实支持的格式，再逐个尝试
+/// `Exact`，这样旧版手搓 V4L2 能打开的相机也能打开。
+pub(super) fn open_camera(info: &CameraInfo) -> CaptureResult<(Camera, StreamFormat)> {
+    let index = decode_backend_id(&info.backend_id)?;
+    let candidates = match supported_formats(&index) {
+        Ok(formats) => rank_formats(formats),
+        Err(error) => {
+            log::debug!("camera {}: format enumeration failed: {error}", info.name);
+            Vec::new()
+        }
+    };
+
+    let mut errors = Vec::new();
+    for candidate in candidates.into_iter().take(24) {
+        let Some(camera_format) = to_camera_format(&candidate) else {
+            continue;
+        };
+        let formats = [camera_format.format()];
+        let requested =
+            RequestedFormat::with_formats(RequestedFormatType::Exact(camera_format), &formats);
+
+        match Camera::new(index.clone(), requested) {
+            Ok(mut camera) => match camera.open_stream() {
+                Ok(()) => {
+                    let actual = from_camera_format(camera.camera_format());
+                    log::info!(
+                        "camera {}: opened {}x{} {} @ {} fps",
+                        info.name,
+                        actual.width,
+                        actual.height,
+                        actual.pixel_format,
+                        actual.frame_rate
+                    );
+                    return Ok((camera, actual));
+                }
+                Err(error) => errors.push(format!("{candidate}: open stream: {error}")),
+            },
+            Err(error) => errors.push(format!("{candidate}: {error}")),
+        }
+    }
+
+    // 枚举失败或所有候选都失败时，退回最宽松的请求再试一次。
+    let requested = RequestedFormat::new::<RgbAFormat>(RequestedFormatType::None);
+    match Camera::new(index, requested) {
+        Ok(mut camera) => match camera.open_stream() {
+            Ok(()) => {
+                let actual = from_camera_format(camera.camera_format());
+                log::warn!(
+                    "camera {}: fell back to {}x{} {} @ {} fps",
+                    info.name,
+                    actual.width,
+                    actual.height,
+                    actual.pixel_format,
+                    actual.frame_rate
+                );
+                Ok((camera, actual))
+            }
+            Err(error) => Err(CaptureError::camera(
+                info.name.clone(),
+                format!("open camera stream after fallback: {error}"),
+            )),
+        },
+        Err(error) => {
+            let details = if errors.is_empty() {
+                error.to_string()
+            } else {
+                format!("{error}; tried: {}", errors.join("; "))
+            };
+            Err(CaptureError::camera(
+                info.name.clone(),
+                format!("no supported camera format: {details}"),
+            ))
+        }
+    }
+}
+
+fn supported_formats(index: &CameraIndex) -> CaptureResult<Vec<StreamFormat>> {
+    let mut camera = Camera::new(
+        index.clone(),
+        RequestedFormat::new::<RgbAFormat>(RequestedFormatType::None),
+    )
+    .map_err(|error| CaptureError::camera("unknown", format!("enumerate formats: {error}")))?;
+
+    let formats = camera
+        .compatible_camera_formats()
+        .map_err(|error| CaptureError::camera("unknown", format!("list formats: {error}")))?;
+    Ok(formats.into_iter().map(from_camera_format).collect())
+}
+
+pub(super) fn to_camera_format(format: &StreamFormat) -> Option<CameraFormat> {
+    let frame_format = to_frame_format(&format.pixel_format)?;
+    Some(CameraFormat::new(
+        Resolution::new(format.width, format.height),
+        frame_format,
+        format.frame_rate,
+    ))
+}
+
+pub(super) fn from_camera_format(format: CameraFormat) -> StreamFormat {
+    StreamFormat::new(
+        format.width(),
+        format.height(),
+        from_frame_format(format.format()),
+        format.frame_rate(),
+    )
+}
+
+pub(super) fn to_frame_format(format: &PixelFormat) -> Option<FrameFormat> {
+    Some(match format {
+        PixelFormat::Mjpeg => FrameFormat::MJPEG,
+        PixelFormat::Yuyv => FrameFormat::YUYV,
+        PixelFormat::Nv12 => FrameFormat::NV12,
+        PixelFormat::Gray => FrameFormat::GRAY,
+        PixelFormat::RawRgb => FrameFormat::RAWRGB,
+        PixelFormat::RawBgr => FrameFormat::RAWBGR,
+        PixelFormat::Other(_) => return None,
+    })
+}
+
+pub(super) fn from_frame_format(format: FrameFormat) -> PixelFormat {
+    match format {
+        FrameFormat::MJPEG => PixelFormat::Mjpeg,
+        FrameFormat::YUYV => PixelFormat::Yuyv,
+        FrameFormat::NV12 => PixelFormat::Nv12,
+        FrameFormat::GRAY => PixelFormat::Gray,
+        FrameFormat::RAWRGB => PixelFormat::RawRgb,
+        FrameFormat::RAWBGR => PixelFormat::RawBgr,
+    }
+}
+
+pub(super) fn read_capabilities(camera: &mut Camera) -> CameraCapabilities {
+    let current = from_camera_format(camera.camera_format());
+
+    let formats: Vec<StreamFormat> = camera
+        .compatible_camera_formats()
+        .unwrap_or_default()
+        .into_iter()
+        .map(from_camera_format)
+        .collect();
+    let formats = normalize_formats(formats);
+
+    let mut controls = Vec::new();
+    if let Ok(ids) = camera.supported_camera_controls() {
+        for id in ids {
+            if let Ok(control) = camera.camera_control(id)
+                && let Some(info) = from_camera_control(&control)
+            {
+                controls.push(info);
+            }
+        }
+    }
+
+    CameraCapabilities {
+        current,
+        formats,
+        controls,
+    }
+}
+
+pub(super) fn from_camera_control(control: &CameraControl) -> Option<ControlInfo> {
+    if control.flag().iter().any(|flag| {
+        matches!(
+            flag,
+            KnownCameraControlFlag::ReadOnly | KnownCameraControlFlag::Disabled
+        )
+    }) {
+        return None;
+    }
+
+    let kind = match control.description() {
+        ControlValueDescription::IntegerRange {
+            min,
+            max,
+            value,
+            step,
+            ..
+        } => ControlKind::Integer {
+            min: *min,
+            max: *max,
+            step: (*step).max(1),
+            value: *value,
+        },
+        ControlValueDescription::Boolean { value, .. } => ControlKind::Boolean { value: *value },
+        ControlValueDescription::Enum {
+            value, possible, ..
+        } => ControlKind::Enum {
+            value: *value,
+            possible: possible.clone(),
+        },
+        _ => return None,
+    };
+
+    Some(ControlInfo {
+        id: from_control_id(control.control()),
+        name: control.name().to_string(),
+        kind,
+    })
+}
+
+pub(super) fn to_control_setter(value: ControlValue) -> ControlValueSetter {
+    match value {
+        ControlValue::Integer(value) => ControlValueSetter::Integer(value),
+        ControlValue::Boolean(value) => ControlValueSetter::Boolean(value),
+        ControlValue::Enum(value) => ControlValueSetter::EnumValue(value),
+    }
+}
+
+fn from_control_id(control: KnownCameraControl) -> ControlId {
+    match control {
+        KnownCameraControl::Brightness => ControlId::Brightness,
+        KnownCameraControl::Contrast => ControlId::Contrast,
+        KnownCameraControl::Hue => ControlId::Hue,
+        KnownCameraControl::Saturation => ControlId::Saturation,
+        KnownCameraControl::Sharpness => ControlId::Sharpness,
+        KnownCameraControl::Gamma => ControlId::Gamma,
+        KnownCameraControl::WhiteBalance => ControlId::WhiteBalance,
+        KnownCameraControl::BacklightComp => ControlId::BacklightComp,
+        KnownCameraControl::Gain => ControlId::Gain,
+        KnownCameraControl::Pan => ControlId::Pan,
+        KnownCameraControl::Tilt => ControlId::Tilt,
+        KnownCameraControl::Zoom => ControlId::Zoom,
+        KnownCameraControl::Exposure => ControlId::Exposure,
+        KnownCameraControl::Iris => ControlId::Iris,
+        KnownCameraControl::Focus => ControlId::Focus,
+        KnownCameraControl::Other(value) => ControlId::Other(value),
+    }
+}
+
+pub(super) fn to_known_control(control: ControlId) -> KnownCameraControl {
+    match control {
+        ControlId::Brightness => KnownCameraControl::Brightness,
+        ControlId::Contrast => KnownCameraControl::Contrast,
+        ControlId::Hue => KnownCameraControl::Hue,
+        ControlId::Saturation => KnownCameraControl::Saturation,
+        ControlId::Sharpness => KnownCameraControl::Sharpness,
+        ControlId::Gamma => KnownCameraControl::Gamma,
+        ControlId::WhiteBalance => KnownCameraControl::WhiteBalance,
+        ControlId::BacklightComp => KnownCameraControl::BacklightComp,
+        ControlId::Gain => KnownCameraControl::Gain,
+        ControlId::Pan => KnownCameraControl::Pan,
+        ControlId::Tilt => KnownCameraControl::Tilt,
+        ControlId::Zoom => KnownCameraControl::Zoom,
+        ControlId::Exposure => KnownCameraControl::Exposure,
+        ControlId::Iris => KnownCameraControl::Iris,
+        ControlId::Focus => KnownCameraControl::Focus,
+        ControlId::Other(value) => KnownCameraControl::Other(value),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_id_round_trips_index_and_string() {
+        let index = CameraIndex::Index(7);
+        assert_eq!(
+            decode_backend_id(&encode_backend_id(&index)).unwrap(),
+            index
+        );
+
+        let index = CameraIndex::String("/dev/video2".to_string());
+        assert_eq!(
+            decode_backend_id(&encode_backend_id(&index)).unwrap(),
+            index
+        );
+    }
+
+    #[test]
+    fn invalid_backend_id_is_rejected() {
+        assert!(decode_backend_id("nope").is_err());
+        assert!(decode_backend_id("index:abc").is_err());
+    }
+
+    #[test]
+    fn frame_formats_round_trip() {
+        for format in PixelFormat::PREFERRED {
+            let nokhwa = to_frame_format(&format).expect("known format");
+            assert_eq!(from_frame_format(nokhwa), format);
+        }
+        assert!(to_frame_format(&PixelFormat::Other("custom".into())).is_none());
+    }
+
+    #[test]
+    fn stream_formats_round_trip_through_camera_format() {
+        let format = StreamFormat::new(640, 480, PixelFormat::Yuyv, 15);
+        let camera_format = to_camera_format(&format).expect("known format");
+        assert_eq!(from_camera_format(camera_format), format);
+    }
+}

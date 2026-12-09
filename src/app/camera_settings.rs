@@ -1,19 +1,19 @@
 //! 相机参数面板：格式选择 + nokhwa 相机控制。
 
-use std::path::Path;
-
 use gpui_kit::component::Sizable;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::{AnyElement, Context, SharedString, div, prelude::*, px};
+use gpui_kit::{AnyElement, Context, Entity, SharedString, div, prelude::*, px};
 
-use crate::app::Cam4uApp;
-use crate::camera::ControlInfo;
-use crate::ui::camera_tile::CameraTile;
+use super::Cam4uApp;
+use super::camera_tile::CameraTile;
+use crate::domain::camera::{CameraId, StreamFormat};
+use crate::domain::control::ControlInfo;
 use crate::ui::theme;
 
 pub fn settings_view(tile: &CameraTile, cx: &mut Context<Cam4uApp>) -> AnyElement {
-    let device = tile.info.device.clone();
+    let device = tile.info.id.clone();
 
     div()
         .flex()
@@ -80,43 +80,82 @@ fn header(tile: &CameraTile, cx: &mut Context<Cam4uApp>) -> AnyElement {
         .into_any_element()
 }
 
-fn content(tile: &CameraTile, device: &Path, cx: &mut Context<Cam4uApp>) -> AnyElement {
+fn content(tile: &CameraTile, device: &CameraId, cx: &mut Context<Cam4uApp>) -> AnyElement {
     let Some(capabilities) = tile.capabilities() else {
         return section_text("Waiting for camera capabilities…");
     };
 
-    let mut element =
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(section_title("Format"))
-            .child(
-                div().flex().flex_col().gap_1().children(
-                    capabilities
-                        .formats
-                        .iter()
-                        .enumerate()
-                        .map(|(index, format)| {
-                            let device = device.to_path_buf();
-                            let requested = *format;
-                            let selected = requested == capabilities.current;
-                            let mut button =
-                                Button::new(format!("format-{}-{index}", device.display()))
-                                    .xsmall()
-                                    .label(format.to_string());
+    let current = capabilities.current.clone();
+    let app = cx.entity();
+    let resolution_options = capabilities
+        .resolutions()
+        .into_iter()
+        .filter_map(|(width, height)| {
+            let target = capabilities.pick_format(
+                width,
+                height,
+                &current.pixel_format,
+                current.frame_rate,
+            )?;
+            Some((format!("{width}×{height}"), target))
+        })
+        .collect();
+    let format_options = capabilities
+        .pixel_formats_for((current.width, current.height))
+        .into_iter()
+        .filter_map(|pixel_format| {
+            let target = capabilities.pick_format(
+                current.width,
+                current.height,
+                &pixel_format,
+                current.frame_rate,
+            )?;
+            Some((pixel_format.to_string(), target))
+        })
+        .collect();
+    let fps_options = capabilities
+        .frame_rates_for((current.width, current.height), &current.pixel_format)
+        .into_iter()
+        .filter_map(|frame_rate| {
+            let target = capabilities.pick_format(
+                current.width,
+                current.height,
+                &current.pixel_format,
+                frame_rate,
+            )?;
+            Some((format!("{frame_rate} fps"), target))
+        })
+        .collect();
 
-                            if selected {
-                                button = button.primary();
-                            }
-
-                            button.on_click(cx.listener(move |app, _, _, cx| {
-                                app.set_camera_format(&device, requested, cx);
-                            }))
-                        }),
-                ),
-            )
-            .child(section_title("Controls"));
+    let mut element = div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(section_title("Resolution"))
+        .child(format_dropdown(
+            format!("resolution-{device}"),
+            format!("{}×{}", current.width, current.height),
+            resolution_options,
+            device,
+            &app,
+        ))
+        .child(section_title("Format"))
+        .child(format_dropdown(
+            format!("format-select-{device}"),
+            current.pixel_format.to_string(),
+            format_options,
+            device,
+            &app,
+        ))
+        .child(section_title("FPS"))
+        .child(format_dropdown(
+            format!("fps-select-{device}"),
+            format!("{} fps", current.frame_rate),
+            fps_options,
+            device,
+            &app,
+        ))
+        .child(section_title("Controls"));
 
     if capabilities.controls.is_empty() {
         element = element.child(section_text("No adjustable controls"));
@@ -129,11 +168,46 @@ fn content(tile: &CameraTile, device: &Path, cx: &mut Context<Cam4uApp>) -> AnyE
     element.into_any_element()
 }
 
-fn control_row(control: &ControlInfo, device: &Path, cx: &mut Context<Cam4uApp>) -> AnyElement {
+fn format_dropdown(
+    id: String,
+    selected: String,
+    options: Vec<(String, StreamFormat)>,
+    device: &CameraId,
+    app: &Entity<Cam4uApp>,
+) -> AnyElement {
+    let device = device.clone();
+    let app = app.clone();
+    let selected_for_menu = selected.clone();
+
+    Button::new(id)
+        .xsmall()
+        .w_full()
+        .dropdown_caret(true)
+        .label(selected)
+        .dropdown_menu(move |mut menu, _, _| {
+            for (label, format) in options.clone() {
+                let app = app.clone();
+                let device = device.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(label.clone())
+                        .checked(label == selected_for_menu)
+                        .on_click(move |_, _, cx| {
+                            app.update(cx, |app, cx| {
+                                app.set_camera_format(&device, format.clone(), cx);
+                            });
+                        }),
+                );
+            }
+            menu
+        })
+        .into_any_element()
+}
+
+fn control_row(control: &ControlInfo, device: &CameraId, cx: &mut Context<Cam4uApp>) -> AnyElement {
     let id = control.id;
     let decrease = control.adjust(false);
     let increase = control.adjust(true);
-    let device = device.to_path_buf();
+    let device = device.clone();
 
     let value = div()
         .min_w(px(48.0))
@@ -159,33 +233,33 @@ fn control_row(control: &ControlInfo, device: &Path, cx: &mut Context<Cam4uApp>)
             .gap_1()
             .flex_none()
             .child(
-                Button::new(format!("ctl-dec-{}-{id:?}", device.display()))
+                Button::new(format!("ctl-dec-{}-{id:?}", device))
                     .xsmall()
                     .label("-")
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        if let Some(value) = decrease.clone() {
+                        if let Some(value) = decrease {
                             app.set_camera_control(&decrease_device, id, value, cx);
                         }
                     })),
             )
             .child(value)
             .child(
-                Button::new(format!("ctl-inc-{}-{id:?}", device.display()))
+                Button::new(format!("ctl-inc-{}-{id:?}", device))
                     .xsmall()
                     .label("+")
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        if let Some(value) = increase.clone() {
+                        if let Some(value) = increase {
                             app.set_camera_control(&increase_device, id, value, cx);
                         }
                     })),
             )
     } else {
         div().flex_none().child(
-            Button::new(format!("ctl-toggle-{}-{id:?}", device.display()))
+            Button::new(format!("ctl-toggle-{}-{id:?}", device))
                 .xsmall()
                 .label(control.value_label())
                 .on_click(cx.listener(move |app, _, _, cx| {
-                    if let Some(value) = increase.clone() {
+                    if let Some(value) = increase {
                         app.set_camera_control(&device, id, value, cx);
                     }
                 })),
