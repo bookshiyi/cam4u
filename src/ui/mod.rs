@@ -23,7 +23,6 @@ use crate::ui::camera_tile::CameraTile;
 
 /// 顶栏需要的应用状态。
 pub struct HeaderStats {
-    pub camera_count: usize,
     pub live_count: usize,
     pub recording_count: usize,
     pub has_frames: bool,
@@ -32,16 +31,6 @@ pub struct HeaderStats {
 }
 
 pub fn header(stats: HeaderStats, cx: &mut Context<Cam4uApp>) -> AnyElement {
-    let all_live = stats.camera_count > 0 && stats.live_count == stats.camera_count;
-    let mut live_tag = if all_live {
-        Tag::success()
-    } else {
-        Tag::secondary()
-    };
-    live_tag = live_tag
-        .rounded_full()
-        .child(format!("{}/{} live", stats.live_count, stats.camera_count));
-
     let snapshot_all = Button::new("snapshot-all")
         .label("Snapshot all")
         .disabled(!stats.has_frames)
@@ -107,7 +96,6 @@ pub fn header(stats: HeaderStats, cx: &mut Context<Cam4uApp>) -> AnyElement {
                         .font_weight(gpui_kit::FontWeight::BOLD)
                         .child("cam4u"),
                 )
-                .child(live_tag)
                 .when(stats.recording_count > 0, |element| {
                     element.child(
                         Tag::danger()

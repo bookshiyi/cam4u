@@ -621,7 +621,6 @@ impl Render for Cam4uApp {
             .text_color(theme::text())
             .child(ui::header(
                 ui::HeaderStats {
-                    camera_count: self.cameras.len(),
                     live_count: self.live_count(),
                     recording_count: self
                         .cameras
