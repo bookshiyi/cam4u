@@ -1,5 +1,6 @@
 //! 单个相机磁贴：图像绘制、状态与检测叠加框。
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -15,8 +16,13 @@ use crate::app::Cam4uApp;
 use crate::camera::{
     CameraCapabilities, CameraInfo, CameraSnapshot, CameraStatus, RecordingState, StreamInfo,
 };
+use crate::metrics::CameraMetrics;
+use crate::ui::metrics::{MetricsPoint, format_bytes, metric_card};
 use crate::ui::theme;
 use crate::vision::{Detection, DetectionKind, NormalizedRect};
+
+/// 每个相机保留的历史采样点数（1 秒一个点，即最近一分钟）。
+const HISTORY_LEN: usize = 60;
 
 /// 相机磁贴的显示状态。
 ///
@@ -29,10 +35,19 @@ pub struct CameraTile {
     recording: RecordingState,
     capabilities: Option<Arc<CameraCapabilities>>,
     capture_fps: f32,
+    /// 采集线程的 CPU/内存指标；启动失败或占位磁贴为 `None`。
+    metrics: Option<Arc<CameraMetrics>>,
+    history: VecDeque<MetricsPoint>,
+    cpu_percent: f32,
+    gpu_percent: f32,
+    gpu_available: bool,
+    memory_bytes: u64,
+    /// `None` 表示自动：网格里收起，聚焦视图里展开。
+    show_metrics: Option<bool>,
 }
 
 impl CameraTile {
-    pub fn new(info: CameraInfo) -> Self {
+    pub fn new(info: CameraInfo, metrics: Option<Arc<CameraMetrics>>) -> Self {
         Self {
             info,
             status: CameraStatus::Connecting,
@@ -41,6 +56,15 @@ impl CameraTile {
             recording: RecordingState::Idle,
             capabilities: None,
             capture_fps: 0.0,
+            metrics,
+            history: VecDeque::with_capacity(HISTORY_LEN),
+            cpu_percent: 0.0,
+            gpu_percent: 0.0,
+            gpu_available: false,
+            memory_bytes: 0,
+            // 网格里默认收起历史曲线，避免多相机/小窗口时压掉预览；
+            // 进入单相机聚焦视图时会自动展开。
+            show_metrics: None,
         }
     }
 
@@ -48,8 +72,63 @@ impl CameraTile {
     pub fn failed(info: CameraInfo, message: String) -> Self {
         Self {
             status: CameraStatus::Error(message),
-            ..Self::new(info)
+            ..Self::new(info, None)
         }
+    }
+
+    /// 该相机在 GPU 分摊中的权重：分辨率 × 帧率。
+    ///
+    /// 进程级 GPU 占用无法直接拆分到相机，UI 按实际预览吞吐量分摊。
+    pub fn gpu_weight(&self) -> f64 {
+        if !self.status.is_live() {
+            return 0.0;
+        }
+        let Some(stream) = self.stream_info() else {
+            return 0.0;
+        };
+        (stream.width as f64) * (stream.height as f64) * (self.capture_fps.max(0.0) as f64)
+    }
+
+    /// 采样一次该相机的 CPU/GPU/内存，并追加到历史曲线。
+    ///
+    /// `gpu_share` 是进程 GPU 占用中分摊给这个相机的部分。
+    pub fn sample_metrics(&mut self, gpu_share: Option<f32>) -> MetricsPoint {
+        let Some(metrics) = self.metrics.as_ref() else {
+            return MetricsPoint::default();
+        };
+
+        metrics.sample_cpu();
+        self.cpu_percent = metrics.cpu_percent();
+        self.memory_bytes = metrics.memory_bytes();
+        self.gpu_percent = gpu_share.unwrap_or(0.0);
+        self.gpu_available = gpu_share.is_some();
+
+        let live = self.status.is_live();
+        let sample = MetricsPoint {
+            fps: if live { self.capture_fps } else { 0.0 },
+            cpu: self.cpu_percent,
+            gpu: self.gpu_percent,
+            ram_bytes: self.memory_bytes,
+            gpu_available: self.gpu_available,
+        };
+
+        if live {
+            if self.history.len() >= HISTORY_LEN {
+                self.history.pop_front();
+            }
+            self.history.push_back(sample);
+        }
+
+        sample
+    }
+
+    pub fn toggle_metrics(&mut self, auto_show: bool) {
+        let shown = self.show_metrics.unwrap_or(auto_show);
+        self.show_metrics = Some(!shown);
+    }
+
+    fn metrics_visible(&self, auto_show: bool) -> bool {
+        self.metrics.is_some() && self.show_metrics.unwrap_or(auto_show)
     }
 
     pub fn status(&self) -> &CameraStatus {
@@ -124,9 +203,10 @@ impl CameraTile {
         self.detections.clear();
     }
 
-    pub fn render(&self, cx: &mut Context<Cam4uApp>) -> AnyElement {
+    pub fn render(&self, cx: &mut Context<Cam4uApp>, auto_show_metrics: bool) -> AnyElement {
         let live = self.status.is_live();
         let device = self.info.device.clone();
+        let metrics_visible = self.metrics_visible(auto_show_metrics);
 
         div()
             .flex()
@@ -164,7 +244,114 @@ impl CameraTile {
                     })
                     .when(!live, |element| element.child(self.render_overlay(cx))),
             )
-            .child(self.render_footer(cx))
+            .when(metrics_visible, |element| {
+                element.child(self.render_metrics_panel())
+            })
+            .child(self.render_footer(cx, metrics_visible))
+            .into_any_element()
+    }
+
+    /// FPS / CPU / GPU / RAM 最近一分钟的曲线。
+    fn render_metrics_panel(&self) -> AnyElement {
+        let device = self.info.device.display().to_string();
+        let fps_data: Vec<(usize, f32)> = self
+            .history
+            .iter()
+            .enumerate()
+            .map(|(index, point)| (index, point.fps))
+            .collect();
+        let cpu_data: Vec<(usize, f32)> = self
+            .history
+            .iter()
+            .enumerate()
+            .map(|(index, point)| (index, point.cpu))
+            .collect();
+        let gpu_data: Vec<(usize, f32)> = self
+            .history
+            .iter()
+            .enumerate()
+            .map(|(index, point)| (index, point.gpu))
+            .collect();
+        let ram_data: Vec<(usize, f32)> = self
+            .history
+            .iter()
+            .enumerate()
+            .map(|(index, point)| (index, point.ram_bytes as f32 / 1_048_576.0))
+            .collect();
+
+        let panel = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_t_1()
+            .border_color(theme::border());
+
+        if self.history.len() < 2 {
+            return panel
+                .child(
+                    div()
+                        .h(px(64.0))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(theme::muted())
+                        .child("Collecting samples…"),
+                )
+                .into_any_element();
+        }
+
+        let gpu_value = if self.gpu_available {
+            format!("~{:.1}%", self.gpu_percent)
+        } else {
+            "N/A".to_string()
+        };
+
+        panel
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(metric_card(
+                        format!("fps-chart-{device}"),
+                        "FPS",
+                        format!("{:.0}", self.capture_fps),
+                        theme::success().into(),
+                        fps_data,
+                        None,
+                        36.0,
+                    ))
+                    .child(metric_card(
+                        format!("cpu-chart-{device}"),
+                        "CPU",
+                        format!("{:.0}%", self.cpu_percent),
+                        theme::warning().into(),
+                        cpu_data,
+                        Some((0.0, 100.0)),
+                        36.0,
+                    ))
+                    .child(metric_card(
+                        format!("gpu-chart-{device}"),
+                        "GPU",
+                        gpu_value,
+                        theme::qr().into(),
+                        gpu_data,
+                        Some((0.0, 100.0)),
+                        36.0,
+                    ))
+                    .child(metric_card(
+                        format!("ram-chart-{device}"),
+                        "RAM",
+                        format_bytes(self.memory_bytes),
+                        theme::memory().into(),
+                        ram_data,
+                        None,
+                        36.0,
+                    )),
+            )
             .into_any_element()
     }
 
@@ -334,7 +521,8 @@ impl CameraTile {
             .into_any_element()
     }
 
-    fn render_footer(&self, cx: &mut Context<Cam4uApp>) -> AnyElement {
+    fn render_footer(&self, cx: &mut Context<Cam4uApp>, metrics_shown: bool) -> AnyElement {
+        let device = self.info.device.display().to_string();
         let detail = self.info.detail().to_string();
         let live = self.status.is_live();
         let has_image = self.image.is_some();
@@ -342,9 +530,10 @@ impl CameraTile {
 
         let snapshot_device = self.info.device.clone();
         let record_device = self.info.device.clone();
+        let metrics_device = self.info.device.clone();
         let settings_device = self.info.device.clone();
 
-        let mut record_button = Button::new(format!("record-{}", self.info.device.display()))
+        let mut record_button = Button::new(format!("record-{}", device))
             .xsmall()
             .label(if is_recording { "Stop" } else { "REC" })
             .disabled(!live)
@@ -359,11 +548,22 @@ impl CameraTile {
             record_button = record_button.danger();
         }
 
+        let gpu = if self.gpu_available {
+            format!("G~{:.0}%", self.gpu_percent)
+        } else {
+            "G N/A".to_string()
+        };
+        let metrics = format!(
+            "{:.0} fps · C{:.0}% · {gpu} · {}",
+            self.capture_fps,
+            self.cpu_percent,
+            format_bytes(self.memory_bytes)
+        );
+
         div()
             .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
+            .flex_col()
+            .gap_1()
             .px_3()
             .py_2()
             .border_t_1()
@@ -371,59 +571,93 @@ impl CameraTile {
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .flex_1()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(theme::text())
-                            .truncate()
-                            .child(SharedString::from(self.info.short_name().to_string())),
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(theme::text())
+                                    .truncate()
+                                    .child(SharedString::from(self.info.short_name().to_string())),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::muted())
+                                    .truncate()
+                                    .child(SharedString::from(detail)),
+                            ),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme::muted())
-                            .truncate()
-                            .child(SharedString::from(detail)),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_none()
+                            .child(
+                                Button::new(format!("metrics-{}", self.info.device.display()))
+                                    .xsmall()
+                                    .label(if metrics_shown { "Hide" } else { "Stats" })
+                                    .disabled(self.metrics.is_none())
+                                    .tooltip("Toggle FPS / CPU / GPU / RAM charts")
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        app.toggle_metrics(&metrics_device, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(format!("snapshot-{}", self.info.device.display()))
+                                    .xsmall()
+                                    .label("PNG")
+                                    .disabled(!has_image)
+                                    .tooltip("Save snapshot")
+                                    .on_click(cx.listener(move |app, _, window, cx| {
+                                        app.save_snapshot(&snapshot_device, window, cx);
+                                    })),
+                            )
+                            .child(record_button.on_click(cx.listener(move |app, _, _, cx| {
+                                app.toggle_recording(&record_device, cx);
+                            })))
+                            .child(
+                                Button::new(format!("settings-{}", self.info.device.display()))
+                                    .xsmall()
+                                    .label("Settings")
+                                    .disabled(!live)
+                                    .tooltip("Camera format and controls")
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        app.open_settings(&settings_device, cx);
+                                    })),
+                            ),
                     ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap_2()
-                    .flex_none()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_xs()
                             .text_color(theme::muted())
-                            .child(SharedString::from(format!("{:.0} fps", self.capture_fps))),
+                            .truncate()
+                            .child(SharedString::from(device)),
                     )
                     .child(
-                        Button::new(format!("snapshot-{}", self.info.device.display()))
-                            .xsmall()
-                            .label("PNG")
-                            .disabled(!has_image)
-                            .tooltip("Save snapshot")
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                app.save_snapshot(&snapshot_device, window, cx);
-                            })),
-                    )
-                    .child(record_button.on_click(cx.listener(move |app, _, _, cx| {
-                        app.toggle_recording(&record_device, cx);
-                    })))
-                    .child(
-                        Button::new(format!("settings-{}", self.info.device.display()))
-                            .xsmall()
-                            .label("Settings")
-                            .disabled(!live)
-                            .tooltip("Camera format and controls")
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                app.open_settings(&settings_device, cx);
-                            })),
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(theme::muted())
+                            .child(SharedString::from(metrics)),
                     ),
             )
             .into_any_element()

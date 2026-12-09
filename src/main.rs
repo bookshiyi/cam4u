@@ -1,7 +1,14 @@
 mod app;
+mod app_metrics;
 mod camera;
+mod metrics;
 mod ui;
 mod vision;
+
+/// 按相机分配组统计堆内存占用；见 [`metrics`]。
+#[global_allocator]
+static GLOBAL_ALLOCATOR: tracking_allocator::Allocator<std::alloc::System> =
+    tracking_allocator::Allocator::system();
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{App, AppContext, Bounds, TaskExt, WindowBounds, WindowOptions, px, size};
@@ -11,6 +18,8 @@ use crate::app::Cam4uApp;
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
+    // 必须在启动相机之前安装分配跟踪器。
+    metrics::init();
     // macOS 首次运行会请求相机权限；其他平台为空操作。
     nokhwa::nokhwa_initialize(|granted| log::info!("camera permission granted: {granted}"));
 

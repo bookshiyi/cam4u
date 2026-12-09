@@ -19,7 +19,7 @@ pub fn settings_view(tile: &CameraTile, cx: &mut Context<Cam4uApp>) -> AnyElemen
         .flex()
         .gap_3()
         .size_full()
-        .child(div().flex_1().min_w_0().child(tile.render(cx)))
+        .child(div().flex_1().min_w_0().child(tile.render(cx, true)))
         .child(
             div()
                 .w(px(380.0))

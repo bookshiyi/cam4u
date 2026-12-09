@@ -34,6 +34,17 @@ macOS 首次运行需要授予相机权限；正式打包时需要在 `Info.plis
 - 响应式网格布局（1 / 2 / 3 列）
 - 点击画面进入单相机聚焦视图，`Grid` 返回网格
 - 实时帧率、分辨率、像素格式状态展示
+- 每相机 CPU / GPU / 内存占用统计：最近一分钟 FPS / CPU / GPU / RAM 历史曲线（基于 gpui-kit 的 `LineChart`）
+  - 1–2 个相机时默认展开；更多相机时默认收起，避免小窗口压掉预览，点 `Stats` 可展开
+  - 单相机聚焦视图默认展开
+  - CPU：采集线程的 `/proc/self/task/<tid>/stat` 差值
+  - GPU：通过 `sysinfo` 的 `gpu` feature 读取进程 GPU 占用（Linux 走 DRM fdinfo，Windows 走 GPU Engine 计数器），再按「分辨率 × 帧率」分摊到各相机（单相机数值为估算）
+  - RAM：按采集线程归属的 Rust 堆内存（`tracking-allocator` 分配组；不含内核 mmap 缓冲、GPU 纹理和 ffmpeg 子进程）
+- 顶部「Application」汇总栏：整个应用的实时 FPS / CPU / GPU / RAM 和最近一分钟曲线
+  - FPS：应用重绘帧率；CPU：进程 CPU（单核百分比，可超过 100%）
+  - RAM：进程 RSS；GPU：进程 GPU，依赖驱动暴露 DRM fdinfo / GPU Engine 计数，不可用时显示 `N/A`
+- 顶部 `HUD` 按钮显示 [gpui-fps](https://crates.io/crates/gpui-fps) 自带的性能浮层：帧率、帧时间曲线、进程 CPU / GPU / 内存
+- 指标实现尽量复用上游：GPU 用 [sysinfo](https://crates.io/crates/sysinfo) 的 `gpu` feature，堆内存用 [tracking-allocator](https://crates.io/crates/tracking-allocator)，图表用 gpui-kit 的 `LineChart`，性能 HUD 用 `gpui-fps`
 - 设备自动检测：每 2 秒检查插拔；顶部复选框选择启用哪些相机，未启用的相机不采集、不显示
 - 单相机异常可在磁贴内 `Retry`，禁用其他相机释放带宽后会自动重试失败相机
 - 点击磁贴底部 `Settings` 可切换分辨率/帧率/像素格式，并调节 nokhwa 提供的相机控制（亮度、对比度、曝光等）
@@ -43,8 +54,8 @@ macOS 首次运行需要授予相机权限；正式打包时需要在 `Info.plis
 
 ## 快速开始
 
-Linux 需要 Vulkan、Wayland 或 X11；macOS / Windows 通过 nokhwa 使用系统相机后端。
-录像需要系统安装 `ffmpeg`（在 `PATH` 中）。
+Linux 需要 V4L2、Vulkan，以及 Wayland 或 X11；macOS / Windows 通过 nokhwa 使用系统相机后端。
+录像需要系统安装 `ffmpeg`（在 `PATH` 中）。Rust 版本要求 1.100+。
 
 ```bash
 # 开发验证：编译速度优先
@@ -80,6 +91,8 @@ cargo run --example probe
 src/
 ├── main.rs                 # 应用入口：gpui-kit 初始化、主题、窗口
 ├── app.rs                  # 根视图：相机集合、启停、设备发现/重试
+├── metrics.rs              # 每相机 CPU / 堆内存统计（tracking-allocator 分配组）
+├── app_metrics.rs          # 整个应用的 FPS / CPU / GPU / RSS 采样（sysinfo）
 ├── vision.rs               # 检测结果类型 + 帧分析入口（未来 ROI/条码）
 ├── camera/
 │   ├── mod.rs              # 对外类型：CameraInfo / Frame / CameraStatus ...
@@ -91,6 +104,7 @@ src/
 │   └── session.rs          # 会话生命周期 + 最新帧邮箱
 └── ui/
     ├── mod.rs              # 顶栏、网格、空状态
+    ├── metrics.rs          # 指标卡片、顶部汇总栏、图表格式化
     ├── camera_tile.rs      # 相机磁贴、图像绘制、检测叠加框
     ├── camera_settings.rs  # 格式选择 + 相机控制面板
     └── theme.rs            # 配色常量

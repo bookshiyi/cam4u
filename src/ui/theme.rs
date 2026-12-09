@@ -42,5 +42,9 @@ pub fn qr() -> Rgba {
     rgb(0x35d0ff)
 }
 
+pub fn memory() -> Rgba {
+    rgb(0xa78bfa)
+}
+
 pub const RADIUS: f32 = 10.0;
 pub const GAP: f32 = 12.0;

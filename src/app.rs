@@ -1,6 +1,6 @@
 //! 应用根视图：持有采集会话与相机磁贴，负责布局和生命周期。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -8,15 +8,20 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::{Context, IntoElement, Render, Window, div, prelude::*, px};
 
+use crate::app_metrics::AppMetrics;
 use crate::camera::{
     CameraInfo, CameraSnapshot, CaptureSession, SessionReaper, list_cameras, recording_path,
     snapshot_path,
 };
+use crate::ui::metrics::MetricsPoint;
 use crate::ui::{self, camera_tile::CameraTile, theme};
+
+/// 顶部汇总栏保留的采样点数（1 秒一个点，即最近一分钟）。
+const SUMMARY_HISTORY_LEN: usize = 60;
 
 pub struct Cam4uApp {
     cameras: Vec<CameraTile>,
-    /// 会话必须由应用持有；Drop 时移交给 reaper，避免阻塞 UI。
+    /// 会话必须由应用持有；Drop 时会等待采集线程退出并关闭设备。
     sessions: BTreeMap<PathBuf, CaptureSession>,
     reaper: SessionReaper,
     /// 当前插着的全部相机（包括被用户关闭的）。
@@ -27,6 +32,14 @@ pub struct Cam4uApp {
     focused: Option<PathBuf>,
     /// 参数设置视图对应的相机。
     settings: Option<PathBuf>,
+    /// 整个应用的资源占用采样。
+    app_metrics: AppMetrics,
+    /// 整个应用最近一次采样值。
+    summary: MetricsPoint,
+    /// 整个应用的历史汇总曲线。
+    summary_history: VecDeque<MetricsPoint>,
+    /// 是否显示 gpui-fps 自带的性能 HUD。
+    show_perf: bool,
 }
 
 impl Cam4uApp {
@@ -39,6 +52,10 @@ impl Cam4uApp {
             enabled: BTreeSet::new(),
             focused: None,
             settings: None,
+            app_metrics: AppMetrics::new(),
+            summary: MetricsPoint::default(),
+            summary_history: VecDeque::with_capacity(SUMMARY_HISTORY_LEN),
+            show_perf: true,
         };
 
         app.apply_scan(
@@ -64,6 +81,17 @@ impl Cam4uApp {
         })
         .detach();
 
+        // 每秒采样一次 CPU / 内存，并追加到每个相机的历史曲线。
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this.update(cx, |app, cx| app.sample_metrics(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         app
     }
 
@@ -71,8 +99,10 @@ impl Cam4uApp {
         match CaptureSession::start(info.clone()) {
             Ok((session, wake_rx)) => {
                 let mailbox = session.mailbox().clone();
+                let metrics = session.metrics().clone();
                 self.sessions.insert(info.device.clone(), session);
-                self.cameras.push(CameraTile::new(info.clone()));
+                self.cameras
+                    .push(CameraTile::new(info.clone(), Some(metrics)));
 
                 // 每个相机一个轻量任务：被唤醒后取走邮箱里的最新一帧。
                 // 通道在会话 Drop、采集线程退出后自动关闭，任务随之结束。
@@ -114,6 +144,59 @@ impl Cam4uApp {
         cx.notify();
     }
 
+    /// 每秒调用：采样整个应用和各相机的资源，并追加历史点。
+    fn sample_metrics(&mut self, cx: &mut Context<Self>) {
+        // 顶部展示整个进程的 CPU / GPU / RAM / FPS。
+        let app = self.app_metrics.sample();
+        let summary = MetricsPoint {
+            fps: app.fps,
+            cpu: app.cpu,
+            gpu: app.gpu,
+            ram_bytes: app.memory_bytes,
+            gpu_available: app.gpu_available,
+        };
+
+        // 每相机的 GPU 仍需把进程 GPU 按「分辨率 × 帧率」分摊。
+        let gpu = app.gpu_available.then_some(app.gpu);
+        let weights: Vec<f64> = self.cameras.iter().map(|tile| tile.gpu_weight()).collect();
+        let total_weight: f64 = weights.iter().sum();
+
+        for (tile, weight) in self.cameras.iter_mut().zip(weights) {
+            let share = gpu.and_then(|total_gpu| {
+                (total_weight > 0.0 && weight > 0.0)
+                    .then(|| (total_gpu as f64 * weight / total_weight) as f32)
+            });
+            tile.sample_metrics(share);
+        }
+
+        if self.summary_history.len() >= SUMMARY_HISTORY_LEN {
+            self.summary_history.pop_front();
+        }
+        self.summary_history.push_back(summary);
+        self.summary = summary;
+
+        cx.notify();
+    }
+
+    /// 展开/收起某个相机的资源曲线。
+    pub(crate) fn toggle_metrics(&mut self, device: &Path, cx: &mut Context<Self>) {
+        let auto_show = self.focused.as_deref() == Some(device) || self.cameras.len() <= 2;
+        if let Some(tile) = self
+            .cameras
+            .iter_mut()
+            .find(|tile| tile.info.device == device)
+        {
+            tile.toggle_metrics(auto_show);
+            cx.notify();
+        }
+    }
+
+    /// 显示/隐藏 gpui-fps 的性能 HUD。
+    pub(crate) fn toggle_perf(&mut self, cx: &mut Context<Self>) {
+        self.show_perf = !self.show_perf;
+        cx.notify();
+    }
+
     fn remove_camera(&mut self, device: &Path, cx: &mut Context<Self>) {
         // 会话的 join 可能等待驱动返回，交给后台 reaper，避免冻结 UI。
         if let Some(session) = self.sessions.remove(device) {
@@ -144,6 +227,9 @@ impl Cam4uApp {
         } else {
             Some(device.to_path_buf())
         };
+        if !already_focused {
+            self.settings = None;
+        }
         cx.notify();
     }
 
@@ -486,15 +572,6 @@ impl Cam4uApp {
     }
 }
 
-impl Drop for Cam4uApp {
-    fn drop(&mut self) {
-        let sessions = std::mem::take(&mut self.sessions);
-        for (_, session) in sessions {
-            self.reaper.reap(session);
-        }
-    }
-}
-
 fn write_snapshot(tile: &CameraTile) -> Result<std::path::PathBuf, String> {
     let image = tile.image().ok_or("no frame available yet")?;
     let size = image.size(0);
@@ -517,16 +594,21 @@ fn write_snapshot(tile: &CameraTile) -> Result<std::path::PathBuf, String> {
 }
 
 impl Render for Cam4uApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.app_metrics.record_frame();
+
         let focused = self.focused.is_some();
         let body = if let Some(tile) = self.settings_tile() {
             ui::settings_view(tile, cx)
         } else if let Some(tile) = self.focused_tile() {
-            div().size_full().child(tile.render(cx)).into_any_element()
+            div()
+                .size_full()
+                .child(tile.render(cx, true))
+                .into_any_element()
         } else if self.cameras.is_empty() {
             ui::empty_state(!self.discovered.is_empty())
         } else {
-            ui::camera_grid(&self.cameras, cx)
+            ui::camera_grid(&self.cameras, self.cameras.len() <= 2, cx)
         };
         let selector = (!self.discovered.is_empty())
             .then(|| ui::camera_selector(&self.discovered, &self.enabled, cx));
@@ -548,10 +630,25 @@ impl Render for Cam4uApp {
                         .count(),
                     has_frames: self.cameras.iter().any(|tile| tile.has_image()),
                     focused: focused || self.settings.is_some(),
+                    perf_visible: self.show_perf,
                 },
                 cx,
             ))
+            .child(ui::metrics::metrics_bar(
+                self.summary,
+                &self.summary_history,
+            ))
             .when_some(selector, |element, selector| element.child(selector))
-            .child(div().flex_1().min_h_0().p(px(theme::GAP)).child(body))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .p(px(theme::GAP))
+                    .child(body)
+                    .when(self.show_perf, |element| {
+                        element.child(gpui_fps::fps_monitor(window, cx))
+                    }),
+            )
     }
 }
