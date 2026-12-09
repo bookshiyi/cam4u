@@ -17,34 +17,33 @@
 
 | 平台 | 编译 | 相机采集 |
 | --- | --- | --- |
-| Linux | ✅ | ✅ V4L2（MJPG / YUYV） |
-| macOS | 🧪 CI 目标 | 🚧 待接入 AVFoundation |
-| Windows | 🧪 CI 目标 | 🚧 待接入 Media Foundation |
+| Linux | ✅ | ✅ nokhwa / V4L2 |
+| macOS | 🧪 CI 目标 | ✅ nokhwa / AVFoundation（需要相机权限） |
+| Windows | 🧪 CI 目标 | ✅ nokhwa / Media Foundation |
 
-macOS / Windows 目前由 `camera/pipeline_unsupported.rs` 提供可编译的占位后端，
-应用可以正常启动并显示「采集后端未实现」的空状态；截图、录像、UI 与录制器本身是跨平台的。
-后续只需要为这两个平台实现实际的采集 pipeline，UI 和上层架构无需改动。
+采集统一走 `nokhwa`，Linux 使用 V4L2，macOS 使用 AVFoundation，Windows 使用 Media Foundation。
+macOS 首次运行需要授予相机权限；正式打包时需要在 `Info.plist` 添加
+`NSCameraUsageDescription`。
 
 ## 功能现状
 
-- 自动枚举 `/dev/video*`，过滤掉 UVC 的 metadata 节点
-- 自动协商采集格式：
-  - 优先 `MJPG`（USB 带宽友好），回退 `YUYV`
-  - 分辨率上限 1280×720，按「像素数 × 帧率」选择最佳组合
-- 每相机独立采集线程，JPEG 解码（zune-jpeg）或 YUYV→RGBA 转换
+- 自动枚举相机；Linux 下过滤 UVC 的 metadata 节点
+- 通过 nokhwa 自动协商格式，优先 `MJPEG`，回退 `YUYV` 等其他格式
+- 每相机独立采集线程，MJPEG / YUYV 解码为 RGBA
 - 「只保留最新一帧」的邮箱机制，UI 卡顿时自动丢帧，不累积延迟
 - 响应式网格布局（1 / 2 / 3 列）
 - 点击画面进入单相机聚焦视图，`Grid` 返回网格
 - 实时帧率、分辨率、像素格式状态展示
 - 设备自动检测：每 2 秒检查插拔；顶部复选框选择启用哪些相机，未启用的相机不采集、不显示
 - 单相机异常可在磁贴内 `Retry`，禁用其他相机释放带宽后会自动重试失败相机
+- 点击磁贴底部 `Settings` 可切换分辨率/帧率/像素格式，并调节 nokhwa 提供的相机控制（亮度、对比度、曝光等）
 - 截图：保存当前画面为 PNG
 - 录像：通过 ffmpeg 写成 MKV（MJPG 直接 copy，YUYV 编码为 H.264），不自己实现封装
 - UI 使用 [gpui-kit](https://github.com/longbridge/gpui-kit) 的 `Button` / `Tag` / `Empty` 组件
 
 ## 快速开始
 
-Linux 需要 V4L2、Vulkan，以及 Wayland 或 X11；macOS / Windows 当前为可编译的占位采集后端。
+Linux 需要 Vulkan、Wayland 或 X11；macOS / Windows 通过 nokhwa 使用系统相机后端。
 录像需要系统安装 `ffmpeg`（在 `PATH` 中）。
 
 ```bash
@@ -69,10 +68,10 @@ v4l2-ctl --list-devices
 v4l2-ctl -d /dev/video0 --list-formats-ext
 ```
 
-单独验证某个相机的采集链路（仅 Linux，不启动 UI）：
+单独验证相机采集（不启动 UI）：
 
 ```bash
-cargo run --example probe -- /dev/video2
+cargo run --example probe
 ```
 
 ## 架构
@@ -84,24 +83,24 @@ src/
 ├── vision.rs               # 检测结果类型 + 帧分析入口（未来 ROI/条码）
 ├── camera/
 │   ├── mod.rs              # 对外类型：CameraInfo / Frame / CameraStatus ...
-│   ├── enumerate.rs        # /dev/video* 枚举与 capabilities 过滤
-│   ├── format.rs           # MJPG/YUYV 与分辨率/帧率协商
-│   ├── decode.rs           # MJPG → RGBA、YUYV → RGBA
-│   ├── recording.rs        # MJPEG AVI 录制器 + 录像状态
+│   ├── enumerate.rs        # nokhwa 相机枚举 + Linux metadata 过滤
+│   ├── decode.rs           # MJPEG / YUYV → RGBA
+│   ├── recording.rs        # ffmpeg 子进程录像 + 录像状态
 │   ├── storage.rs          # 截图/录像输出路径
-│   ├── pipeline.rs         # 单相机采集线程主循环
+│   ├── pipeline.rs         # nokhwa 采集线程主循环
 │   └── session.rs          # 会话生命周期 + 最新帧邮箱
 └── ui/
     ├── mod.rs              # 顶栏、网格、空状态
-    ├── theme.rs            # 配色常量
-    └── camera_tile.rs      # 相机磁贴、图像绘制、检测叠加框
+    ├── camera_tile.rs      # 相机磁贴、图像绘制、检测叠加框
+    ├── camera_settings.rs  # 格式选择 + 相机控制面板
+    └── theme.rs            # 配色常量
 ```
 
 数据流：
 
 ```
-V4L2 设备
-   │  MmapStream + poll
+nokhwa 相机
+   │  Camera::frame()
    ▼
 采集线程 ── 解码为 RGBA ── vision::analyze(&frame)
    │
@@ -158,8 +157,8 @@ vision/
 
 ## 已知限制
 
-- Linux 使用 V4L2；macOS / Windows 目前只有可编译的占位采集后端。
-- 只做格式自动协商，暂未提供曝光、对焦、白平衡等相机控制 UI。
+- 格式选择优先 MJPEG/1280×720，切换格式时会先停止流再重新打开；部分驱动仍可能拒绝某些组合。
+- 相机控制项由 nokhwa/驱动决定；未暴露的曝光、对焦等参数无法调节。
+- macOS 需要相机权限和正确的应用打包配置；Windows/macOS 的采集实机验证待 CI/用户机器确认。
 - 每帧在 CPU 上解码；相机数量很多或分辨率很高时可考虑 GPU 解码/上传。
-- `gpui_http_client → zed-async-tar → xattr 0.2.3` 需要 `libc::ENOATTR`，
-  因此 Linux 下把 `libc` 固定在 `0.2.186`；上游修复后可移除。
+- Windows/macOS 的采集仍需在对应机器上验证权限和打包配置。

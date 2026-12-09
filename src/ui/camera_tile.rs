@@ -12,7 +12,9 @@ use gpui_kit::{
 use image::{Frame as ImageFrame, RgbaImage};
 
 use crate::app::Cam4uApp;
-use crate::camera::{CameraInfo, CameraSnapshot, CameraStatus, RecordingState, StreamInfo};
+use crate::camera::{
+    CameraCapabilities, CameraInfo, CameraSnapshot, CameraStatus, RecordingState, StreamInfo,
+};
 use crate::ui::theme;
 use crate::vision::{Detection, DetectionKind, NormalizedRect};
 
@@ -25,6 +27,7 @@ pub struct CameraTile {
     image: Option<Arc<RenderImage>>,
     detections: Vec<Detection>,
     recording: RecordingState,
+    capabilities: Option<Arc<CameraCapabilities>>,
     capture_fps: f32,
 }
 
@@ -36,6 +39,7 @@ impl CameraTile {
             image: None,
             detections: Vec::new(),
             recording: RecordingState::Idle,
+            capabilities: None,
             capture_fps: 0.0,
         }
     }
@@ -64,12 +68,17 @@ impl CameraTile {
         self.image.is_some()
     }
 
+    pub fn capabilities(&self) -> Option<&Arc<CameraCapabilities>> {
+        self.capabilities.as_ref()
+    }
+
     /// 应用采集线程发来的快照。
     ///
     /// 旧贴图会从 GPUI 的 sprite atlas 中移除，避免逐帧预览时显存持续增长。
     pub fn apply(&mut self, snapshot: CameraSnapshot, cx: &mut App) {
         self.status = snapshot.status;
         self.recording = snapshot.recording;
+        self.capabilities = snapshot.capabilities;
 
         let Some(frame) = snapshot.frame else {
             return;
@@ -326,15 +335,16 @@ impl CameraTile {
     }
 
     fn render_footer(&self, cx: &mut Context<Cam4uApp>) -> AnyElement {
-        let device = self.info.device.display().to_string();
+        let detail = self.info.detail().to_string();
         let live = self.status.is_live();
         let has_image = self.image.is_some();
         let is_recording = self.recording.is_recording();
 
         let snapshot_device = self.info.device.clone();
         let record_device = self.info.device.clone();
+        let settings_device = self.info.device.clone();
 
-        let mut record_button = Button::new(format!("record-{}", device))
+        let mut record_button = Button::new(format!("record-{}", self.info.device.display()))
             .xsmall()
             .label(if is_recording { "Stop" } else { "REC" })
             .disabled(!live)
@@ -377,7 +387,7 @@ impl CameraTile {
                             .text_xs()
                             .text_color(theme::muted())
                             .truncate()
-                            .child(SharedString::from(device)),
+                            .child(SharedString::from(detail)),
                     ),
             )
             .child(
@@ -404,14 +414,24 @@ impl CameraTile {
                     )
                     .child(record_button.on_click(cx.listener(move |app, _, _, cx| {
                         app.toggle_recording(&record_device, cx);
-                    }))),
+                    })))
+                    .child(
+                        Button::new(format!("settings-{}", self.info.device.display()))
+                            .xsmall()
+                            .label("Settings")
+                            .disabled(!live)
+                            .tooltip("Camera format and controls")
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.open_settings(&settings_device, cx);
+                            })),
+                    ),
             )
             .into_any_element()
     }
 
-    fn stream_info(&self) -> Option<StreamInfo> {
+    fn stream_info(&self) -> Option<&StreamInfo> {
         match &self.status {
-            CameraStatus::Streaming(stream) => Some(*stream),
+            CameraStatus::Streaming(stream) => Some(stream),
             _ => None,
         }
     }

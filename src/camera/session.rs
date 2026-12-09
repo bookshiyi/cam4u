@@ -8,8 +8,8 @@ use std::thread::{self, JoinHandle};
 use async_channel::{Receiver, Sender};
 
 use super::pipeline;
-use super::recording::{RecordingCommand, RecordingState};
-use super::{CameraInfo, CameraStatus, Frame};
+use super::recording::RecordingState;
+use super::{CameraCapabilities, CameraCommand, CameraInfo, CameraStatus, Frame};
 
 /// UI 每次唤醒时取走的一份快照。
 ///
@@ -19,6 +19,7 @@ pub struct CameraSnapshot {
     pub status: CameraStatus,
     pub frame: Option<Frame>,
     pub recording: RecordingState,
+    pub capabilities: Option<Arc<CameraCapabilities>>,
 }
 
 /// 只保留「最新一帧」的邮箱。
@@ -33,6 +34,7 @@ struct MailboxState {
     status: CameraStatus,
     frame: Option<Frame>,
     recording: RecordingState,
+    capabilities: Option<Arc<CameraCapabilities>>,
 }
 
 impl CameraMailbox {
@@ -42,6 +44,7 @@ impl CameraMailbox {
                 status: CameraStatus::Connecting,
                 frame: None,
                 recording: RecordingState::Idle,
+                capabilities: None,
             }),
         }
     }
@@ -52,6 +55,7 @@ impl CameraMailbox {
             status: state.status.clone(),
             frame: state.frame.take(),
             recording: state.recording.clone(),
+            capabilities: state.capabilities.clone(),
         }
     }
 
@@ -72,6 +76,13 @@ impl CameraMailbox {
     fn store_recording(&self, recording: RecordingState, wake: &Sender<()>) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.recording = recording;
+        drop(state);
+        wake_ui(wake);
+    }
+
+    fn store_capabilities(&self, capabilities: Arc<CameraCapabilities>, wake: &Sender<()>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.capabilities = Some(capabilities);
         drop(state);
         wake_ui(wake);
     }
@@ -101,17 +112,51 @@ impl FramePublisher {
     pub(super) fn set_recording(&self, recording: RecordingState) {
         self.mailbox.store_recording(recording, &self.wake);
     }
+
+    pub(super) fn set_capabilities(&self, capabilities: Arc<CameraCapabilities>) {
+        self.mailbox.store_capabilities(capabilities, &self.wake);
+    }
+}
+
+/// 在后台线程回收采集会话，避免 `join` 阻塞 GPUI 主线程。
+pub struct SessionReaper {
+    tx: CommandSender<CaptureSession>,
+}
+
+impl SessionReaper {
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::channel::<CaptureSession>();
+        thread::Builder::new()
+            .name("camera-reaper".to_string())
+            .spawn(move || {
+                while let Ok(session) = rx.recv() {
+                    drop(session);
+                }
+            })
+            .expect("failed to spawn camera reaper");
+        Self { tx }
+    }
+
+    pub fn reap(&self, session: CaptureSession) {
+        let _ = self.tx.send(session);
+    }
+}
+
+impl Default for SessionReaper {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// 一个正在运行的采集会话。
 ///
-/// Drop 时会通知线程退出并等待其结束，确保设备节点被关闭，
-/// 这样重新扫描/重试时不会遇到 `EBUSY`。
+/// Drop 时会通知线程退出并等待其结束，确保设备节点被关闭。
+/// 注意：这个 Drop 可能阻塞，应用层应通过 [`SessionReaper`] 在后台执行回收。
 pub struct CaptureSession {
     mailbox: Arc<CameraMailbox>,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
-    recording_tx: CommandSender<RecordingCommand>,
+    command_tx: CommandSender<CameraCommand>,
 }
 
 impl CaptureSession {
@@ -120,7 +165,7 @@ impl CaptureSession {
         let (wake_tx, wake_rx) = async_channel::bounded(1);
         let mailbox = Arc::new(CameraMailbox::new());
         let stop = Arc::new(AtomicBool::new(false));
-        let (recording_tx, recording_rx): (_, CommandReceiver<RecordingCommand>) = mpsc::channel();
+        let (command_tx, command_rx): (_, CommandReceiver<CameraCommand>) = mpsc::channel();
 
         let publisher = FramePublisher {
             mailbox: Arc::clone(&mailbox),
@@ -131,14 +176,14 @@ impl CaptureSession {
 
         let join = thread::Builder::new()
             .name(format!("camera-{}", info.index))
-            .spawn(move || pipeline::run(thread_info, publisher, thread_stop, recording_rx))?;
+            .spawn(move || pipeline::run(thread_info, publisher, thread_stop, command_rx))?;
 
         Ok((
             Self {
                 mailbox,
                 stop,
                 join: Some(join),
-                recording_tx,
+                command_tx,
             },
             wake_rx,
         ))
@@ -149,11 +194,25 @@ impl CaptureSession {
     }
 
     pub fn start_recording(&self, path: std::path::PathBuf) {
-        let _ = self.recording_tx.send(RecordingCommand::Start(path));
+        let _ = self.command_tx.send(CameraCommand::StartRecording(path));
     }
 
     pub fn stop_recording(&self) {
-        let _ = self.recording_tx.send(RecordingCommand::Stop);
+        let _ = self.command_tx.send(CameraCommand::StopRecording);
+    }
+
+    pub fn set_format(&self, format: nokhwa::utils::CameraFormat) {
+        let _ = self.command_tx.send(CameraCommand::SetFormat(format));
+    }
+
+    pub fn set_control(
+        &self,
+        id: nokhwa::utils::KnownCameraControl,
+        value: nokhwa::utils::ControlValueSetter,
+    ) {
+        let _ = self
+            .command_tx
+            .send(CameraCommand::SetControl { id, value });
     }
 }
 
