@@ -85,6 +85,17 @@ v4l2-ctl -d /dev/video0 --list-formats-ext
 cargo run --example probe
 ```
 
+## 发布
+
+推送 `v*` 标签会触发 `.github/workflows/release.yml`，以 release 模式构建并自动创建 GitHub Release：
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+产物覆盖 Linux / macOS / Windows 的 x86_64 与 arm64，解压后直接运行 `cam4u`（Windows 为 `cam4u.exe`）。
+
 ## 架构
 
 ```
