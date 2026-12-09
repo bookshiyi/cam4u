@@ -131,27 +131,6 @@ pub fn metrics_bar(current: MetricsPoint, history: &VecDeque<MetricsPoint>) -> A
         .border_b_1()
         .border_color(theme::border())
         .bg(theme::surface())
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_none()
-                .gap_1()
-                .w(px(112.0))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme::text())
-                        .child("Application"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::muted())
-                        .child("process · last 60 s"),
-                ),
-        )
         .child(metric_card(
             "all-fps-chart".to_string(),
             "FPS",

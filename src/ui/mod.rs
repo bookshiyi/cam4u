@@ -90,12 +90,6 @@ pub fn header(stats: HeaderStats, cx: &mut Context<Cam4uApp>) -> AnyElement {
                 .flex()
                 .items_center()
                 .gap_3()
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(gpui_kit::FontWeight::BOLD)
-                        .child("cam4u"),
-                )
                 .when(stats.recording_count > 0, |element| {
                     element.child(
                         Tag::danger()
