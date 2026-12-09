@@ -2,7 +2,7 @@
 name = "cam4u"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.100"
 description = "Multi-camera USB preview app built with Rust and GPUI"
 repository = "https://github.com/bookshiyi/cam4u"
 license = "MIT"
@@ -20,6 +20,11 @@ gpui-kit = { version = "0.13", default-features = false, features = [
 ] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
+# 进程级 GPU 占用（Linux 读 DRM fdinfo，Windows 读 GPU Engine 计数器）。
+sysinfo = { version = "0.40", default-features = false, features = [
+    "system",
+    "gpu",
+] }
 tracking-allocator = { version = "0.4", default-features = false }
 zune-jpeg = "0.5.15"
 

@@ -38,12 +38,11 @@ macOS / Windows 目前由 `camera/pipeline_unsupported.rs` 提供可编译的占
 - 实时帧率、分辨率、像素格式状态展示
 - 每相机 CPU / GPU / 内存占用统计：`Stats` 展开最近一分钟 FPS / CPU / GPU / RAM 曲线（基于 gpui-kit 的 `LineChart`）
   - CPU：采集线程的 `/proc/self/task/<tid>/stat` 差值
-  - GPU：读取 DRM fdinfo 的 render/gfx 引擎忙时间得到进程 GPU 占用，再按「分辨率 × 帧率」分摊到各相机（单相机数值为估算）
+  - GPU：通过 `sysinfo` 的 `gpu` feature 读取进程 GPU 占用（Linux 走 DRM fdinfo，Windows 走 GPU Engine 计数器），再按「分辨率 × 帧率」分摊到各相机（单相机数值为估算）
   - RAM：按采集线程归属的 Rust 堆内存（`tracking-allocator` 分配组；不含内核 mmap 缓冲、GPU 纹理和 ffmpeg 子进程）
 - 顶部「All cameras」汇总栏：实时 FPS / CPU / GPU / RAM 和最近一分钟曲线
-  - GPU 依赖驱动暴露 fdinfo engine 计数（i915 / amdgpu 等）；不可用时显示 `N/A`
-  - fdinfo 解析与 gpui-kit 的 `gpui-fps` 保持一致：按 `drm-client-id` 去重、取最忙引擎
-- 指标实现尽量复用上游：堆内存用 [tracking-allocator](https://crates.io/crates/tracking-allocator)，图表用 gpui-kit 的 `LineChart`；进程级 FPS/帧时间 HUD 也可以直接换用 [gpui-fps](https://crates.io/crates/gpui-fps)
+  - GPU 依赖驱动暴露 DRM fdinfo / GPU Engine 计数；不可用时显示 `N/A`
+- 指标实现尽量复用上游：GPU 用 [sysinfo](https://crates.io/crates/sysinfo) 的 `gpu` feature，堆内存用 [tracking-allocator](https://crates.io/crates/tracking-allocator)，图表用 gpui-kit 的 `LineChart`；进程级 FPS/帧时间 HUD 也可以直接换用 [gpui-fps](https://crates.io/crates/gpui-fps)
 - 设备自动检测：每 2 秒检查插拔；顶部复选框选择启用哪些相机，未启用的相机不采集、不显示
 - 单相机异常可在磁贴内 `Retry`，禁用其他相机释放带宽后会自动重试失败相机
 - 截图：保存当前画面为 PNG
@@ -53,7 +52,7 @@ macOS / Windows 目前由 `camera/pipeline_unsupported.rs` 提供可编译的占
 ## 快速开始
 
 Linux 需要 V4L2、Vulkan，以及 Wayland 或 X11；macOS / Windows 当前为可编译的占位采集后端。
-录像需要系统安装 `ffmpeg`（在 `PATH` 中）。
+录像需要系统安装 `ffmpeg`（在 `PATH` 中）。Rust 版本要求 1.100+。
 
 ```bash
 # 开发验证：编译速度优先
@@ -90,7 +89,7 @@ src/
 ├── main.rs                 # 应用入口：gpui-kit 初始化、主题、窗口
 ├── app.rs                  # 根视图：相机集合、启停、设备发现/重试
 ├── metrics.rs              # 每相机 CPU / 堆内存统计（tracking-allocator 分配组）
-├── gpu.rs                  # 进程级 GPU 占用采样（DRM fdinfo / sysfs）
+├── gpu.rs                  # 进程级 GPU 占用采样（sysinfo gpu feature）
 ├── vision.rs               # 检测结果类型 + 帧分析入口（未来 ROI/条码）
 ├── camera/
 │   ├── mod.rs              # 对外类型：CameraInfo / Frame / CameraStatus ...
