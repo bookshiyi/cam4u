@@ -40,8 +40,9 @@ macOS / Windows 目前由 `camera/pipeline_unsupported.rs` 提供可编译的占
   - CPU：采集线程的 `/proc/self/task/<tid>/stat` 差值
   - GPU：通过 `sysinfo` 的 `gpu` feature 读取进程 GPU 占用（Linux 走 DRM fdinfo，Windows 走 GPU Engine 计数器），再按「分辨率 × 帧率」分摊到各相机（单相机数值为估算）
   - RAM：按采集线程归属的 Rust 堆内存（`tracking-allocator` 分配组；不含内核 mmap 缓冲、GPU 纹理和 ffmpeg 子进程）
-- 顶部「All cameras」汇总栏：实时 FPS / CPU / GPU / RAM 和最近一分钟曲线
-  - GPU 依赖驱动暴露 DRM fdinfo / GPU Engine 计数；不可用时显示 `N/A`
+- 顶部「Application」汇总栏：整个应用的实时 FPS / CPU / GPU / RAM 和最近一分钟曲线
+  - FPS：应用重绘帧率；CPU：进程 CPU（单核百分比，可超过 100%）
+  - RAM：进程 RSS；GPU：进程 GPU，依赖驱动暴露 DRM fdinfo / GPU Engine 计数，不可用时显示 `N/A`
 - 顶部 `HUD` 按钮显示 [gpui-fps](https://crates.io/crates/gpui-fps) 自带的性能浮层：帧率、帧时间曲线、进程 CPU / GPU / 内存
 - 指标实现尽量复用上游：GPU 用 [sysinfo](https://crates.io/crates/sysinfo) 的 `gpu` feature，堆内存用 [tracking-allocator](https://crates.io/crates/tracking-allocator)，图表用 gpui-kit 的 `LineChart`，性能 HUD 用 `gpui-fps`
 - 设备自动检测：每 2 秒检查插拔；顶部复选框选择启用哪些相机，未启用的相机不采集、不显示
@@ -90,7 +91,7 @@ src/
 ├── main.rs                 # 应用入口：gpui-kit 初始化、主题、窗口
 ├── app.rs                  # 根视图：相机集合、启停、设备发现/重试
 ├── metrics.rs              # 每相机 CPU / 堆内存统计（tracking-allocator 分配组）
-├── gpu.rs                  # 进程级 GPU 占用采样（sysinfo gpu feature）
+├── app_metrics.rs          # 整个应用的 FPS / CPU / GPU / RSS 采样（sysinfo）
 ├── vision.rs               # 检测结果类型 + 帧分析入口（未来 ROI/条码）
 ├── camera/
 │   ├── mod.rs              # 对外类型：CameraInfo / Frame / CameraStatus ...

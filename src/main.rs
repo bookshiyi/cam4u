@@ -1,6 +1,6 @@
 mod app;
+mod app_metrics;
 mod camera;
-mod gpu;
 mod metrics;
 mod ui;
 mod vision;

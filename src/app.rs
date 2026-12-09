@@ -8,10 +8,10 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::{Context, IntoElement, Render, Window, div, prelude::*, px};
 
+use crate::app_metrics::AppMetrics;
 use crate::camera::{
     CameraInfo, CameraSnapshot, CaptureSession, list_cameras, recording_path, snapshot_path,
 };
-use crate::gpu::GpuSampler;
 use crate::ui::metrics::MetricsPoint;
 use crate::ui::{self, camera_tile::CameraTile, theme};
 
@@ -28,11 +28,11 @@ pub struct Cam4uApp {
     enabled: BTreeSet<PathBuf>,
     /// 单相机聚焦视图。
     focused: Option<PathBuf>,
-    /// 进程级 GPU 占用采样。
-    gpu: GpuSampler,
-    /// 所有相机最近一次汇总值。
+    /// 整个应用的资源占用采样。
+    app_metrics: AppMetrics,
+    /// 整个应用最近一次采样值。
     summary: MetricsPoint,
-    /// 所有相机的历史汇总曲线。
+    /// 整个应用的历史汇总曲线。
     summary_history: VecDeque<MetricsPoint>,
     /// 是否显示 gpui-fps 自带的性能 HUD。
     show_perf: bool,
@@ -46,7 +46,7 @@ impl Cam4uApp {
             discovered: BTreeMap::new(),
             enabled: BTreeSet::new(),
             focused: None,
-            gpu: GpuSampler::new(),
+            app_metrics: AppMetrics::new(),
             summary: MetricsPoint::default(),
             summary_history: VecDeque::with_capacity(SUMMARY_HISTORY_LEN),
             show_perf: true,
@@ -128,30 +128,29 @@ impl Cam4uApp {
         cx.notify();
     }
 
-    /// 每秒调用：采样 GPU、各相机的 CPU/内存，并追加汇总历史点。
+    /// 每秒调用：采样整个应用和各相机的资源，并追加历史点。
     fn sample_metrics(&mut self, cx: &mut Context<Self>) {
-        let gpu = self.gpu.sample();
+        // 顶部展示整个进程的 CPU / GPU / RAM / FPS。
+        let app = self.app_metrics.sample();
+        let summary = MetricsPoint {
+            fps: app.fps,
+            cpu: app.cpu,
+            gpu: app.gpu,
+            ram_bytes: app.memory_bytes,
+            gpu_available: app.gpu_available,
+        };
 
-        // 进程 GPU 无法直接拆分到相机，按「分辨率 × 帧率」分摊。
+        // 每相机的 GPU 仍需把进程 GPU 按「分辨率 × 帧率」分摊。
+        let gpu = app.gpu_available.then_some(app.gpu);
         let weights: Vec<f64> = self.cameras.iter().map(|tile| tile.gpu_weight()).collect();
         let total_weight: f64 = weights.iter().sum();
-
-        let mut summary = MetricsPoint {
-            gpu_available: gpu.is_some(),
-            ..MetricsPoint::default()
-        };
 
         for (tile, weight) in self.cameras.iter_mut().zip(weights) {
             let share = gpu.and_then(|total_gpu| {
                 (total_weight > 0.0 && weight > 0.0)
                     .then(|| (total_gpu as f64 * weight / total_weight) as f32)
             });
-
-            let point = tile.sample_metrics(share);
-            summary.fps += point.fps;
-            summary.cpu += point.cpu;
-            summary.gpu += point.gpu;
-            summary.ram_bytes += point.ram_bytes;
+            tile.sample_metrics(share);
         }
 
         if self.summary_history.len() >= SUMMARY_HISTORY_LEN {
@@ -521,6 +520,8 @@ fn write_snapshot(tile: &CameraTile) -> Result<std::path::PathBuf, String> {
 
 impl Render for Cam4uApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.app_metrics.record_frame();
+
         let focused = self.focused.is_some();
         let body = if let Some(tile) = self.focused_tile() {
             div().size_full().child(tile.render(cx)).into_any_element()

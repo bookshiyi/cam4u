@@ -1,6 +1,6 @@
-//! 相机资源指标的类型、格式化与图表卡片。
+//! 资源指标的类型、格式化与图表卡片。
 //!
-//! 单个磁贴和顶部「所有相机」汇总栏共用这里的图表样式。
+//! 单个相机磁贴和顶部「整个应用」汇总栏共用这里的图表样式。
 
 use std::collections::VecDeque;
 
@@ -9,12 +9,12 @@ use gpui_kit::{AnyElement, Hsla, SharedString, div, prelude::*, px};
 
 use crate::ui::theme;
 
-/// 一个时间点的资源占用。单个相机和汇总栏共用。
+/// 一个时间点的资源占用。单个相机和应用汇总栏共用。
 #[derive(Clone, Copy, Default)]
 pub struct MetricsPoint {
     pub fps: f32,
     pub cpu: f32,
-    /// 进程 GPU 按帧吞吐量分摊到该相机（或全部相机）的估算值。
+    /// 相机磁贴里是进程 GPU 按帧吞吐量分摊的估算值；应用汇总栏是进程 GPU 实际值。
     pub gpu: f32,
     pub ram_bytes: u64,
     /// GPU 数据是否可用；不可用时 UI 显示 `N/A`。
@@ -114,7 +114,7 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// 顶部「所有相机」汇总栏：实时值 + 最近一分钟曲线。
+/// 顶部「Application」汇总栏：整个应用的实时值 + 最近一分钟曲线。
 pub fn metrics_bar(current: MetricsPoint, history: &VecDeque<MetricsPoint>) -> AnyElement {
     let gpu_value = if current.gpu_available {
         format!("{:.1}%", current.gpu)
@@ -137,19 +137,19 @@ pub fn metrics_bar(current: MetricsPoint, history: &VecDeque<MetricsPoint>) -> A
                 .flex_col()
                 .flex_none()
                 .gap_1()
-                .w(px(96.0))
+                .w(px(112.0))
                 .child(
                     div()
                         .text_xs()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(theme::text())
-                        .child("All cameras"),
+                        .child("Application"),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(theme::muted())
-                        .child("last 60 s"),
+                        .child("process · last 60 s"),
                 ),
         )
         .child(metric_card(
