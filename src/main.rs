@@ -1,7 +1,12 @@
 mod app;
 mod camera;
+mod metrics;
 mod ui;
 mod vision;
+
+/// 按相机线程统计堆内存占用；见 [`metrics`]。
+#[global_allocator]
+static GLOBAL_ALLOCATOR: metrics::TrackingAllocator = metrics::TrackingAllocator;
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{App, AppContext, Bounds, TaskExt, WindowBounds, WindowOptions, px, size};

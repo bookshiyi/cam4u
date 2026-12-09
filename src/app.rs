@@ -48,6 +48,17 @@ impl Cam4uApp {
         })
         .detach();
 
+        // 每秒采样一次 CPU / 内存，并追加到每个相机的历史曲线。
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this.update(cx, |app, cx| app.sample_metrics(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         app
     }
 
@@ -55,8 +66,10 @@ impl Cam4uApp {
         match CaptureSession::start(info.clone()) {
             Ok((session, wake_rx)) => {
                 let mailbox = session.mailbox().clone();
+                let metrics = session.metrics().clone();
                 self.sessions.insert(info.device.clone(), session);
-                self.cameras.push(CameraTile::new(info.clone()));
+                self.cameras
+                    .push(CameraTile::new(info.clone(), Some(metrics)));
 
                 // 每个相机一个轻量任务：被唤醒后取走邮箱里的最新一帧。
                 // 通道在会话 Drop、采集线程退出后自动关闭，任务随之结束。
@@ -96,6 +109,26 @@ impl Cam4uApp {
 
         tile.apply(snapshot, cx);
         cx.notify();
+    }
+
+    /// 每秒调用：采样所有相机的 CPU/内存并追加历史点。
+    fn sample_metrics(&mut self, cx: &mut Context<Self>) {
+        for tile in &mut self.cameras {
+            tile.sample_metrics();
+        }
+        cx.notify();
+    }
+
+    /// 展开/收起某个相机的资源曲线。
+    pub(crate) fn toggle_metrics(&mut self, device: &Path, cx: &mut Context<Self>) {
+        if let Some(tile) = self
+            .cameras
+            .iter_mut()
+            .find(|tile| tile.info.device == device)
+        {
+            tile.toggle_metrics();
+            cx.notify();
+        }
     }
 
     fn remove_camera(&mut self, device: &Path, cx: &mut Context<Self>) {

@@ -36,6 +36,9 @@ macOS / Windows 目前由 `camera/pipeline_unsupported.rs` 提供可编译的占
 - 响应式网格布局（1 / 2 / 3 列）
 - 点击画面进入单相机聚焦视图，`Grid` 返回网格
 - 实时帧率、分辨率、像素格式状态展示
+- 每相机 CPU / 内存占用统计：`Stats` 展开最近一分钟 FPS / CPU / RAM 曲线（基于 gpui-kit 的 `LineChart`）
+  - CPU：采集线程的 `/proc/self/task/<tid>/stat` 差值
+  - RAM：按采集线程归属的 Rust 堆内存（不含内核 mmap 缓冲、GPU 纹理和 ffmpeg 子进程）
 - 设备自动检测：每 2 秒检查插拔；顶部复选框选择启用哪些相机，未启用的相机不采集、不显示
 - 单相机异常可在磁贴内 `Retry`，禁用其他相机释放带宽后会自动重试失败相机
 - 截图：保存当前画面为 PNG
@@ -81,6 +84,7 @@ cargo run --example probe -- /dev/video2
 src/
 ├── main.rs                 # 应用入口：gpui-kit 初始化、主题、窗口
 ├── app.rs                  # 根视图：相机集合、启停、设备发现/重试
+├── metrics.rs              # 每相机 CPU / 堆内存统计（全局分配器按线程归属）
 ├── vision.rs               # 检测结果类型 + 帧分析入口（未来 ROI/条码）
 ├── camera/
 │   ├── mod.rs              # 对外类型：CameraInfo / Frame / CameraStatus ...

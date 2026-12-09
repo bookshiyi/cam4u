@@ -10,6 +10,7 @@ use async_channel::{Receiver, Sender};
 use super::pipeline;
 use super::recording::{RecordingCommand, RecordingState};
 use super::{CameraInfo, CameraStatus, Frame};
+use crate::metrics::{self, CameraMetrics};
 
 /// UI 每次唤醒时取走的一份快照。
 ///
@@ -112,6 +113,7 @@ pub struct CaptureSession {
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
     recording_tx: CommandSender<RecordingCommand>,
+    metrics: Arc<CameraMetrics>,
 }
 
 impl CaptureSession {
@@ -129,9 +131,16 @@ impl CaptureSession {
         let thread_info = info.clone();
         let thread_stop = Arc::clone(&stop);
 
+        // 指标在采集线程内部注册归属：线程里申请的内存都记到这个相机上。
+        let metrics = Arc::new(CameraMetrics::register());
+        let thread_metrics = Arc::clone(&metrics);
+
         let join = thread::Builder::new()
             .name(format!("camera-{}", info.index))
-            .spawn(move || pipeline::run(thread_info, publisher, thread_stop, recording_rx))?;
+            .spawn(move || {
+                let _metrics_guard = metrics::attach(&thread_metrics);
+                pipeline::run(thread_info, publisher, thread_stop, recording_rx);
+            })?;
 
         Ok((
             Self {
@@ -139,6 +148,7 @@ impl CaptureSession {
                 stop,
                 join: Some(join),
                 recording_tx,
+                metrics,
             },
             wake_rx,
         ))
@@ -146,6 +156,10 @@ impl CaptureSession {
 
     pub fn mailbox(&self) -> &Arc<CameraMailbox> {
         &self.mailbox
+    }
+
+    pub fn metrics(&self) -> &Arc<CameraMetrics> {
+        &self.metrics
     }
 
     pub fn start_recording(&self, path: std::path::PathBuf) {
