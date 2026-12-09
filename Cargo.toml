@@ -22,20 +22,23 @@ gpui-kit = { version = "0.13", default-features = false, features = [
 gpui-fps = { version = "0.13", default-features = false, features = ["gpui-pre"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
+nokhwa = { version = "0.10.11", default-features = false, features = [
+    "decoding",
+    "input-native",
+] }
 # 进程级 GPU 占用（Linux 读 DRM fdinfo，Windows 读 GPU Engine 计数器）。
 sysinfo = { version = "0.40", default-features = false, features = [
     "system",
     "gpu",
 ] }
 tracking-allocator = { version = "0.4", default-features = false }
+yuvutils-rs = "0.8"
 zune-jpeg = "0.5.15"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# gpui_http_client -> zed-async-tar -> xattr 0.2.3 依赖 libc::ENOATTR，
-# 而 libc >= 0.2.190 在 Linux 上不再导出该常量。固定一个兼容版本。
-libc = "=0.2.186"
+libc = "0.2"
+# 仅用于枚举阶段过滤 UVC metadata 节点，采集本身走 nokhwa。
 v4l = "0.14"
-yuvutils-rs = "0.8"
 
 # 开发阶段优先编译速度：业务代码轻量优化，依赖默认不优化。
 # 仅对 JPEG 解码热点保持满优化，保证预览可以实时验证。

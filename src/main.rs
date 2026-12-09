@@ -20,6 +20,8 @@ fn main() {
 
     // 必须在启动相机之前安装分配跟踪器。
     metrics::init();
+    // macOS 首次运行会请求相机权限；其他平台为空操作。
+    nokhwa::nokhwa_initialize(|granted| log::info!("camera permission granted: {granted}"));
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)

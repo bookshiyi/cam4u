@@ -1,55 +1,85 @@
-//! V4L2 设备枚举。
+//! 使用 nokhwa 枚举跨平台相机。
 
-use std::fs;
+use std::path::PathBuf;
 
-use v4l::Device;
-use v4l::capability::Flags;
+use anyhow::{Context as _, Result};
+use nokhwa::query;
+use nokhwa::utils::{ApiBackend, CameraIndex};
 
 use super::CameraInfo;
 
-/// 扫描 `/dev/video*`，只返回真正具备视频采集能力的节点。
-///
-/// UVC 相机通常会同时暴露采集节点和 metadata 节点（例如 video2/video3），
-/// 这里通过 `VIDIOC_QUERYCAP` 返回的 `device_caps` 把 metadata 节点过滤掉。
-pub fn list_cameras() -> Vec<CameraInfo> {
-    let Ok(entries) = fs::read_dir("/dev") else {
-        log::warn!("failed to read /dev; camera discovery is unavailable");
-        return Vec::new();
-    };
+pub fn list_cameras() -> Result<Vec<CameraInfo>> {
+    let infos = query(ApiBackend::Auto).context("nokhwa camera enumeration failed")?;
 
-    let mut cameras = Vec::new();
+    let mut cameras: Vec<CameraInfo> = infos
+        .into_iter()
+        .enumerate()
+        .filter_map(|(position, info)| {
+            let nokhwa_index = info.index().clone();
+            let index = nokhwa_index.as_index().unwrap_or(position as u32);
+            let description = info.description().to_string();
+            let misc = info.misc();
+            let path = description
+                .rsplit('@')
+                .next()
+                .map(str::trim)
+                .filter(|path| !path.is_empty());
 
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let Some(index) = file_name
-            .to_str()
-            .and_then(|name| name.strip_prefix("video"))
-            .and_then(|suffix| suffix.parse::<u32>().ok())
-        else {
-            continue;
-        };
+            // 优先使用后端提供的稳定设备标识；其次使用设备路径；最后退回 index。
+            let key = if !misc.is_empty() {
+                misc.clone()
+            } else if let Some(path) = path {
+                path.to_string()
+            } else {
+                match &nokhwa_index {
+                    CameraIndex::Index(value) => format!("camera-{value}"),
+                    CameraIndex::String(value) => format!("camera-{value}"),
+                }
+            };
 
-        let device_path = entry.path();
-        let Ok(device) = Device::with_path(&device_path) else {
-            continue;
-        };
-        let Ok(caps) = device.query_caps() else {
-            continue;
-        };
+            let camera = CameraInfo {
+                device: PathBuf::from(key),
+                index,
+                name: info.human_name(),
+                description,
+                misc,
+                nokhwa_index,
+            };
 
-        if !caps.capabilities.contains(Flags::VIDEO_CAPTURE) {
-            continue;
-        }
-
-        cameras.push(CameraInfo {
-            device: device_path,
-            index,
-            name: caps.card.trim().to_string(),
-            driver: caps.driver,
-            bus: caps.bus,
-        });
-    }
+            is_capture_device(&camera).then_some(camera)
+        })
+        .collect();
 
     cameras.sort_by_key(|camera| camera.index);
-    cameras
+    Ok(cameras)
+}
+
+/// 用 V4L2 capabilities 过滤掉 UVC metadata 节点，
+/// 同时保留真正的采集节点（包括多采集流设备）。
+#[cfg(target_os = "linux")]
+fn is_capture_device(camera: &CameraInfo) -> bool {
+    let Some(path) = camera
+        .description
+        .rsplit('@')
+        .next()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    else {
+        return true;
+    };
+
+    match v4l::Device::with_path(path) {
+        Ok(device) => match device.query_caps() {
+            Ok(caps) => caps
+                .capabilities
+                .contains(v4l::capability::Flags::VIDEO_CAPTURE),
+            Err(_) => true,
+        },
+        Err(_) => true,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_capture_device(_camera: &CameraInfo) -> bool {
+    true
 }

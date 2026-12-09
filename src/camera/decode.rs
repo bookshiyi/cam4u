@@ -1,4 +1,4 @@
-//! 像素格式解码：把驱动返回的原始 buffer 转成 RGBA8。
+//! 帧解码：MJPEG / YUYV → RGBA8。
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use yuvutils_rs::{
@@ -8,38 +8,15 @@ use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
-use super::PixelFormat;
-
+#[derive(Debug)]
 pub struct DecodedFrame {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
 }
 
-/// 按协商好的像素格式解码一帧。
-///
-/// `stride` 只对未压缩格式有意义，单位是字节/行。
-pub fn decode(
-    data: &[u8],
-    format: PixelFormat,
-    width: u32,
-    height: u32,
-    stride: u32,
-) -> Result<DecodedFrame> {
-    match format {
-        PixelFormat::Mjpeg => decode_mjpeg(data),
-        PixelFormat::Yuyv => {
-            let pixels = yuyv_to_rgba(data, width, height, stride)?;
-            Ok(DecodedFrame {
-                width,
-                height,
-                pixels,
-            })
-        }
-    }
-}
-
-fn decode_mjpeg(data: &[u8]) -> Result<DecodedFrame> {
+pub fn decode_mjpeg(data: &[u8]) -> Result<DecodedFrame> {
+    let data = mjpeg_payload(data);
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
     let mut decoder = JpegDecoder::new_with_options(std::io::Cursor::new(data), options);
     let pixels = decoder
@@ -66,19 +43,19 @@ fn decode_mjpeg(data: &[u8]) -> Result<DecodedFrame> {
     })
 }
 
-/// YUYV 4:2:2 -> RGBA8，使用 yuvutils-rs 的 SIMD 实现。
-fn yuyv_to_rgba(data: &[u8], width: u32, height: u32, stride: u32) -> Result<Vec<u8>> {
+/// nokhwa 的 Linux MJPEG buffer 可能按设备 buffer 容量返回（例如固定 1 MiB），
+/// 这里截断到 JPEG 的 EOI 标记，避免录像文件被尾部填充撑大。
+pub fn mjpeg_payload(data: &[u8]) -> &[u8] {
+    data.windows(2)
+        .position(|window| window == [0xFF, 0xD9])
+        .map_or(data, |end| &data[..end + 2])
+}
+
+/// YUYV 4:2:2 → RGBA8，使用 yuvutils-rs 的 SIMD 实现。
+pub fn decode_yuyv(data: &[u8], width: u32, height: u32) -> Result<DecodedFrame> {
     let width_usize = width as usize;
     let height_usize = height as usize;
-    let stride = if stride == 0 {
-        width_usize * 2
-    } else {
-        stride as usize
-    };
-
-    if stride < width_usize * 2 {
-        bail!("invalid YUYV stride: {stride} < {}", width_usize * 2);
-    }
+    let stride = width_usize * 2;
     let needed = stride
         .checked_mul(height_usize)
         .context("YUYV buffer size overflow")?;
@@ -105,7 +82,11 @@ fn yuyv_to_rgba(data: &[u8], width: u32, height: u32, stride: u32) -> Result<Vec
     )
     .map_err(|err| anyhow!("YUYV decode failed: {err}"))?;
 
-    Ok(rgba)
+    Ok(DecodedFrame {
+        width,
+        height,
+        pixels: rgba,
+    })
 }
 
 #[cfg(test)]
@@ -113,16 +94,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn trims_mjpeg_padding() {
+        let data = [0xFF, 0xD8, 1, 2, 0xFF, 0xD9, 0, 0, 0];
+        assert_eq!(mjpeg_payload(&data), &data[..6]);
+    }
+
+    #[test]
     fn rejects_truncated_yuyv_buffer() {
-        let error = yuyv_to_rgba(&[0; 6], 2, 2, 4).unwrap_err();
+        let error = decode_yuyv(&[0; 6], 2, 2).unwrap_err();
         assert!(error.to_string().contains("too small"));
     }
 
     #[test]
     fn produces_rgba_with_opaque_alpha() {
-        let pixels = yuyv_to_rgba(&[0; 8], 2, 1, 4).unwrap();
-        assert_eq!(pixels.len(), 2 * 4);
-        assert_eq!(&pixels[3..4], &[255]);
-        assert_eq!(&pixels[7..8], &[255]);
+        let frame = decode_yuyv(&[0; 8], 2, 1).unwrap();
+        assert_eq!(frame.pixels.len(), 2 * 4);
+        assert_eq!(&frame.pixels[3..4], &[255]);
+        assert_eq!(&frame.pixels[7..8], &[255]);
     }
 }

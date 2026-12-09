@@ -1,107 +1,201 @@
 //! 相机采集层。
 //!
-//! 职责边界：
-//! - 枚举 Linux V4L2 摄像头（[`list_cameras`]）
-//! - 协商采集格式、读取并解码视频帧（`pipeline`）
-//! - 通过 `CameraMailbox` 把「最新一帧 + 状态」交给 UI，天然丢弃积压帧
-//!
-//! UI 只依赖本模块导出的数据类型，不直接接触 V4L2。
+//! 使用 `nokhwa` 统一处理 Linux / macOS / Windows 的相机枚举、格式协商和取帧。
+//! UI 只依赖本模块导出的数据类型。
 
-#[cfg(target_os = "linux")]
 mod decode;
-#[cfg(target_os = "linux")]
 mod enumerate;
-#[cfg(target_os = "linux")]
-mod format;
+mod pipeline;
 mod recording;
 mod session;
 mod storage;
 
-#[cfg(target_os = "linux")]
-mod pipeline;
-#[cfg(not(target_os = "linux"))]
-#[path = "pipeline_unsupported.rs"]
-mod pipeline;
+use std::path::PathBuf;
 
-#[cfg(target_os = "linux")]
-use v4l::FourCC;
+use nokhwa::utils::{
+    CameraControl, CameraFormat, CameraIndex, ControlValueDescription, ControlValueSetter,
+    KnownCameraControl, KnownCameraControlFlag,
+};
 
-#[cfg(target_os = "linux")]
 pub use enumerate::list_cameras;
-#[cfg(not(target_os = "linux"))]
-pub fn list_cameras() -> Vec<CameraInfo> {
-    Vec::new()
-}
 pub use recording::RecordingState;
-pub use session::{CameraSnapshot, CaptureSession};
+pub use session::{CameraSnapshot, CaptureSession, SessionReaper};
 pub use storage::{recording_path, snapshot_path};
-
-/// 当前平台是否已经接入真实的相机采集后端。
-pub const CAPTURE_SUPPORTED: bool = cfg!(target_os = "linux");
 
 use crate::vision::Detection;
 
-/// 一个已经枚举到的采集设备。
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// 一个相机设备。
+#[derive(Clone, Debug)]
 pub struct CameraInfo {
-    /// 设备节点，例如 `/dev/video0`。
-    pub device: std::path::PathBuf,
-    /// 设备序号（`videoN` 中的 N）。
+    /// 应用内部的稳定 key（也作为启用/禁用集合的键）。
+    pub device: PathBuf,
+    /// 用于文件名和排序的数字序号。
     pub index: u32,
-    /// 驱动报告的设备名称。
     pub name: String,
-    pub driver: String,
-    pub bus: String,
+    pub description: String,
+    /// 后端附加信息，Linux 下通常是 `/dev/videoN`。
+    pub misc: String,
+    pub nokhwa_index: CameraIndex,
 }
 
 impl CameraInfo {
-    /// 用于 UI 展示的简短名称。
     pub fn short_name(&self) -> &str {
         self.name.split(':').next().unwrap_or(&self.name).trim()
     }
-}
 
-/// 当前支持的像素格式。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PixelFormat {
-    /// Motion-JPEG，USB 高分辨率下带宽占用最小。
-    Mjpeg,
-    /// YUYV 4:2:2，未压缩格式。
-    Yuyv,
-}
-
-impl PixelFormat {
-    #[cfg(target_os = "linux")]
-    pub fn fourcc(self) -> FourCC {
-        match self {
-            Self::Mjpeg => FourCC::new(b"MJPG"),
-            Self::Yuyv => FourCC::new(b"YUYV"),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Mjpeg => "MJPG",
-            Self::Yuyv => "YUYV",
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn from_fourcc(fourcc: FourCC) -> Option<Self> {
-        match &fourcc.repr {
-            b"MJPG" => Some(Self::Mjpeg),
-            b"YUYV" => Some(Self::Yuyv),
-            _ => None,
+    pub fn detail(&self) -> &str {
+        if self.misc.is_empty() {
+            &self.description
+        } else {
+            &self.misc
         }
     }
 }
 
-/// 实际协商到的采集参数。
-#[derive(Clone, Copy, Debug)]
+/// 实际采集参数。
+#[derive(Clone, Debug)]
 pub struct StreamInfo {
     pub width: u32,
     pub height: u32,
-    pub format: PixelFormat,
+    pub format: String,
+}
+
+/// 一个可调节的相机控制项。
+#[derive(Clone, Debug)]
+pub struct ControlInfo {
+    pub id: KnownCameraControl,
+    pub name: String,
+    pub kind: ControlKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum ControlKind {
+    Integer {
+        min: i64,
+        max: i64,
+        step: i64,
+        value: i64,
+    },
+    Boolean {
+        value: bool,
+    },
+    Enum {
+        value: i64,
+        possible: Vec<i64>,
+    },
+}
+
+impl ControlInfo {
+    pub fn from_control(control: &CameraControl) -> Option<Self> {
+        if control.flag().iter().any(|flag| {
+            matches!(
+                flag,
+                KnownCameraControlFlag::ReadOnly | KnownCameraControlFlag::Disabled
+            )
+        }) {
+            return None;
+        }
+
+        let kind = match control.description() {
+            ControlValueDescription::IntegerRange {
+                min,
+                max,
+                value,
+                step,
+                ..
+            } => ControlKind::Integer {
+                min: *min,
+                max: *max,
+                step: (*step).max(1),
+                value: *value,
+            },
+            ControlValueDescription::Boolean { value, .. } => {
+                ControlKind::Boolean { value: *value }
+            }
+            ControlValueDescription::Enum {
+                value, possible, ..
+            } => ControlKind::Enum {
+                value: *value,
+                possible: possible.clone(),
+            },
+            _ => return None,
+        };
+
+        Some(Self {
+            id: control.control(),
+            name: control.name().to_string(),
+            kind,
+        })
+    }
+
+    pub fn value_label(&self) -> String {
+        match &self.kind {
+            ControlKind::Integer { value, .. } => value.to_string(),
+            ControlKind::Boolean { value } => {
+                if *value {
+                    "On".to_string()
+                } else {
+                    "Off".to_string()
+                }
+            }
+            ControlKind::Enum { value, .. } => value.to_string(),
+        }
+    }
+
+    pub fn can_step(&self) -> bool {
+        matches!(
+            self.kind,
+            ControlKind::Integer { .. } | ControlKind::Enum { .. }
+        )
+    }
+
+    pub fn adjust(&self, forward: bool) -> Option<ControlValueSetter> {
+        match &self.kind {
+            ControlKind::Integer {
+                min,
+                max,
+                step,
+                value,
+            } => {
+                let delta = if forward { *step } else { -*step };
+                Some(ControlValueSetter::Integer(
+                    value.saturating_add(delta).clamp(*min, *max),
+                ))
+            }
+            ControlKind::Boolean { value } => Some(ControlValueSetter::Boolean(!value)),
+            ControlKind::Enum { value, possible } => {
+                if possible.is_empty() {
+                    return None;
+                }
+                let index = possible.iter().position(|item| item == value)?;
+                let next = if forward {
+                    (index + 1) % possible.len()
+                } else {
+                    (index + possible.len() - 1) % possible.len()
+                };
+                Some(ControlValueSetter::EnumValue(possible[next]))
+            }
+        }
+    }
+}
+
+/// 相机支持的格式和可调参数。
+#[derive(Clone, Debug)]
+pub struct CameraCapabilities {
+    pub current: CameraFormat,
+    pub formats: Vec<CameraFormat>,
+    pub controls: Vec<ControlInfo>,
+}
+
+/// UI → 采集线程的命令。
+pub(crate) enum CameraCommand {
+    StartRecording(PathBuf),
+    StopRecording,
+    SetFormat(CameraFormat),
+    SetControl {
+        id: KnownCameraControl,
+        value: ControlValueSetter,
+    },
 }
 
 /// 相机会话的对外状态。
@@ -127,7 +221,7 @@ impl CameraStatus {
 pub struct Frame {
     pub width: u32,
     pub height: u32,
-    /// 紧凑排列的 RGBA8 像素，长度应为 `width * height * 4`。
+    /// 紧凑排列的 RGBA8 像素，长度为 `width * height * 4`。
     pub pixels: Vec<u8>,
     /// 采集侧的平滑帧率。
     pub capture_fps: f32,
