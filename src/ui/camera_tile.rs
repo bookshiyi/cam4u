@@ -398,9 +398,19 @@ impl CameraTile {
 
     fn render_badges(&self) -> AnyElement {
         let status_tag = match &self.status {
-            CameraStatus::Connecting => Tag::warning().child("CONNECTING"),
-            CameraStatus::Streaming(_) => Tag::success().child("LIVE"),
-            CameraStatus::Error(_) => Tag::danger().child("ERROR"),
+            CameraStatus::Connecting => Some(
+                Tag::warning()
+                    .rounded_full()
+                    .child("CONNECTING")
+                    .into_any_element(),
+            ),
+            CameraStatus::Streaming(_) => None,
+            CameraStatus::Error(_) => Some(
+                Tag::danger()
+                    .rounded_full()
+                    .child("ERROR")
+                    .into_any_element(),
+            ),
         };
 
         let stats = self.stream_info().map(|stream| {
@@ -432,7 +442,7 @@ impl CameraTile {
             .flex()
             .items_center()
             .gap_1()
-            .child(status_tag.rounded_full())
+            .when_some(status_tag, |element, tag| element.child(tag))
             .when_some(recording, |element, recording| element.child(recording))
             .when_some(stats, |element, stats| {
                 element.child(Tag::secondary().rounded_full().child(stats))
@@ -548,18 +558,6 @@ impl CameraTile {
             record_button = record_button.danger();
         }
 
-        let gpu = if self.gpu_available {
-            format!("G~{:.0}%", self.gpu_percent)
-        } else {
-            "G N/A".to_string()
-        };
-        let metrics = format!(
-            "{:.0} fps · C{:.0}% · {gpu} · {}",
-            self.capture_fps,
-            self.cpu_percent,
-            format_bytes(self.memory_bytes)
-        );
-
         div()
             .flex()
             .flex_col()
@@ -638,27 +636,15 @@ impl CameraTile {
                     ),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(theme::muted())
-                            .truncate()
-                            .child(SharedString::from(device)),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(theme::muted())
-                            .child(SharedString::from(metrics)),
-                    ),
+                div().flex().items_center().justify_between().gap_2().child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(theme::muted())
+                        .truncate()
+                        .child(SharedString::from(device)),
+                ),
             )
             .into_any_element()
     }
