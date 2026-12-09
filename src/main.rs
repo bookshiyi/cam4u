@@ -1,3 +1,7 @@
+// 非 Linux 平台的采集后端尚未实现，录像 / 会话 / 视觉相关类型暂时不会被构造，
+// 统一允许 dead_code，避免 macOS / Windows 构建产生无用警告。
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
 mod app;
 mod camera;
 mod ui;
