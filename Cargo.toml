@@ -20,6 +20,7 @@ gpui-kit = { version = "0.13", default-features = false, features = [
 ] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
+tracking-allocator = { version = "0.4", default-features = false }
 zune-jpeg = "0.5.15"
 
 [target.'cfg(target_os = "linux")'.dependencies]

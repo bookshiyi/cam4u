@@ -2,78 +2,132 @@
 //!
 //! - **CPU**：Linux 下轮询 `/proc/self/task/<tid>/stat`，按两次采样之间消耗的
 //!   CPU 时间计算占用率（单线程最高约 100%）。
-//! - **内存**：全局分配器在每次分配前加一个小 header，记录这次分配来自哪个
-//!   相机线程；释放时（即使发生在 UI 线程）再把字节数归还给对应的相机。
-//!   因此统计的是「该相机线程申请、当前仍然存活的堆内存」。
+//! - **内存**：使用 [`tracking_allocator`] 的 allocation group 机制，把采集线程
+//!   里申请的堆内存记到对应相机；即使内存在 UI 线程释放，也会归还给原相机。
+//!   因此统计的是「该相机线程申请、当前仍然存活的 Rust 堆内存」。
 //! - **FPS**：由 UI 直接从最新帧的 `capture_fps` 读取，不需要在这里统计。
 //!
 //! 说明：内存统计只覆盖 Rust 堆分配，不包含内核 mmap 缓冲和 GPU 纹理；
 //! ffmpeg 录像子进程的 CPU/内存也不计入对应相机。
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-use std::ptr;
 use std::sync::Mutex;
-#[cfg(target_os = "linux")]
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
-/// 可跟踪的相机线程数量上限。
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
+
+use tracking_allocator::{AllocationGroupId, AllocationGroupToken, AllocationTracker};
+
+/// 可跟踪的相机内存组上限。
 ///
-/// 每个槽位只泄露一个 `AtomicU64`（8 字节）；这里留足重试/热插拔的空间，
-/// 避免反复重连后槽位耗尽。正常使用远达不到该数量。
-const MAX_SLOTS: usize = 4096;
+/// 每个组只占一个 `AtomicU64`（8 字节）；这里留足重试/热插拔的空间。
+const MAX_GROUPS: usize = 4096;
 
-static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
-static SLOT_MEMORY: [AtomicPtr<AtomicU64>; MAX_SLOTS] =
-    [const { AtomicPtr::new(ptr::null_mut()) }; MAX_SLOTS];
+/// 每个 allocation group 当前存活的堆内存字节数。
+static GROUP_MEMORY: [AtomicU64; MAX_GROUPS] = [const { AtomicU64::new(0) }; MAX_GROUPS];
 
-thread_local! {
-    /// 当前线程所属的相机槽位；-1 表示不统计（UI 线程、临时线程等）。
-    static CURRENT_SLOT: Cell<i32> = const { Cell::new(-1) };
+/// 把 `tracking_allocator` 的分配/释放事件记到对应的相机组。
+struct CameraTracker;
+
+impl AllocationTracker for CameraTracker {
+    fn allocated(
+        &self,
+        _addr: usize,
+        object_size: usize,
+        _wrapped_size: usize,
+        group_id: AllocationGroupId,
+    ) {
+        if let Some(counter) = GROUP_MEMORY.get(group_id.as_usize().get()) {
+            counter.fetch_add(object_size as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn deallocated(
+        &self,
+        _addr: usize,
+        object_size: usize,
+        _wrapped_size: usize,
+        source_group_id: AllocationGroupId,
+        _current_group_id: AllocationGroupId,
+    ) {
+        if let Some(counter) = GROUP_MEMORY.get(source_group_id.as_usize().get()) {
+            counter.fetch_sub(object_size as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+/// 安装全局分配跟踪器；必须在启动任何相机之前调用一次。
+pub fn init() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        if let Err(error) =
+            tracking_allocator::AllocationRegistry::set_global_tracker(CameraTracker)
+        {
+            log::warn!("camera metrics: failed to install allocation tracker: {error:?}");
+        }
+        tracking_allocator::AllocationRegistry::enable_tracking();
+    });
 }
 
 /// 单个相机线程的运行时指标。
 pub struct CameraMetrics {
-    slot: i32,
-    /// 指向全局槽位中的同一个原子计数器；使用泄露的 `Box` 保证生命周期。
-    memory: &'static AtomicU64,
+    group: Option<AllocationGroupId>,
     cpu_percent_bits: AtomicU32,
     tid: AtomicI32,
     cpu_last: Mutex<Option<(Instant, u64)>>,
 }
 
 impl CameraMetrics {
-    /// 注册一个新的相机指标槽位。
-    pub fn register() -> Self {
-        let memory: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
-        let raw_slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
-        let slot = if raw_slot < MAX_SLOTS {
-            SLOT_MEMORY[raw_slot].store(memory as *const _ as *mut _, Ordering::Release);
-            raw_slot as i32
-        } else {
-            log::warn!("camera metrics: too many slots, memory tracking disabled");
-            -1
-        };
+    /// 注册一个新的相机指标组。
+    ///
+    /// 返回的 token 需要移动到采集线程里并调用 `enter()`，该线程的堆分配才会
+    /// 记到这个相机上。
+    pub fn register() -> (Self, Option<AllocationGroupToken>) {
+        let token = AllocationGroupToken::register();
+        let group = token.as_ref().map(|token| token.id());
 
-        Self {
-            slot,
-            memory,
-            cpu_percent_bits: AtomicU32::new(0.0f32.to_bits()),
-            tid: AtomicI32::new(0),
-            cpu_last: Mutex::new(None),
-        }
+        (
+            Self {
+                group,
+                cpu_percent_bits: AtomicU32::new(0.0f32.to_bits()),
+                tid: AtomicI32::new(0),
+                cpu_last: Mutex::new(None),
+            },
+            token,
+        )
     }
 
     /// 当前相机线程仍存活的堆内存字节数。
     pub fn memory_bytes(&self) -> u64 {
-        self.memory.load(Ordering::Relaxed)
+        let Some(group) = self.group.as_ref() else {
+            return 0;
+        };
+        GROUP_MEMORY
+            .get(group.as_usize().get())
+            .map(|counter| counter.load(Ordering::Relaxed))
+            .unwrap_or(0)
     }
 
     /// 最近一次采样得到的 CPU 占用率（百分比）。
     pub fn cpu_percent(&self) -> f32 {
         f32::from_bits(self.cpu_percent_bits.load(Ordering::Relaxed))
+    }
+
+    /// 采集线程启动时调用：记录 TID 和第一次 CPU 基线。
+    pub fn start_thread(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            let tid = unsafe { libc::gettid() };
+            self.tid.store(tid, Ordering::Relaxed);
+
+            if let Ok(mut last) = self.cpu_last.lock()
+                && last.is_none()
+                && let Some(ticks) = read_thread_ticks(tid)
+            {
+                *last = Some((Instant::now(), ticks));
+            }
+        }
     }
 
     /// 采样一次 CPU 占用率，建议每秒调用一次。
@@ -105,121 +159,6 @@ impl CameraMetrics {
             }
             *last = Some((now, ticks));
         }
-    }
-}
-
-/// 把当前线程标记为某个相机的采集线程。
-///
-/// guard 存活期间，该线程的所有堆分配都会计入对应相机的内存。
-pub fn attach(metrics: &CameraMetrics) -> AttachGuard {
-    #[cfg(target_os = "linux")]
-    {
-        let tid = unsafe { libc::gettid() };
-        metrics.tid.store(tid, Ordering::Relaxed);
-        // 先记录一次基线，1 秒后的第一次采样就有意义。
-        if let Ok(mut last) = metrics.cpu_last.lock()
-            && last.is_none()
-            && let Some(ticks) = read_thread_ticks(tid)
-        {
-            *last = Some((Instant::now(), ticks));
-        }
-    }
-
-    let previous = CURRENT_SLOT
-        .try_with(|slot| slot.replace(metrics.slot))
-        .unwrap_or(-1);
-    AttachGuard { previous }
-}
-
-pub struct AttachGuard {
-    previous: i32,
-}
-
-impl Drop for AttachGuard {
-    fn drop(&mut self) {
-        let _ = CURRENT_SLOT.try_with(|slot| slot.set(self.previous));
-    }
-}
-
-/// 统计用全局分配器：给每个分配加 header，按相机线程归属内存。
-pub struct TrackingAllocator;
-
-#[derive(Clone, Copy)]
-struct Header {
-    size: usize,
-    slot: i32,
-}
-
-const HEADER_SIZE: usize = std::mem::size_of::<Header>();
-
-unsafe impl GlobalAlloc for TrackingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let align = layout.align().max(std::mem::align_of::<Header>());
-        let offset = align_up(HEADER_SIZE, align);
-        let Some(total) = layout.size().checked_add(offset) else {
-            return ptr::null_mut();
-        };
-        let Ok(full) = Layout::from_size_align(total, align) else {
-            return ptr::null_mut();
-        };
-
-        let base = unsafe { System.alloc(full) };
-        if base.is_null() {
-            return base;
-        }
-
-        let slot = current_slot();
-        unsafe {
-            (base as *mut Header).write(Header {
-                size: layout.size(),
-                slot,
-            });
-        }
-        add_memory(slot, layout.size() as u64);
-
-        unsafe { base.add(offset) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        let align = layout.align().max(std::mem::align_of::<Header>());
-        let offset = align_up(HEADER_SIZE, align);
-        let base = unsafe { ptr.sub(offset) };
-        let header = unsafe { (base as *const Header).read() };
-
-        sub_memory(header.slot, header.size as u64);
-
-        let full = unsafe { Layout::from_size_align_unchecked(header.size + offset, align) };
-        unsafe { System.dealloc(base, full) };
-    }
-}
-
-fn align_up(value: usize, align: usize) -> usize {
-    (value + align - 1) & !(align - 1)
-}
-
-fn current_slot() -> i32 {
-    CURRENT_SLOT.try_with(Cell::get).unwrap_or(-1)
-}
-
-fn slot_counter(slot: i32) -> Option<&'static AtomicU64> {
-    let index = usize::try_from(slot).ok()?;
-    let ptr = SLOT_MEMORY.get(index)?.load(Ordering::Acquire);
-    if ptr.is_null() {
-        None
-    } else {
-        Some(unsafe { &*ptr })
-    }
-}
-
-fn add_memory(slot: i32, bytes: u64) {
-    if let Some(counter) = slot_counter(slot) {
-        counter.fetch_add(bytes, Ordering::Relaxed);
-    }
-}
-
-fn sub_memory(slot: i32, bytes: u64) {
-    if let Some(counter) = slot_counter(slot) {
-        counter.fetch_sub(bytes, Ordering::Relaxed);
     }
 }
 
@@ -266,11 +205,12 @@ mod tests {
     }
 
     #[test]
-    fn allocations_are_attributed_to_the_attached_thread() {
-        let metrics = CameraMetrics::register();
+    fn allocations_are_attributed_to_the_entered_group() {
+        init();
+        let (metrics, mut token) = CameraMetrics::register();
         let baseline = metrics.memory_bytes();
 
-        let guard = attach(&metrics);
+        let guard = token.as_mut().map(|token| token.enter());
         // `black_box` 防止优化器把未使用的堆分配直接删掉。
         let boxed = std::hint::black_box(Box::new([0u8; 4096]));
         assert!(metrics.memory_bytes() >= baseline + 4096);
@@ -282,11 +222,12 @@ mod tests {
 
     #[test]
     fn cross_thread_free_returns_memory_to_the_camera() {
-        let metrics = std::sync::Arc::new(CameraMetrics::register());
-        let worker_metrics = std::sync::Arc::clone(&metrics);
+        init();
+        let (metrics, mut token) = CameraMetrics::register();
+        let metrics = std::sync::Arc::new(metrics);
 
         let buffer = std::thread::spawn(move || {
-            let _guard = attach(&worker_metrics);
+            let _guard = token.as_mut().map(|token| token.enter());
             std::hint::black_box(vec![0u8; 4096])
         })
         .join()

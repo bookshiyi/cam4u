@@ -1,6 +1,7 @@
 //! 应用 UI：顶栏、相机网格与空状态。
 
 pub mod camera_tile;
+pub mod metrics;
 pub mod theme;
 
 use std::collections::{BTreeMap, BTreeSet};

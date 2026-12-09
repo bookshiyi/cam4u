@@ -1,6 +1,6 @@
 //! 应用根视图：持有采集会话与相机磁贴，负责布局和生命周期。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -11,7 +11,12 @@ use gpui_kit::{Context, IntoElement, Render, Window, div, prelude::*, px};
 use crate::camera::{
     CameraInfo, CameraSnapshot, CaptureSession, list_cameras, recording_path, snapshot_path,
 };
+use crate::gpu::GpuSampler;
+use crate::ui::metrics::MetricsPoint;
 use crate::ui::{self, camera_tile::CameraTile, theme};
+
+/// 顶部汇总栏保留的采样点数（1 秒一个点，即最近一分钟）。
+const SUMMARY_HISTORY_LEN: usize = 60;
 
 pub struct Cam4uApp {
     cameras: Vec<CameraTile>,
@@ -23,6 +28,12 @@ pub struct Cam4uApp {
     enabled: BTreeSet<PathBuf>,
     /// 单相机聚焦视图。
     focused: Option<PathBuf>,
+    /// 进程级 GPU 占用采样。
+    gpu: GpuSampler,
+    /// 所有相机最近一次汇总值。
+    summary: MetricsPoint,
+    /// 所有相机的历史汇总曲线。
+    summary_history: VecDeque<MetricsPoint>,
 }
 
 impl Cam4uApp {
@@ -33,6 +44,9 @@ impl Cam4uApp {
             discovered: BTreeMap::new(),
             enabled: BTreeSet::new(),
             focused: None,
+            gpu: GpuSampler::new(),
+            summary: MetricsPoint::default(),
+            summary_history: VecDeque::with_capacity(SUMMARY_HISTORY_LEN),
         };
 
         app.apply_scan(list_cameras(), true, cx);
@@ -111,11 +125,38 @@ impl Cam4uApp {
         cx.notify();
     }
 
-    /// 每秒调用：采样所有相机的 CPU/内存并追加历史点。
+    /// 每秒调用：采样 GPU、各相机的 CPU/内存，并追加汇总历史点。
     fn sample_metrics(&mut self, cx: &mut Context<Self>) {
-        for tile in &mut self.cameras {
-            tile.sample_metrics();
+        let gpu = self.gpu.sample();
+
+        // 进程 GPU 无法直接拆分到相机，按「分辨率 × 帧率」分摊。
+        let weights: Vec<f64> = self.cameras.iter().map(|tile| tile.gpu_weight()).collect();
+        let total_weight: f64 = weights.iter().sum();
+
+        let mut summary = MetricsPoint {
+            gpu_available: gpu.is_some(),
+            ..MetricsPoint::default()
+        };
+
+        for (tile, weight) in self.cameras.iter_mut().zip(weights) {
+            let share = gpu.and_then(|total_gpu| {
+                (total_weight > 0.0 && weight > 0.0)
+                    .then(|| (total_gpu as f64 * weight / total_weight) as f32)
+            });
+
+            let point = tile.sample_metrics(share);
+            summary.fps += point.fps;
+            summary.cpu += point.cpu;
+            summary.gpu += point.gpu;
+            summary.ram_bytes += point.ram_bytes;
         }
+
+        if self.summary_history.len() >= SUMMARY_HISTORY_LEN {
+            self.summary_history.pop_front();
+        }
+        self.summary_history.push_back(summary);
+        self.summary = summary;
+
         cx.notify();
     }
 
@@ -501,6 +542,10 @@ impl Render for Cam4uApp {
                     focused,
                 },
                 cx,
+            ))
+            .child(ui::metrics::metrics_bar(
+                self.summary,
+                &self.summary_history,
             ))
             .when_some(selector, |element, selector| element.child(selector))
             .child(div().flex_1().min_h_0().p(px(theme::GAP)).child(body))

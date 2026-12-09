@@ -1,12 +1,14 @@
 mod app;
 mod camera;
+mod gpu;
 mod metrics;
 mod ui;
 mod vision;
 
-/// 按相机线程统计堆内存占用；见 [`metrics`]。
+/// 按相机分配组统计堆内存占用；见 [`metrics`]。
 #[global_allocator]
-static GLOBAL_ALLOCATOR: metrics::TrackingAllocator = metrics::TrackingAllocator;
+static GLOBAL_ALLOCATOR: tracking_allocator::Allocator<std::alloc::System> =
+    tracking_allocator::Allocator::system();
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{App, AppContext, Bounds, TaskExt, WindowBounds, WindowOptions, px, size};
@@ -15,6 +17,9 @@ use crate::app::Cam4uApp;
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
+    // 必须在启动相机之前安装分配跟踪器。
+    metrics::init();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)

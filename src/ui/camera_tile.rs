@@ -4,7 +4,6 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::chart::LineChart;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::{
@@ -16,19 +15,12 @@ use image::{Frame as ImageFrame, RgbaImage};
 use crate::app::Cam4uApp;
 use crate::camera::{CameraInfo, CameraSnapshot, CameraStatus, RecordingState, StreamInfo};
 use crate::metrics::CameraMetrics;
+use crate::ui::metrics::{MetricsPoint, format_bytes, metric_card};
 use crate::ui::theme;
 use crate::vision::{Detection, DetectionKind, NormalizedRect};
 
 /// 每个相机保留的历史采样点数（1 秒一个点，即最近一分钟）。
 const HISTORY_LEN: usize = 60;
-
-/// 一个时间点的资源采样。
-#[derive(Clone, Copy)]
-struct MetricSample {
-    fps: f32,
-    cpu: f32,
-    ram_bytes: u64,
-}
 
 /// 相机磁贴的显示状态。
 ///
@@ -42,8 +34,10 @@ pub struct CameraTile {
     capture_fps: f32,
     /// 采集线程的 CPU/内存指标；启动失败或占位磁贴为 `None`。
     metrics: Option<Arc<CameraMetrics>>,
-    history: VecDeque<MetricSample>,
+    history: VecDeque<MetricsPoint>,
     cpu_percent: f32,
+    gpu_percent: f32,
+    gpu_available: bool,
     memory_bytes: u64,
     show_metrics: bool,
 }
@@ -60,6 +54,8 @@ impl CameraTile {
             metrics,
             history: VecDeque::with_capacity(HISTORY_LEN),
             cpu_percent: 0.0,
+            gpu_percent: 0.0,
+            gpu_available: false,
             memory_bytes: 0,
             show_metrics: false,
         }
@@ -73,28 +69,50 @@ impl CameraTile {
         }
     }
 
-    /// 采样一次该相机的 CPU/内存，并追加到历史曲线。
-    pub fn sample_metrics(&mut self) {
+    /// 该相机在 GPU 分摊中的权重：分辨率 × 帧率。
+    ///
+    /// 进程级 GPU 占用无法直接拆分到相机，UI 按实际预览吞吐量分摊。
+    pub fn gpu_weight(&self) -> f64 {
+        if !self.status.is_live() {
+            return 0.0;
+        }
+        let Some(stream) = self.stream_info() else {
+            return 0.0;
+        };
+        (stream.width as f64) * (stream.height as f64) * (self.capture_fps.max(0.0) as f64)
+    }
+
+    /// 采样一次该相机的 CPU/GPU/内存，并追加到历史曲线。
+    ///
+    /// `gpu_share` 是进程 GPU 占用中分摊给这个相机的部分。
+    pub fn sample_metrics(&mut self, gpu_share: Option<f32>) -> MetricsPoint {
         let Some(metrics) = self.metrics.as_ref() else {
-            return;
+            return MetricsPoint::default();
         };
 
         metrics.sample_cpu();
         self.cpu_percent = metrics.cpu_percent();
         self.memory_bytes = metrics.memory_bytes();
+        self.gpu_percent = gpu_share.unwrap_or(0.0);
+        self.gpu_available = gpu_share.is_some();
 
-        if !self.status.is_live() {
-            return;
-        }
-
-        if self.history.len() >= HISTORY_LEN {
-            self.history.pop_front();
-        }
-        self.history.push_back(MetricSample {
-            fps: self.capture_fps,
+        let live = self.status.is_live();
+        let sample = MetricsPoint {
+            fps: if live { self.capture_fps } else { 0.0 },
             cpu: self.cpu_percent,
+            gpu: self.gpu_percent,
             ram_bytes: self.memory_bytes,
-        });
+            gpu_available: self.gpu_available,
+        };
+
+        if live {
+            if self.history.len() >= HISTORY_LEN {
+                self.history.pop_front();
+            }
+            self.history.push_back(sample);
+        }
+
+        sample
     }
 
     pub fn toggle_metrics(&mut self) {
@@ -215,26 +233,44 @@ impl CameraTile {
             .into_any_element()
     }
 
-    /// FPS / CPU / RAM 最近一分钟的曲线。
+    /// FPS / CPU / GPU / RAM 最近一分钟的曲线。
     fn render_metrics_panel(&self) -> AnyElement {
         let device = self.info.device.display().to_string();
-        let data: Vec<(usize, MetricSample)> = self
+        let fps_data: Vec<(usize, f32)> = self
             .history
             .iter()
             .enumerate()
-            .map(|(index, sample)| (index, *sample))
+            .map(|(index, point)| (index, point.fps))
+            .collect();
+        let cpu_data: Vec<(usize, f32)> = self
+            .history
+            .iter()
+            .enumerate()
+            .map(|(index, point)| (index, point.cpu))
+            .collect();
+        let gpu_data: Vec<(usize, f32)> = self
+            .history
+            .iter()
+            .enumerate()
+            .map(|(index, point)| (index, point.gpu))
+            .collect();
+        let ram_data: Vec<(usize, f32)> = self
+            .history
+            .iter()
+            .enumerate()
+            .map(|(index, point)| (index, point.ram_bytes as f32 / 1_048_576.0))
             .collect();
 
         let panel = div()
             .flex()
-            .items_center()
-            .gap_3()
+            .flex_col()
+            .gap_2()
             .px_3()
             .py_2()
             .border_t_1()
             .border_color(theme::border());
 
-        if data.len() < 2 {
+        if self.history.len() < 2 {
             return panel
                 .child(
                     div()
@@ -250,34 +286,59 @@ impl CameraTile {
                 .into_any_element();
         }
 
+        let gpu_value = if self.gpu_available {
+            format!("{:.1}%", self.gpu_percent)
+        } else {
+            "N/A".to_string()
+        };
+
         panel
-            .child(metric_card(
-                "FPS",
-                format!("{:.0}", self.capture_fps),
-                theme::success().into(),
-                data.clone(),
-                metric_fps,
-                None,
-                format!("fps-chart-{device}"),
-            ))
-            .child(metric_card(
-                "CPU",
-                format!("{:.0}%", self.cpu_percent),
-                theme::warning().into(),
-                data.clone(),
-                metric_cpu,
-                Some((0.0, 100.0)),
-                format!("cpu-chart-{device}"),
-            ))
-            .child(metric_card(
-                "RAM",
-                format_bytes(self.memory_bytes),
-                theme::qr().into(),
-                data,
-                metric_ram,
-                None,
-                format!("ram-chart-{device}"),
-            ))
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(metric_card(
+                        format!("fps-chart-{device}"),
+                        "FPS",
+                        format!("{:.0}", self.capture_fps),
+                        theme::success().into(),
+                        fps_data,
+                        None,
+                        48.0,
+                    ))
+                    .child(metric_card(
+                        format!("cpu-chart-{device}"),
+                        "CPU",
+                        format!("{:.0}%", self.cpu_percent),
+                        theme::warning().into(),
+                        cpu_data,
+                        Some((0.0, 100.0)),
+                        48.0,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(metric_card(
+                        format!("gpu-chart-{device}"),
+                        "GPU est.",
+                        gpu_value,
+                        theme::qr().into(),
+                        gpu_data,
+                        Some((0.0, 100.0)),
+                        48.0,
+                    ))
+                    .child(metric_card(
+                        format!("ram-chart-{device}"),
+                        "RAM",
+                        format_bytes(self.memory_bytes),
+                        theme::memory().into(),
+                        ram_data,
+                        None,
+                        48.0,
+                    )),
+            )
             .into_any_element()
     }
 
@@ -518,9 +579,14 @@ impl CameraTile {
                             .text_xs()
                             .text_color(theme::muted())
                             .child(SharedString::from(format!(
-                                "{:.0} fps · {:.0}% · {}",
+                                "{:.0} fps · CPU {:.0}% · {} · {}",
                                 self.capture_fps,
                                 self.cpu_percent,
+                                if self.gpu_available {
+                                    format!("GPU ~{:.0}%", self.gpu_percent)
+                                } else {
+                                    "GPU N/A".to_string()
+                                },
                                 format_bytes(self.memory_bytes)
                             ))),
                     )
@@ -555,90 +621,6 @@ impl CameraTile {
             CameraStatus::Streaming(stream) => Some(*stream),
             _ => None,
         }
-    }
-}
-
-fn metric_card(
-    title: &str,
-    value: String,
-    color: Hsla,
-    data: Vec<(usize, MetricSample)>,
-    value_fn: fn(&(usize, MetricSample)) -> f32,
-    domain: Option<(f32, f32)>,
-    id: String,
-) -> AnyElement {
-    let mut chart = LineChart::new(data)
-        .id(id)
-        .x(|(index, _)| index.to_string())
-        .y(value_fn)
-        .stroke(color)
-        .linear()
-        .x_axis(false)
-        .grid(false)
-        .interactive(false)
-        .appear(false)
-        .y_padding(2.0, 2.0);
-    if let Some((min, max)) = domain {
-        chart = chart.y_domain(min, max);
-    }
-
-    div()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_w_0()
-        .gap_1()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::muted())
-                        .child(SharedString::from(title.to_string())),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(color)
-                        .child(SharedString::from(value)),
-                ),
-        )
-        .child(div().h(px(48.0)).w_full().child(chart))
-        .into_any_element()
-}
-
-fn metric_fps(sample: &(usize, MetricSample)) -> f32 {
-    sample.1.fps
-}
-
-fn metric_cpu(sample: &(usize, MetricSample)) -> f32 {
-    sample.1.cpu
-}
-
-fn metric_ram(sample: &(usize, MetricSample)) -> f32 {
-    // 图表用 MB，避免大数值影响刻度。
-    sample.1.ram_bytes as f32 / 1_048_576.0
-}
-
-fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = KIB * 1024.0;
-    const GIB: f64 = MIB * 1024.0;
-    let bytes = bytes as f64;
-
-    if bytes >= GIB {
-        format!("{:.1} GB", bytes / GIB)
-    } else if bytes >= MIB {
-        format!("{:.1} MB", bytes / MIB)
-    } else if bytes >= KIB {
-        format!("{:.0} KB", bytes / KIB)
-    } else {
-        format!("{} B", bytes as u64)
     }
 }
 
