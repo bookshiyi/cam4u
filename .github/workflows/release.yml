@@ -129,3 +129,31 @@ jobs:
             - `cam4u-windows-x86_64` / `cam4u-windows-aarch64`：使用系统相机驱动；录像功能需要 `ffmpeg` 在 `PATH` 中。
 
             解压后直接运行 `cam4u`（Windows 为 `cam4u.exe`）。
+
+  winget-gate:
+    name: check winget token
+    runs-on: ubuntu-latest
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+    steps:
+      - id: check
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if [ -n "$WINGET_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  winget:
+    name: publish winget
+    needs: [release, winget-gate]
+    # 首次发布前需要手动提交一版 manifest；配置 WINGET_TOKEN 后自动更新。
+    if: ${{ needs.winget-gate.outputs.enabled == 'true' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/winget.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets: inherit
