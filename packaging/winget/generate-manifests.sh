@@ -10,6 +10,8 @@ version="${tag#v}"
 repo="${GITHUB_REPOSITORY:-bookshiyi/cam4u}"
 identifier="Bookshiyi.Cam4u"
 publisher="bookshiyi"
+manifest_version="1.28.0"
+schema_base="https://aka.ms/winget-manifest"
 out_dir="packaging/winget/${identifier}/${version}"
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
@@ -32,14 +34,16 @@ base_url="https://github.com/${repo}/releases/download/${tag}"
 mkdir -p "$out_dir"
 
 cat > "$out_dir/${identifier}.yaml" <<EOF
+# yaml-language-server: \$schema=${schema_base}.version.${manifest_version}.schema.json
 PackageIdentifier: ${identifier}
 PackageVersion: ${version}
 DefaultLocale: en-US
 ManifestType: version
-ManifestVersion: 1.10.0
+ManifestVersion: ${manifest_version}
 EOF
 
 cat > "$out_dir/${identifier}.installer.yaml" <<EOF
+# yaml-language-server: \$schema=${schema_base}.installer.${manifest_version}.schema.json
 PackageIdentifier: ${identifier}
 PackageVersion: ${version}
 InstallerType: zip
@@ -55,10 +59,11 @@ Installers:
     InstallerUrl: ${base_url}/cam4u-windows-aarch64.zip
     InstallerSha256: ${sha_arm64}
 ManifestType: installer
-ManifestVersion: 1.10.0
+ManifestVersion: ${manifest_version}
 EOF
 
 cat > "$out_dir/${identifier}.locale.en-US.yaml" <<EOF
+# yaml-language-server: \$schema=${schema_base}.defaultLocale.${manifest_version}.schema.json
 PackageIdentifier: ${identifier}
 PackageVersion: ${version}
 PackageLocale: en-US
@@ -80,7 +85,7 @@ Tags:
   - gpui
 ReleaseNotesUrl: https://github.com/${repo}/releases/tag/${tag}
 ManifestType: defaultLocale
-ManifestVersion: 1.10.0
+ManifestVersion: ${manifest_version}
 EOF
 
 echo "Generated manifests in ${out_dir}"
