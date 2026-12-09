@@ -121,17 +121,21 @@ impl FramePublisher {
 
 /// 在后台线程回收采集会话，避免 `join` 阻塞 GPUI 主线程。
 pub struct SessionReaper {
-    tx: CommandSender<CaptureSession>,
+    tx: CommandSender<(CaptureSession, Option<Sender<()>>)>,
 }
 
 impl SessionReaper {
     pub fn new() -> Self {
-        let (tx, rx) = mpsc::channel::<CaptureSession>();
+        let (tx, rx) = mpsc::channel::<(CaptureSession, Option<Sender<()>>)>();
         thread::Builder::new()
             .name("camera-reaper".to_string())
             .spawn(move || {
-                while let Ok(session) = rx.recv() {
+                while let Ok((session, done)) = rx.recv() {
+                    // Drop 会等待采集线程退出并关闭设备，必须在后台完成。
                     drop(session);
+                    if let Some(done) = done {
+                        let _ = done.try_send(());
+                    }
                 }
             })
             .expect("failed to spawn camera reaper");
@@ -139,7 +143,16 @@ impl SessionReaper {
     }
 
     pub fn reap(&self, session: CaptureSession) {
-        let _ = self.tx.send(session);
+        let _ = self.tx.send((session, None));
+    }
+
+    /// 回收会话，并在采集线程完全退出、设备已关闭后通知调用方。
+    ///
+    /// 重新打开同一个设备前必须等待这个信号，否则可能拿到 `EBUSY`。
+    pub fn reap_and_signal(&self, session: CaptureSession) -> Receiver<()> {
+        let (done, rx) = async_channel::bounded(1);
+        let _ = self.tx.send((session, Some(done)));
+        rx
     }
 }
 
