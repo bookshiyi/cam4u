@@ -34,6 +34,8 @@ pub struct Cam4uApp {
     summary: MetricsPoint,
     /// 所有相机的历史汇总曲线。
     summary_history: VecDeque<MetricsPoint>,
+    /// 是否显示 gpui-fps 自带的性能 HUD。
+    show_perf: bool,
 }
 
 impl Cam4uApp {
@@ -47,6 +49,7 @@ impl Cam4uApp {
             gpu: GpuSampler::new(),
             summary: MetricsPoint::default(),
             summary_history: VecDeque::with_capacity(SUMMARY_HISTORY_LEN),
+            show_perf: true,
         };
 
         app.apply_scan(list_cameras(), true, cx);
@@ -170,6 +173,12 @@ impl Cam4uApp {
             tile.toggle_metrics();
             cx.notify();
         }
+    }
+
+    /// 显示/隐藏 gpui-fps 的性能 HUD。
+    pub(crate) fn toggle_perf(&mut self, cx: &mut Context<Self>) {
+        self.show_perf = !self.show_perf;
+        cx.notify();
     }
 
     fn remove_camera(&mut self, device: &Path, cx: &mut Context<Self>) {
@@ -511,7 +520,7 @@ fn write_snapshot(tile: &CameraTile) -> Result<std::path::PathBuf, String> {
 }
 
 impl Render for Cam4uApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focused.is_some();
         let body = if let Some(tile) = self.focused_tile() {
             div().size_full().child(tile.render(cx)).into_any_element()
@@ -540,6 +549,7 @@ impl Render for Cam4uApp {
                         .count(),
                     has_frames: self.cameras.iter().any(|tile| tile.has_image()),
                     focused,
+                    perf_visible: self.show_perf,
                 },
                 cx,
             ))
@@ -548,6 +558,16 @@ impl Render for Cam4uApp {
                 &self.summary_history,
             ))
             .when_some(selector, |element, selector| element.child(selector))
-            .child(div().flex_1().min_h_0().p(px(theme::GAP)).child(body))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .p(px(theme::GAP))
+                    .child(body)
+                    .when(self.show_perf, |element| {
+                        element.child(gpui_fps::fps_monitor(window, cx))
+                    }),
+            )
     }
 }

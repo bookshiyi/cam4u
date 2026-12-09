@@ -18,6 +18,8 @@ gpui-kit = { version = "0.13", default-features = false, features = [
     "assets",
     "x11",
 ] }
+# GPUI 现成的性能 HUD：帧率、帧时间、进程 CPU/GPU/内存。
+gpui-fps = { version = "0.13", default-features = false, features = ["gpui-pre"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
 # 进程级 GPU 占用（Linux 读 DRM fdinfo，Windows 读 GPU Engine 计数器）。

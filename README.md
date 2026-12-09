@@ -42,7 +42,8 @@ macOS / Windows 目前由 `camera/pipeline_unsupported.rs` 提供可编译的占
   - RAM：按采集线程归属的 Rust 堆内存（`tracking-allocator` 分配组；不含内核 mmap 缓冲、GPU 纹理和 ffmpeg 子进程）
 - 顶部「All cameras」汇总栏：实时 FPS / CPU / GPU / RAM 和最近一分钟曲线
   - GPU 依赖驱动暴露 DRM fdinfo / GPU Engine 计数；不可用时显示 `N/A`
-- 指标实现尽量复用上游：GPU 用 [sysinfo](https://crates.io/crates/sysinfo) 的 `gpu` feature，堆内存用 [tracking-allocator](https://crates.io/crates/tracking-allocator)，图表用 gpui-kit 的 `LineChart`；进程级 FPS/帧时间 HUD 也可以直接换用 [gpui-fps](https://crates.io/crates/gpui-fps)
+- 顶部 `HUD` 按钮显示 [gpui-fps](https://crates.io/crates/gpui-fps) 自带的性能浮层：帧率、帧时间曲线、进程 CPU / GPU / 内存
+- 指标实现尽量复用上游：GPU 用 [sysinfo](https://crates.io/crates/sysinfo) 的 `gpu` feature，堆内存用 [tracking-allocator](https://crates.io/crates/tracking-allocator)，图表用 gpui-kit 的 `LineChart`，性能 HUD 用 `gpui-fps`
 - 设备自动检测：每 2 秒检查插拔；顶部复选框选择启用哪些相机，未启用的相机不采集、不显示
 - 单相机异常可在磁贴内 `Retry`，禁用其他相机释放带宽后会自动重试失败相机
 - 截图：保存当前画面为 PNG

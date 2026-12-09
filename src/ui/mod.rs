@@ -25,6 +25,7 @@ pub struct HeaderStats {
     pub recording_count: usize,
     pub has_frames: bool,
     pub focused: bool,
+    pub perf_visible: bool,
 }
 
 pub fn header(stats: HeaderStats, cx: &mut Context<Cam4uApp>) -> AnyElement {
@@ -59,12 +60,22 @@ pub fn header(stats: HeaderStats, cx: &mut Context<Cam4uApp>) -> AnyElement {
         app.toggle_all_recordings(window, cx);
     }));
 
+    let perf = Button::new("toggle-perf")
+        .label(if stats.perf_visible {
+            "Hide HUD"
+        } else {
+            "HUD"
+        })
+        .tooltip("Toggle the gpui-fps performance HUD")
+        .on_click(cx.listener(|app, _, _, cx| app.toggle_perf(cx)));
+
     let actions = div()
         .flex()
         .items_center()
         .gap_2()
         .child(snapshot_all)
         .child(record_all)
+        .child(perf)
         .when(stats.focused, |element| {
             element.child(
                 Button::new("show-grid")
