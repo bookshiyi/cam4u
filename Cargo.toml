@@ -64,3 +64,11 @@ opt-level = 3
 opt-level = 3
 lto = "fat"
 codegen-units = 1
+
+# zxing-cpp 的 CMake 构建类型由 Cargo 的 OPT_LEVEL/DEBUG 推导。
+# dev 下如果按 build script 默认的 Debug 构建，会在 Windows 上使用 /MDd，
+# 与 Rust MSVC 默认的 /MD 运行时冲突；这里让 zxing-cpp 的 CMake 构建走
+# Release 配置，同时业务代码仍保持 dev 的 opt-level=1。
+[profile.dev.package.zxing-cpp]
+opt-level = 3
+debug = false

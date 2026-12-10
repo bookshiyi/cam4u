@@ -75,12 +75,27 @@ jobs:
       - name: Build release
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Package (Unix)
-        if: runner.os != 'Windows'
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/cam4u" dist/
           cp README.md LICENSE dist/
+          tar -czf "${{ matrix.artifact }}.${{ matrix.archive }}" -C dist .
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          app="dist/cam4u.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp "target/${{ matrix.target }}/release/cam4u" "$app/Contents/MacOS/cam4u"
+          sed "s/__CAM4U_VERSION__/${version}/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+          cp README.md LICENSE dist/
+          # Ad-hoc 签名；正式分发仍建议后续做 Developer ID 签名和 notarization。
+          codesign --force --deep --sign - "$app"
           tar -czf "${{ matrix.artifact }}.${{ matrix.archive }}" -C dist .
 
       - name: Package (Windows)
@@ -125,10 +140,10 @@ jobs:
             ### 下载与运行
 
             - `cam4u-linux-x86_64` / `cam4u-linux-aarch64`：需要 Vulkan、X11 或 Wayland；录像功能需要 `ffmpeg` 在 `PATH` 中。
-            - `cam4u-macos-x86_64` / `cam4u-macos-aarch64`：首次运行需允许相机权限；录像功能需要 `ffmpeg`。
+            - `cam4u-macos-x86_64` / `cam4u-macos-aarch64`：解压后打开 `cam4u.app`；首次运行需允许相机权限（已包含 `NSCameraUsageDescription`）。如果系统阻止，请到“系统设置 → 隐私与安全性 → 相机”手动允许；录像功能需要 `ffmpeg`。
             - `cam4u-windows-x86_64` / `cam4u-windows-aarch64`：使用系统相机驱动；录像功能需要 `ffmpeg` 在 `PATH` 中。
 
-            解压后直接运行 `cam4u`（Windows 为 `cam4u.exe`）。
+            Linux / Windows 解压后直接运行 `cam4u`（Windows 为 `cam4u.exe`）；macOS 打开 `cam4u.app`。
 
   winget-gate:
     name: check winget token

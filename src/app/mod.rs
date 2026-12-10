@@ -13,7 +13,7 @@ mod view;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
-use gpui_kit::Context;
+use gpui_kit::{Context, Window};
 
 use self::camera_tile::CameraTile;
 use self::registry::CameraRegistry;
@@ -221,6 +221,50 @@ impl Cam4uApp {
         if self.settings.as_ref() == Some(device) {
             self.settings = None;
         }
+    }
+
+    /// 画面单击/双击处理：单击延时打开设置，双击切换聚焦视图。
+    ///
+    /// 单击延时是为了避免双击时的第一次 click 立刻打开设置面板。
+    pub(crate) fn handle_camera_click(
+        &mut self,
+        device: &CameraId,
+        click_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(token) = self
+            .cameras
+            .iter_mut()
+            .find(|tile| &tile.info.id == device)
+            .map(CameraTile::bump_click_token)
+        else {
+            return;
+        };
+
+        if click_count >= 2 {
+            window.toggle_fullscreen();
+            self.toggle_focus_camera(device, cx);
+            return;
+        }
+
+        let device = device.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let should_open = app
+                    .cameras
+                    .iter()
+                    .find(|tile| tile.info.id == device)
+                    .is_some_and(|tile| tile.click_token() == token);
+                if should_open {
+                    app.open_settings(&device, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn toggle_focus_camera(&mut self, device: &CameraId, cx: &mut Context<Self>) {

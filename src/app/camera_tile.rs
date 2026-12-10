@@ -7,9 +7,9 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, Corners, Hsla, ObjectFit, PathBuilder, Pixels, RenderImage,
-    SharedString, TextAlign, TextRun, Window, canvas, div, font as text_font, point, prelude::*,
-    px, quad, size,
+    AnyElement, App, Bounds, ClickEvent, Context, Corners, Hsla, ObjectFit, PathBuilder, Pixels,
+    RenderImage, SharedString, TextAlign, TextRun, Window, canvas, div, font as text_font, point,
+    prelude::*, px, quad, size,
 };
 use image::{Frame as ImageFrame, RgbaImage};
 
@@ -46,6 +46,8 @@ pub struct CameraTile {
     memory_bytes: u64,
     /// `None` 表示自动：网格里收起，聚焦视图里展开。
     show_metrics: Option<bool>,
+    /// 单击延时确认用的令牌；双击时递增，取消待执行的单击动作。
+    click_token: u64,
 }
 
 impl CameraTile {
@@ -67,6 +69,7 @@ impl CameraTile {
             // 网格里默认收起历史曲线，避免多相机/小窗口时压掉预览；
             // 进入单相机聚焦视图时会自动展开。
             show_metrics: None,
+            click_token: 0,
         }
     }
 
@@ -232,9 +235,11 @@ impl CameraTile {
                     .min_h_0()
                     .bg(gpui_kit::black())
                     .when(live, |element| {
-                        element.cursor_pointer().on_click(
-                            cx.listener(move |app, _, _, cx| app.toggle_focus_camera(&device, cx)),
-                        )
+                        element.cursor_pointer().on_click(cx.listener(
+                            move |app, event: &ClickEvent, window, cx| {
+                                app.handle_camera_click(&device, event.click_count(), window, cx);
+                            },
+                        ))
                     })
                     .child(self.render_surface())
                     .child(self.render_badges())
@@ -406,15 +411,6 @@ impl CameraTile {
             ),
         };
 
-        let stats = self.stream_info().map(|stream| {
-            format!(
-                "{}×{} · {}",
-                stream.width,
-                stream.height,
-                stream.format.as_str()
-            )
-        });
-
         let recording = match &self.recording {
             RecordingState::Recording { started_at, .. } => {
                 let elapsed = started_at.elapsed().as_secs();
@@ -437,9 +433,6 @@ impl CameraTile {
             .gap_1()
             .when_some(status_tag, |element, tag| element.child(tag))
             .when_some(recording, |element, recording| element.child(recording))
-            .when_some(stats, |element, stats| {
-                element.child(Tag::secondary().rounded_full().child(stats))
-            })
             .into_any_element()
     }
 
@@ -500,7 +493,18 @@ impl CameraTile {
 
     fn render_footer(&self, cx: &mut Context<Cam4uApp>, metrics_shown: bool) -> AnyElement {
         let device = self.info.id.to_string();
-        let detail = self.info.detail().to_string();
+        let info_line = self
+            .stream_info()
+            .map(|stream| {
+                format!(
+                    "{}×{} · {} · {}",
+                    stream.width,
+                    stream.height,
+                    stream.format.as_str(),
+                    self.info.id
+                )
+            })
+            .unwrap_or_else(|| self.info.detail().to_string());
         let live = self.status.is_live();
         let has_image = self.image.is_some();
         let is_recording = self.recording.is_recording();
@@ -558,7 +562,7 @@ impl CameraTile {
                                     .text_xs()
                                     .text_color(theme::muted())
                                     .truncate()
-                                    .child(SharedString::from(detail)),
+                                    .child(SharedString::from(info_line)),
                             ),
                     )
                     .child(
@@ -602,18 +606,16 @@ impl CameraTile {
                             ),
                     ),
             )
-            .child(
-                div().flex().items_center().justify_between().gap_2().child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .text_color(theme::muted())
-                        .truncate()
-                        .child(SharedString::from(device)),
-                ),
-            )
             .into_any_element()
+    }
+
+    pub(crate) fn bump_click_token(&mut self) -> u64 {
+        self.click_token = self.click_token.wrapping_add(1);
+        self.click_token
+    }
+
+    pub(crate) fn click_token(&self) -> u64 {
+        self.click_token
     }
 
     fn stream_info(&self) -> Option<&StreamInfo> {

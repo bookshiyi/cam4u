@@ -23,8 +23,9 @@ ROI 与条码识别已经接入，检测结果会实时叠加到相机预览上�
 | Windows | 🧪 CI 目标 | ✅ nokhwa / Media Foundation |
 
 采集统一走 `nokhwa`，Linux 使用 V4L2，macOS 使用 AVFoundation，Windows 使用 Media Foundation。
-macOS 首次运行需要授予相机权限；正式打包时需要在 `Info.plist` 添加
-`NSCameraUsageDescription`。
+macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app`，并自带
+`packaging/macos/Info.plist` 中的 `NSCameraUsageDescription`；如果系统阻止，
+可在“系统设置 → 隐私与安全性 → 相机”中手动允许。
 
 ## 功能现状
 
@@ -33,7 +34,7 @@ macOS 首次运行需要授予相机权限；正式打包时需要在 `Info.plis
 - 每相机独立采集线程，MJPEG / YUYV / NV12 等格式解码为 RGBA
 - 「只保留最新一帧」的邮箱机制，UI 卡顿时自动丢帧，不累积延迟
 - 响应式网格布局（1 / 2 / 3 列）
-- 点击画面进入单相机聚焦视图，`Grid` 返回网格
+- 单击画面打开设置面板；双击画面进入单相机聚焦视图并切换窗口全屏，`Grid` 返回网格
 - 实时帧率、分辨率、像素格式状态展示
 - 每相机 CPU / GPU / 内存占用统计：最近一分钟 FPS / CPU / GPU / RAM 历史曲线（基于 gpui-kit 的 `LineChart`）
   - 1–2 个相机时默认展开；更多相机时默认收起，避免小窗口压掉预览，点 `Stats` 可展开
@@ -141,7 +142,9 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-产物覆盖 Linux / macOS / Windows 的 x86_64 与 arm64，解压后直接运行 `cam4u`（Windows 为 `cam4u.exe`）。
+产物覆盖 Linux / macOS / Windows 的 x86_64 与 arm64。
+Linux / Windows 解压后直接运行 `cam4u`（Windows 为 `cam4u.exe`）；macOS 解压后打开
+`cam4u.app`，首次启动会请求相机权限。
 
 ## 架构
 
@@ -254,6 +257,6 @@ Canvas 绘制图像 + 绿色旋转框 + 紧邻框的识别文字
 
 - 格式选择默认优先 MJPEG 与可用分辨率；切换格式时会先停止流再重新打开，部分驱动仍可能拒绝某些组合。
 - 相机控制项由 nokhwa/驱动决定；未暴露的曝光、对焦等参数无法调节。
-- macOS 需要相机权限和正确的应用打包配置；Windows/macOS 的采集仍需在对应机器上验证权限和打包配置。
+- macOS 发布包使用 `cam4u.app` + `Info.plist` 申请相机权限；未做 Developer ID 签名/notarization，首次打开可能需要在系统设置中手动允许。
 - 每帧在 CPU 上解码；相机数量很多或分辨率很高时可考虑 GPU 解码/上传。
 - 低分辨率/强模糊条码可能完全检测不到，或只能返回候选框；优先提高分辨率、曝光和对焦，而不是继续堆图像算法。
