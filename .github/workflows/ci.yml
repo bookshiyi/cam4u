@@ -27,12 +27,13 @@ jobs:
           #
           # cache_targets：GitHub 的 Actions cache 是 10 GB / 仓库硬上限（公共仓库也一样）。
           # 本项目单个平台的 target/ 依赖缓存就有数 GB，六个平台全开必然互相驱逐。
-          # 因此只在主开发平台缓存 target/，其余平台只缓存 ~/.cargo（registry/git，几百 MB）。
-          # 想给第二个平台加速时，先去仓库 Settings → Actions → Caches 看实际占用，
-          # 确认总量留有余量后再把对应项改成 true。
+          # 缓存给“单次构建收益最高”的平台：macOS runner 最慢，同一份 target/
+          # 省下的墙钟时间最多；Linux/Windows 只缓存 ~/.cargo（几百 MB）。
+          # 想再给 Windows 或 macOS Intel 加速时，先去 Settings → Actions → Caches
+          # 看实际占用，确认 10 GB 留有余量后再把对应项改成 true。
           - os: ubuntu-latest
             name: linux-x86_64
-            cache_targets: true
+            cache_targets: false
           - os: ubuntu-26.04-arm
             name: linux-aarch64
             cache_targets: false
@@ -40,7 +41,7 @@ jobs:
           # Intel 用专门的 -intel 标签（当前最新是 macOS 26）。
           - os: macos-latest
             name: macos-aarch64
-            cache_targets: false
+            cache_targets: true
           - os: macos-26-intel
             name: macos-x86_64
             cache_targets: false
