@@ -1,7 +1,7 @@
 //! 条形码/二维码检测（zxing-cpp）。
 //!
-//! 直接使用上游的四角定位结果，不再手写 ROI 候选算法：
-//! - 解码成功时返回文本 + 四角框；
+//! 使用上游四角定位，再拟合成真正的旋转矩形，并在一维码上扩展高度：
+//! - 解码成功时返回文本 + 旋转矩形；
 //! - `return_errors(true)` 时，上游也会返回“检测到但解码失败”的位置，
 //!   这样低清晰度画面仍然可以画出绿色 ROI。
 
@@ -52,15 +52,17 @@ pub(super) fn decode(prepared: &Prepared) -> Vec<Detection> {
         .into_iter()
         .filter_map(|barcode| {
             let position = barcode.position();
-            let quad = NormalizedQuad::new(
+            let quad = NormalizedQuad::from_corners(
                 normalize_point(position.top_left, width, height),
                 normalize_point(position.top_right, width, height),
                 normalize_point(position.bottom_right, width, height),
                 normalize_point(position.bottom_left, width, height),
-            );
-            if !quad.is_valid() {
-                return None;
-            }
+            )?;
+            let quad = if is_qr(barcode.format()) {
+                quad
+            } else {
+                super::refine::expand_to_barcode_height(prepared, quad).unwrap_or(quad)
+            };
 
             let payload = barcode
                 .is_valid()
@@ -87,7 +89,7 @@ pub(super) fn decode(prepared: &Prepared) -> Vec<Detection> {
 }
 
 fn normalize_point(point: PointI, width: u32, height: u32) -> NormalizedPoint {
-    NormalizedPoint::new(
+    NormalizedPoint::unclamped(
         point.x as f32 / width as f32,
         point.y as f32 / height as f32,
     )

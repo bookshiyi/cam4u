@@ -171,6 +171,21 @@ impl Cam4uApp {
         self.summary_history.push_back(summary);
         self.summary = summary;
 
+        if crate::capture::profile::env_flag("CAM4U_PROFILE") {
+            let gpu = if summary.gpu_available {
+                format!("{:.1}%", summary.gpu)
+            } else {
+                "N/A".to_string()
+            };
+            log::info!(
+                "app profile: render {:.1} fps | cpu {:.1}% | gpu {} | rss {:.1} MB",
+                summary.fps,
+                summary.cpu,
+                gpu,
+                summary.ram_bytes as f64 / 1_048_576.0
+            );
+        }
+
         cx.notify();
     }
 

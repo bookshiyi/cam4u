@@ -58,6 +58,19 @@ fn decodes_rotated_barcode() {
             || (quad.top_left.x - quad.bottom_left.x).abs() > 0.05,
         "expected an oriented box, got {quad:?}"
     );
+
+    let top = (
+        quad.top_right.x - quad.top_left.x,
+        quad.top_right.y - quad.top_left.y,
+    );
+    let left = (
+        quad.bottom_left.x - quad.top_left.x,
+        quad.bottom_left.y - quad.top_left.y,
+    );
+    assert!(
+        (top.0 * left.0 + top.1 * left.1).abs() < 1e-3,
+        "expected right angles, got {quad:?}"
+    );
 }
 
 #[test]
@@ -96,8 +109,7 @@ fn decodes_small_barcode_inside_a_large_frame() {
         .to_rgba8();
     let small = image::imageops::resize(&barcode, 400, 160, image::imageops::FilterType::Nearest);
 
-    // 模拟 HIK 相机里条码只占画面一小块的情况；整帧扫描容易失败，
-    // 代码应先找到 ROI，再在 ROI 内裁剪/放大识别。
+    // 模拟 HIK 相机里条码只占画面一小块的情况。
     let mut canvas = image::RgbaImage::from_pixel(1280, 720, image::Rgba([245, 245, 245, 255]));
     image::imageops::replace(&mut canvas, &small, 440, 280);
 
@@ -116,5 +128,31 @@ fn decodes_small_barcode_inside_a_large_frame() {
                 && detection.payload.as_deref() == Some("CAM4U-123456")
         }),
         "no decoded small barcode in {detections:?}"
+    );
+}
+
+#[test]
+fn decodes_qr_and_keeps_a_square_box() {
+    let image = image::open("tests/fixtures/qr.png")
+        .expect("qr fixture")
+        .to_rgba8();
+    let (width, height) = image.dimensions();
+    let frame = Frame {
+        width,
+        height,
+        pixels: image.into_raw(),
+        capture_fps: 30.0,
+        detections: Vec::new(),
+    };
+
+    let detections = analyze(&frame);
+    let detection = detections
+        .iter()
+        .find(|detection| detection.payload.as_deref() == Some("CAM4U-QR"))
+        .unwrap_or_else(|| panic!("no QR detection in {detections:?}"));
+    assert_eq!(detection.kind, DetectionKind::QrCode);
+    assert!(
+        (detection.rect.width - detection.rect.height).abs() < 0.15,
+        "QR box should stay square: {detection:?}"
     );
 }

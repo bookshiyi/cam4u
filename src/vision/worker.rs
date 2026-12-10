@@ -3,38 +3,73 @@
 //! 采集线程只做「缩放 + 提交」，真正的 zxing-cpp 检测在工作线程里完成。
 //! 队列容量为 1：分析跟不上时直接丢弃旧请求，始终处理最新画面。
 
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use super::prepare::Prepared;
 use crate::domain::detection::Detection;
 use crate::domain::frame::Frame;
 
 pub struct VisionWorker {
-    tx: Option<SyncSender<Prepared>>,
+    job: Arc<Mutex<Option<Prepared>>>,
+    wake: Option<SyncSender<()>>,
     latest: Arc<Mutex<Vec<Detection>>>,
     join: Option<JoinHandle<()>>,
 }
 
 impl VisionWorker {
-    pub fn new() -> Self {
-        let (tx, rx) = mpsc::sync_channel::<Prepared>(1);
+    pub fn new(label: impl Into<String>) -> Self {
+        let (wake_tx, wake_rx) = mpsc::sync_channel::<()>(1);
+        let job = Arc::new(Mutex::new(None));
         let latest = Arc::new(Mutex::new(Vec::new()));
+        let thread_job = Arc::clone(&job);
         let thread_latest = Arc::clone(&latest);
+        let label = label.into();
 
         let join = thread::Builder::new()
-            .name("camera-vision".to_string())
+            .name(format!("vision-{label}"))
             .spawn(move || {
-                while let Ok(prepared) = rx.recv() {
+                let profile = crate::capture::profile::env_flag("CAM4U_PROFILE");
+                let mut analyses = 0u64;
+                let mut analysis_total = Duration::ZERO;
+                let mut report_started = Instant::now();
+
+                while wake_rx.recv().is_ok() {
+                    let Some(prepared) = thread_job
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take()
+                    else {
+                        continue;
+                    };
+                    let started = Instant::now();
                     let detections = super::analyze_prepared(&prepared);
+
+                    if profile {
+                        analyses += 1;
+                        analysis_total += started.elapsed();
+                        if report_started.elapsed() >= Duration::from_secs(2) {
+                            log::info!(
+                                "vision profile [{label}]: analyses={} avg {:.1} ms",
+                                analyses,
+                                analysis_total.as_secs_f64() * 1000.0 / analyses as f64,
+                            );
+                            analyses = 0;
+                            analysis_total = Duration::ZERO;
+                            report_started = Instant::now();
+                        }
+                    }
+
                     *thread_latest.lock().unwrap_or_else(PoisonError::into_inner) = detections;
                 }
             })
             .ok();
 
         Self {
-            tx: Some(tx),
+            job,
+            wake: Some(wake_tx),
             latest,
             join,
         }
@@ -42,15 +77,14 @@ impl VisionWorker {
 
     /// 提交一帧；工作线程忙或队列已满时静默丢帧。
     pub fn submit(&self, frame: &Frame) {
-        let Some(tx) = self.tx.as_ref() else {
+        let Some(wake) = self.wake.as_ref() else {
             return;
         };
         let Some(prepared) = Prepared::from_frame(frame) else {
             return;
         };
-        match tx.try_send(prepared) {
-            Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
-        }
+        *self.job.lock().unwrap_or_else(PoisonError::into_inner) = Some(prepared);
+        let _ = wake.try_send(());
     }
 
     /// 最近一次分析结果。坐标已归一化，可直接用于当前帧。
@@ -62,16 +96,10 @@ impl VisionWorker {
     }
 }
 
-impl Default for VisionWorker {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Drop for VisionWorker {
     fn drop(&mut self) {
-        // 先关闭队列，让工作线程处理完当前请求后退出。
-        self.tx.take();
+        // 先关闭唤醒通道，让工作线程处理完当前请求后退出。
+        self.wake.take();
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -97,7 +125,7 @@ mod tests {
             detections: Vec::new(),
         };
 
-        let worker = VisionWorker::new();
+        let worker = VisionWorker::new("test");
         worker.submit(&frame);
 
         let deadline = Instant::now() + Duration::from_secs(3);

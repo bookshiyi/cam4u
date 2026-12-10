@@ -53,7 +53,7 @@ macOS 首次运行需要授予相机权限；正式打包时需要在 `Info.plis
 - 截图：保存当前画面为 PNG
 - 录像：通过 ffmpeg 写成 MKV（MJPG 直接 copy，YUYV 编码为 H.264），不自己实现封装
 - 自动 ROI + 条形码/二维码识别：使用 [zxing-cpp](https://crates.io/crates/zxing-cpp) 的上游检测器，后台 vision 线程隔帧分析
-  - 检测器直接返回四角定位；绿色框会跟随条码/二维码的摆放角度旋转，而不是只有横平竖直的外接框
+  - 检测器直接返回四角定位；绿色框会拟合成真正的旋转矩形；一维码再沿短边扩展到完整条码高度，而不是只框住扫描线附近
   - 识别成功后，条码内容直接绘制在四角框上方（顶部空间不足时放到下方）
   - 低清晰度时上游可能返回「检测到但解码失败」的位置；找不到则返回空，不再手搓覆盖大半画面的假 ROI
   - 分析线程与采集线程解耦，队列容量 1；识别慢时只丢分析请求，不影响预览帧率
@@ -79,6 +79,45 @@ cargo build --release
 ```bash
 RUST_LOG=info cargo run
 ```
+
+采样预览链路的耗时和进程资源（输出 `preview profile` / `vision profile` / `app profile`）：
+
+```bash
+CAM4U_PROFILE=1 RUST_LOG=cam4u=info cargo run
+```
+
+只测某一个相机（按名称或设备路径匹配）：
+
+```bash
+CAM4U_CAMERA=HIK CAM4U_PROFILE=1 RUST_LOG=cam4u=info cargo run
+```
+
+关闭条码分析，仅测预览/渲染开销：
+
+```bash
+CAM4U_CAMERA=HIK CAM4U_DISABLE_VISION=1 CAM4U_PROFILE=1 RUST_LOG=cam4u=info cargo run
+```
+
+## 开发命令
+
+仓库根目录提供 `justfile`，安装 [just](https://github.com/casey/just) 后可以直接使用：
+
+```bash
+# 安装（任选其一）
+cargo install just
+# 或使用系统包管理器
+
+just --list   # 查看全部命令
+just check    # fmt check + clippy + test
+just ci       # 本地跑一遍 CI 主要步骤
+just run      # 启动应用
+just probe    # 相机/格式诊断
+just release  # release 构建
+```
+
+上面的 `CAM4U_*` 环境变量是 shell 语法；Windows PowerShell 下请用
+`$env:CAM4U_PROFILE=1` 这类写法。
+`CAM4U_PROFILE` / `CAM4U_DISABLE_VISION` 接受 `1/true/yes/on` 作为开启值，`0/false/no/off` 视为关闭。
 
 查看当前设备与支持格式：
 
@@ -120,6 +159,7 @@ src/
 ├── capture/                # 采集适配器：nokhwa / ffmpeg / 平台设备
 │   ├── nokhwa.rs           # 枚举、格式协商/打开、后端类型转换
 │   ├── pipeline.rs         # 采集线程主循环 + vision worker 提交
+│   ├── profile.rs          # 可选预览分段计时
 │   ├── session.rs          # 会话生命周期 + 最新帧邮箱
 │   ├── decode.rs           # MJPEG / YUYV → RGBA
 │   ├── recording.rs        # ffmpeg 子进程录像
@@ -144,6 +184,7 @@ src/
     ├── mod.rs              # analyze 入口
     ├── prepare.rs          # RGBA→灰度、缩放
     ├── decode.rs           # zxing-cpp 检测/识别 + 四角坐标
+    ├── refine.rs           # 拟合旋转矩形并扩展到完整条码高度
     └── worker.rs           # 每相机分析线程 + 最新结果邮箱
 ```
 

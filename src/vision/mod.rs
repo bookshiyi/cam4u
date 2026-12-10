@@ -5,6 +5,7 @@
 
 mod decode;
 mod prepare;
+mod refine;
 mod worker;
 
 pub use crate::domain::detection::{

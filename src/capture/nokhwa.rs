@@ -59,8 +59,27 @@ pub fn list_cameras() -> CaptureResult<Vec<CameraInfo>> {
         })
         .collect();
 
+    // 诊断/性能采样时只保留匹配的相机，例如 CAM4U_CAMERA=HIK。
+    if let Ok(filter) = std::env::var("CAM4U_CAMERA") {
+        let filter = filter.trim().to_ascii_lowercase();
+        if !filter.is_empty() {
+            let before = cameras.len();
+            cameras.retain(|camera| matches_filter(camera, &filter));
+            if cameras.is_empty() && before > 0 {
+                log::warn!("CAM4U_CAMERA filter {filter:?} matched no cameras");
+            }
+        }
+    }
+
     cameras.sort_by_key(|camera| camera.index);
     Ok(cameras)
+}
+
+fn matches_filter(camera: &CameraInfo, filter: &str) -> bool {
+    camera.name.to_ascii_lowercase().contains(filter)
+        || camera.id.as_str().to_ascii_lowercase().contains(filter)
+        || camera.location.to_ascii_lowercase().contains(filter)
+        || camera.description.to_ascii_lowercase().contains(filter)
 }
 
 /// 从 nokhwa 设备描述中取出 `... @ /dev/videoN` 后面的路径。
@@ -413,5 +432,20 @@ mod tests {
         let format = StreamFormat::new(640, 480, PixelFormat::Yuyv, 15);
         let camera_format = to_camera_format(&format).expect("known format");
         assert_eq!(from_camera_format(camera_format), format);
+    }
+
+    #[test]
+    fn camera_filter_matches_name_and_device_path() {
+        let camera = CameraInfo::new(
+            "/dev/video4",
+            4,
+            "HIK 720P CAMERA",
+            "HIK 720P CAMERA @ /dev/video4",
+            "",
+            "index:4",
+        );
+        assert!(matches_filter(&camera, "hik"));
+        assert!(matches_filter(&camera, "/dev/video4"));
+        assert!(!matches_filter(&camera, "integrated"));
     }
 }

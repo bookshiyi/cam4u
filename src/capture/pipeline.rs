@@ -19,6 +19,7 @@ use super::nokhwa::{
     from_camera_control, from_camera_format, open_camera, read_capabilities, to_camera_format,
     to_control_setter, to_known_control,
 };
+use super::profile::{PreviewProfiler, env_flag};
 use super::recording::FfmpegRecorder;
 use super::session::FramePublisher;
 use crate::domain::camera::{CameraInfo, CameraStatus, PixelFormat, StreamInfo};
@@ -75,12 +76,15 @@ fn capture_loop(
     let mut fps_meter = FpsMeter::default();
     let mut frame_count = 0u64;
     let mut recorder: Option<FfmpegRecorder> = None;
-    let vision = VisionWorker::new();
+    let label = format!("{}-{}", info.index, info.short_name());
+    let vision = (!env_flag("CAM4U_DISABLE_VISION")).then(|| VisionWorker::new(label.clone()));
+    let mut profiler = PreviewProfiler::from_env(label);
 
     loop {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
+        let loop_started = Instant::now();
 
         while let Ok(command) = recording_rx.try_recv() {
             match command {
@@ -232,6 +236,7 @@ fn capture_loop(
             }
         }
 
+        let capture_started = Instant::now();
         let buffer = match camera.frame() {
             Ok(buffer) => buffer,
             Err(error) => {
@@ -241,7 +246,9 @@ fn capture_loop(
                 return Err(anyhow!("read frame: {error}"));
             }
         };
+        let capture_wait = capture_started.elapsed();
 
+        let decode_started = Instant::now();
         let resolution = buffer.resolution();
         let frame_format = buffer.source_frame_format();
         let mjpeg =
@@ -268,6 +275,7 @@ fn capture_loop(
                 }
             }
         };
+        let decode_elapsed = decode_started.elapsed();
 
         if let Some(active) = recorder.as_mut()
             && let Err(error) = active.push_frame(mjpeg.unwrap_or(buffer.buffer()), &decoded.pixels)
@@ -288,10 +296,14 @@ fn capture_loop(
 
         // 分析走独立线程，队列容量为 1；解码/识别慢时只丢分析帧，不拖慢取帧。
         // 隔帧提交即可满足「实时圈出」，同时把 CPU 开销控制在可接受范围。
-        if frame_count == 1 || frame_count.is_multiple_of(2) {
-            vision.submit(&frame);
+        let vision_started = Instant::now();
+        if let Some(vision) = &vision {
+            if frame_count == 1 || frame_count.is_multiple_of(2) {
+                vision.submit(&frame);
+            }
+            frame.detections = vision.latest();
         }
-        frame.detections = vision.latest();
+        let vision_elapsed = vision_started.elapsed();
 
         if frame_count == 1 || frame_count.is_multiple_of(60) {
             log::debug!(
@@ -303,6 +315,14 @@ fn capture_loop(
             );
         }
 
+        let publish_started = Instant::now();
         publisher.publish(frame);
+        profiler.record(
+            capture_wait,
+            decode_elapsed,
+            vision_elapsed,
+            publish_started.elapsed(),
+            loop_started.elapsed(),
+        );
     }
 }

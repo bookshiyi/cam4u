@@ -10,6 +10,7 @@ mod fps;
 mod frame_size;
 mod nokhwa;
 mod pipeline;
+pub(crate) mod profile;
 mod recording;
 mod session;
 mod storage;

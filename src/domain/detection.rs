@@ -1,6 +1,9 @@
 //! 视觉检测结果的公共类型。
 
-/// 相对于画面尺寸的归一化点，坐标范围是 `0.0..=1.0`。
+/// 归一化坐标点。
+///
+/// `new` 会裁剪到画面内；内部拟合旋转框时使用 `unclamped` 保留画面外坐标，
+/// 由 Canvas 统一裁剪，避免逐点裁剪破坏矩形。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NormalizedPoint {
     pub x: f32,
@@ -13,6 +16,12 @@ impl NormalizedPoint {
             x: x.clamp(0.0, 1.0),
             y: y.clamp(0.0, 1.0),
         }
+    }
+
+    /// 保留画面外的坐标。用于绘制靠近边缘的旋转框，由 Canvas 统一裁剪；
+    /// 需要画面内矩形时使用 [`NormalizedRect::clamped`]。
+    pub(crate) fn unclamped(x: f32, y: f32) -> Self {
+        Self { x, y }
     }
 }
 
@@ -54,18 +63,59 @@ pub struct NormalizedQuad {
 }
 
 impl NormalizedQuad {
-    pub fn new(
+    /// 从上游返回的四角拟合一个真正的旋转矩形。
+    ///
+    /// 上游给的是四个角点，可能因为透视/扫描线的原因变成平行四边形。
+    /// 这里以左右两边（短边）的平均方向作为高度方向，再取垂直方向作为
+    /// 宽度方向，保证四条边两两垂直，画出来始终是矩形，而不是平行四边形。
+    pub fn from_corners(
         top_left: NormalizedPoint,
         top_right: NormalizedPoint,
         bottom_right: NormalizedPoint,
         bottom_left: NormalizedPoint,
-    ) -> Self {
-        Self {
-            top_left,
-            top_right,
-            bottom_right,
-            bottom_left,
-        }
+    ) -> Option<Self> {
+        let top = sub(top_right, top_left);
+        let bottom = sub(bottom_right, bottom_left);
+        let left = sub(bottom_left, top_left);
+        let right = sub(bottom_right, top_right);
+
+        let width_length = (length(top) + length(bottom)) * 0.5;
+        let height_length = (length(left) + length(right)) * 0.5;
+
+        // 左右边方向作为高度方向；退化时用上下边方向补一个垂直方向。
+        let (width_dir, height_dir) = if let Some(height_dir) = normalize(add(left, right)) {
+            let mut width_dir = (-height_dir.1, height_dir.0);
+            if dot(width_dir, add(top, bottom)) < 0.0 {
+                width_dir = (-width_dir.0, -width_dir.1);
+            }
+            (width_dir, height_dir)
+        } else {
+            let width_dir = normalize(add(top, bottom))?;
+            (width_dir, (-width_dir.1, width_dir.0))
+        };
+
+        let center = NormalizedPoint::unclamped(
+            (top_left.x + top_right.x + bottom_right.x + bottom_left.x) * 0.25,
+            (top_left.y + top_right.y + bottom_right.y + bottom_left.y) * 0.25,
+        );
+        // 1D 条码常常只返回一条扫描线，保留一个最小可见高度，
+        // 后续由 vision::refine 根据条纹能量扩展到完整高度。
+        let half_width = width_length.max(0.01) * 0.5;
+        let half_height = height_length.max(0.01) * 0.5;
+
+        let corner = |x_sign: f32, y_sign: f32| {
+            NormalizedPoint::unclamped(
+                center.x + width_dir.0 * half_width * x_sign + height_dir.0 * half_height * y_sign,
+                center.y + width_dir.1 * half_width * x_sign + height_dir.1 * half_height * y_sign,
+            )
+        };
+
+        Some(Self {
+            top_left: corner(-1.0, -1.0),
+            top_right: corner(1.0, -1.0),
+            bottom_right: corner(1.0, 1.0),
+            bottom_left: corner(-1.0, 1.0),
+        })
     }
 
     pub fn points(self) -> [NormalizedPoint; 4] {
@@ -103,12 +153,27 @@ impl NormalizedQuad {
         }
         .clamped()
     }
+}
 
-    /// 面积过小/四点重合时视为无效框，避免给错误结果画一个点。
-    pub fn is_valid(self) -> bool {
-        let rect = self.bounding_rect();
-        rect.width > 0.001 && rect.height > 0.001
-    }
+pub(crate) fn sub(to: NormalizedPoint, from: NormalizedPoint) -> (f32, f32) {
+    (to.x - from.x, to.y - from.y)
+}
+
+pub(crate) fn add(left: (f32, f32), right: (f32, f32)) -> (f32, f32) {
+    (left.0 + right.0, left.1 + right.1)
+}
+
+pub(crate) fn dot(left: (f32, f32), right: (f32, f32)) -> f32 {
+    left.0 * right.0 + left.1 * right.1
+}
+
+pub(crate) fn length(vector: (f32, f32)) -> f32 {
+    (vector.0 * vector.0 + vector.1 * vector.1).sqrt()
+}
+
+pub(crate) fn normalize(vector: (f32, f32)) -> Option<(f32, f32)> {
+    let length = length(vector);
+    (length > 1e-6).then(|| (vector.0 / length, vector.1 / length))
 }
 
 /// 检测结果的类型。
@@ -127,7 +192,7 @@ pub enum DetectionKind {
 pub struct Detection {
     /// 轴对齐外接框，主要用于文字定位和兜底绘制。
     pub rect: NormalizedRect,
-    /// 上游检测器返回的四角框；绘制旋转框时优先使用。
+    /// 拟合/扩展后的旋转矩形；绘制绿色框时优先使用。
     pub quad: Option<NormalizedQuad>,
     pub kind: DetectionKind,
     /// 条码/二维码的识别内容，未识别时为 `None`。
@@ -171,24 +236,69 @@ mod tests {
 
     #[test]
     fn quad_bounding_rect_covers_all_corners() {
-        let quad = NormalizedQuad::new(
+        let quad = NormalizedQuad::from_corners(
             NormalizedPoint::new(0.2, 0.1),
-            NormalizedPoint::new(0.8, 0.2),
-            NormalizedPoint::new(0.7, 0.9),
-            NormalizedPoint::new(0.1, 0.8),
-        );
+            NormalizedPoint::new(0.8, 0.1),
+            NormalizedPoint::new(0.8, 0.9),
+            NormalizedPoint::new(0.2, 0.9),
+        )
+        .expect("rectangle");
         let rect = quad.bounding_rect();
-        assert!((rect.x - 0.1).abs() < 1e-6);
+        assert!((rect.x - 0.2).abs() < 1e-6);
         assert!((rect.y - 0.1).abs() < 1e-6);
-        assert!((rect.width - 0.7).abs() < 1e-6);
+        assert!((rect.width - 0.6).abs() < 1e-6);
         assert!((rect.height - 0.8).abs() < 1e-6);
-        assert!(quad.is_valid());
+    }
+
+    #[test]
+    fn fitted_quad_is_a_real_rotated_rectangle() {
+        // 上游给一个「上下边水平、左右边倾斜」的平行四边形。
+        let quad = NormalizedQuad::from_corners(
+            NormalizedPoint::new(0.2, 0.3),
+            NormalizedPoint::new(0.8, 0.3),
+            NormalizedPoint::new(0.7, 0.5),
+            NormalizedPoint::new(0.1, 0.5),
+        )
+        .expect("rotated rectangle");
+
+        let top = sub(quad.top_right, quad.top_left);
+        let left = sub(quad.bottom_left, quad.top_left);
+        assert!(dot(top, left).abs() < 1e-5, "corners must be right angles");
+        assert!(
+            (quad.top_right.y - quad.top_left.y).abs() > 1e-5,
+            "top edge must be tilted, not horizontal"
+        );
+    }
+
+    #[test]
+    fn single_line_quad_gets_minimum_visible_height() {
+        let quad = NormalizedQuad::from_corners(
+            NormalizedPoint::new(0.2, 0.5),
+            NormalizedPoint::new(0.8, 0.5),
+            NormalizedPoint::new(0.8, 0.5),
+            NormalizedPoint::new(0.2, 0.5),
+        )
+        .expect("line box");
+        assert!(quad.bounding_rect().height >= 0.009);
+    }
+
+    #[test]
+    fn clipped_corners_keep_the_quad_but_clamp_the_rect() {
+        let quad = NormalizedQuad::from_corners(
+            NormalizedPoint::unclamped(0.9, 0.2),
+            NormalizedPoint::unclamped(1.1, 0.2),
+            NormalizedPoint::unclamped(1.1, 0.4),
+            NormalizedPoint::unclamped(0.9, 0.4),
+        )
+        .expect("edge box");
+        assert!(quad.top_right.x > 1.0, "drawing quad should stay unclamped");
+        let rect = quad.bounding_rect();
+        assert!((rect.x + rect.width - 1.0).abs() < 1e-6);
     }
 
     #[test]
     fn degenerate_quad_is_invalid() {
         let point = NormalizedPoint::new(0.5, 0.5);
-        let quad = NormalizedQuad::new(point, point, point, point);
-        assert!(!quad.is_valid());
+        assert!(NormalizedQuad::from_corners(point, point, point, point).is_none());
     }
 }
