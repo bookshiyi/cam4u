@@ -2,12 +2,14 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # 所有分支都跑；标签（v*）仍只触发 Release。
+    branches: ["**"]
   pull_request:
 
-# 同一分支/PR 只保留最新一次运行，取消已被新提交取代的任务。
+# 同一分支/PR 只保留最新一次运行；用 head_ref || ref_name 把
+# “向分支 push”和“该分支的 PR”归到同一个组，避免同一次提交跑两遍。
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
 
 env:
@@ -73,6 +75,12 @@ jobs:
           cache-on-failure: true
           # PR 只复用 main 的缓存，避免每个 PR 都写入独立的大缓存、挤占配额。
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # 新 runner 镜像可能不带 apt 索引，先更新，否则所有包都会
+      # 报 "Unable to locate package"。
+      - name: Update apt lists
+        if: runner.os == 'Linux'
+        run: sudo apt-get update
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
