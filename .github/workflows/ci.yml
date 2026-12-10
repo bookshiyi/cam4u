@@ -27,64 +27,10 @@ env:
 jobs:
   # 第一道门：先在一个平台完成完整检查（fmt + build + test + clippy），
   # 任何一步失败就停止，不进入昂贵的平台矩阵。
+  # 具体步骤在 .github/workflows/integrity.yml，CI 和 Release 共用。
   integrity:
-    name: integrity (fmt + clippy)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-
-      # Linux 用 lld 链接，比默认 GNU ld 快；放在 rust-cache 之前，
-      # 让 RUSTFLAGS 进入缓存键。
-      - name: Configure Linux linker
-        run: echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # 与平台矩阵分开，避免基础检查和完整构建互相驱逐。
-          key: integrity
-          cache-targets: true
-          # CI 不往 ~/.cargo/bin 装工具，跳过这部分。
-          cache-bin: false
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      # 新 runner 镜像可能不带 apt 索引，先更新，否则所有包都会
-      # 报 "Unable to locate package"。
-      - name: Update apt lists
-        run: sudo apt-get update
-
-      - name: Install Linux dependencies
-        uses: awalsh128/cache-apt-pkgs-action@v2
-        with:
-          # cmake 是 zxing-cpp bundled 构建所需；runner 镜像自带，
-          # 这里显式声明，避免镜像更新后悄悄缺失。
-          packages: >-
-            clang libclang-dev cmake pkg-config lld
-            libxkbcommon-dev libxkbcommon-x11-dev
-            libwayland-dev libvulkan-dev
-            libfontconfig1-dev libfreetype-dev
-            libx11-dev libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev
-            libssl-dev
-          # 换了 Ubuntu 大版本要递增：缓存键只含包列表/版本号（非 x86 还带架构），
-          # 不区分发行版，否则可能复用旧发行版的 .deb。
-          version: 2.0
-
-      - name: Format
-        run: cargo fmt --all --check
-
-      - name: Build
-        run: cargo build --all-targets --locked
-
-      - name: Test
-        run: cargo test --all-targets --locked
-
-      - name: Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+    name: integrity (linux-x86_64)
+    uses: ./.github/workflows/integrity.yml
 
   # 基础检查通过后，才进入全平台验证。
   # 这里覆盖所有 6 个平台（包括 linux-x86_64），且全部使用 debug profile。

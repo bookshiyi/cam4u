@@ -12,8 +12,14 @@ permissions:
   contents: write
 
 jobs:
+  # 发布前先跑和 CI 相同的完整检查；失败则不会进入构建/发布。
+  integrity:
+    name: integrity (linux-x86_64)
+    uses: ./.github/workflows/integrity.yml
+
   build:
     name: build (${{ matrix.artifact }})
+    needs: integrity
     # 构建来源证明需要 OIDC（id-token）和写入 attestations 的权限。
     permissions:
       contents: read
