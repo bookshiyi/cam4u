@@ -111,7 +111,9 @@ jobs:
           app="dist/cam4u.app"
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
           cp "target/${{ matrix.target }}/release/cam4u" "$app/Contents/MacOS/cam4u"
-          sed "s/__CAM4U_VERSION__/${version}/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+          cp packaging/macos/Info.plist "$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${version}" "$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${version}" "$app/Contents/Info.plist"
           cp README.md LICENSE dist/
           # Ad-hoc 签名；正式分发仍建议后续做 Developer ID 签名和 notarization。
           codesign --force --deep --sign - "$app"

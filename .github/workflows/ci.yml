@@ -14,6 +14,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # CI 不需要调试符号：关闭后编译、链接和 target 体积都会降。
+  # test profile 继承 dev，这里两个都显式设置，避免依赖继承细节。
+  CARGO_PROFILE_DEV_DEBUG: "false"
+  CARGO_PROFILE_TEST_DEBUG: "false"
 
 jobs:
   build:
@@ -63,6 +67,12 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      # Linux 用 lld 链接，比默认 GNU ld 快；放在 rust-cache 之前，
+      # 让 RUSTFLAGS 进入缓存键。macOS/Windows 保持默认链接器。
+      - name: Configure Linux linker
+        if: runner.os == 'Linux'
+        run: echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+
       - uses: Swatinem/rust-cache@v2
         with:
           # 按平台区分缓存，避免不同架构/target 互相覆盖。
@@ -89,7 +99,7 @@ jobs:
           # cmake 是 zxing-cpp bundled 构建所需；runner 镜像自带，
           # 这里显式声明，避免镜像更新后悄悄缺失。
           packages: >-
-            clang libclang-dev cmake pkg-config
+            clang libclang-dev cmake pkg-config lld
             libxkbcommon-dev libxkbcommon-x11-dev
             libwayland-dev libvulkan-dev
             libfontconfig1-dev libfreetype-dev
