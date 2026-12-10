@@ -1,0 +1,125 @@
+name: Build
+
+on:
+  # 被 ci.yml（debug）和 publish.yml（release）复用。
+  workflow_call:
+    inputs:
+      profile:
+        description: "debug 或 release"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "false"
+  CARGO_PROFILE_TEST_DEBUG: "false"
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 桌面/服务器一律用最新 GA 镜像：x86 走 -latest（自动跟随新版），
+          # ARM 没有 -latest 别名，显式钉到当前最新（Ubuntu 26.04 / Win11）。
+          - os: ubuntu-latest
+            name: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            artifact: cam4u-linux-x86_64
+          - os: ubuntu-26.04-arm
+            name: linux-aarch64
+            target: aarch64-unknown-linux-gnu
+            artifact: cam4u-linux-aarch64
+          # macOS 是唯一需要按架构区分的特例：arm64 用 -latest，
+          # Intel 用专门的 -intel 标签（当前最新是 macOS 26）。
+          - os: macos-latest
+            name: macos-aarch64
+            target: aarch64-apple-darwin
+            artifact: cam4u-macos-aarch64
+          - os: macos-26-intel
+            name: macos-x86_64
+            target: x86_64-apple-darwin
+            artifact: cam4u-macos-x86_64
+          - os: windows-latest
+            name: windows-x86_64
+            target: x86_64-pc-windows-msvc
+            artifact: cam4u-windows-x86_64
+          - os: windows-11-arm
+            name: windows-aarch64
+            target: aarch64-pc-windows-msvc
+            artifact: cam4u-windows-aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # Linux 用 lld 链接，比默认 GNU ld 快；macOS/Windows 保持默认链接器。
+      - name: Configure Linux linker
+        if: runner.os == 'Linux'
+        run: echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # debug 与 release 分开；release 只缓存 registry，避免 fat-LTO target 挤占配额。
+          key: ${{ inputs.profile == 'release' && format('release-{0}', matrix.name) || matrix.name }}
+          cache-targets: ${{ inputs.profile == 'debug' }}
+          cache-bin: false
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Update apt lists
+        if: runner.os == 'Linux'
+        run: sudo apt-get update
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        uses: awalsh128/cache-apt-pkgs-action@v2
+        with:
+          packages: >-
+            clang libclang-dev cmake pkg-config lld
+            libxkbcommon-dev libxkbcommon-x11-dev
+            libwayland-dev libvulkan-dev
+            libfontconfig1-dev libfreetype-dev
+            libx11-dev libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev
+            libssl-dev
+          version: 2.0
+
+      # 普通 CI 用 debug（不带 --target，复用原生 target 缓存）；
+      # 发布构建用 release + 显式 target。
+      - name: Build
+        shell: bash
+        run: |
+          if [ "${{ inputs.profile }}" = "release" ]; then
+            cargo build --release --locked --target ${{ matrix.target }}
+          else
+            cargo build --all-targets --locked
+          fi
+
+      # 发布构建把裸二进制交给下游的 release job 打包；debug 不上传。
+      - name: Stage release binary
+        if: inputs.profile == 'release'
+        shell: bash
+        run: |
+          mkdir -p out
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp "target/${{ matrix.target }}/release/cam4u.exe" "out/${{ matrix.artifact }}.exe"
+          else
+            cp "target/${{ matrix.target }}/release/cam4u" "out/${{ matrix.artifact }}"
+          fi
+
+      - uses: actions/upload-artifact@v7
+        if: inputs.profile == 'release'
+        with:
+          name: ${{ matrix.artifact }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 7

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    # 所有分支都跑；标签（v*）仍只触发 Release。
+    # 所有分支都跑；标签（v*）触发 publish.yml。
     branches: ["**"]
   pull_request:
 
@@ -12,96 +12,19 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
 
-# 最小权限：CI 只需要读仓库。
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-  # CI 不需要调试符号：关闭后编译、链接和 target 体积都会降。
-  # 注意：这里只关调试信息，构建仍是 debug profile；
-  # 只有 release.yml 的 build 使用 --release。
-  CARGO_PROFILE_DEV_DEBUG: "false"
-  CARGO_PROFILE_TEST_DEBUG: "false"
-
 jobs:
-  # 第一道门：先在一个平台完成完整检查（fmt + build + test + clippy），
-  # 任何一步失败就停止，不进入昂贵的平台矩阵。
-  # 具体步骤在 .github/workflows/integrity.yml，CI 和 Release 共用。
+  # 先在一个平台完成完整检查；失败就不进入多平台编译。
   integrity:
     name: integrity (linux-x86_64)
     uses: ./.github/workflows/integrity.yml
 
-  # 基础检查通过后，才进入全平台验证。
-  # 这里覆盖所有 6 个平台（包括 linux-x86_64），且全部使用 debug profile。
+  # 普通 CI 只做多平台 debug 编译，不发布。
   build:
-    name: build (${{ matrix.name }})
+    name: build
     needs: integrity
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # 桌面/服务器一律用最新 GA 镜像：x86 走 -latest（自动跟随新版），
-          # ARM 没有 -latest 别名，显式钉到当前最新（Ubuntu 26.04 / Win11）。
-          - os: ubuntu-latest
-            name: linux-x86_64
-          - os: ubuntu-26.04-arm
-            name: linux-aarch64
-          # macOS 是唯一需要按架构区分的特例：arm64 用 -latest，
-          # Intel 用专门的 -intel 标签（当前最新是 macOS 26）。
-          - os: macos-latest
-            name: macos-aarch64
-          - os: macos-26-intel
-            name: macos-x86_64
-          - os: windows-latest
-            name: windows-x86_64
-          - os: windows-11-arm
-            name: windows-aarch64
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-
-      # Linux 同样走 lld；macOS/Windows 保持默认链接器。
-      - name: Configure Linux linker
-        if: runner.os == 'Linux'
-        run: echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # 按平台区分缓存，避免不同架构/target 互相覆盖。
-          key: ${{ matrix.name }}
-          # 所有平台都缓存 target/；单平台实测约 0.6-0.8 GB。
-          cache-targets: true
-          cache-bin: false
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Update apt lists
-        if: runner.os == 'Linux'
-        run: sudo apt-get update
-
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        uses: awalsh128/cache-apt-pkgs-action@v2
-        with:
-          packages: >-
-            clang libclang-dev cmake pkg-config lld
-            libxkbcommon-dev libxkbcommon-x11-dev
-            libwayland-dev libvulkan-dev
-            libfontconfig1-dev libfreetype-dev
-            libx11-dev libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev
-            libssl-dev
-          version: 2.0
-
-      # debug 构建/测试；不要在这里加 --release。
-      - name: Build
-        run: cargo build --all-targets --locked
-
-      - name: Test
-        run: cargo test --all-targets --locked
+    uses: ./.github/workflows/build.yml
+    with:
+      profile: debug
