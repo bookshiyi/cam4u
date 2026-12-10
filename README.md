@@ -16,11 +16,18 @@ ROI 与条码识别已经接入，检测结果会实时叠加到相机预览上�
 
 ## 平台支持
 
-| 平台 | 编译 | 相机采集 |
+CI 和 release 都在 3 个 OS × 2 种架构上使用 GitHub 原生 ARM / x86 runner，统一跟随最新系统
+（当前对应 Ubuntu 26.04、Windows Server 2025、macOS 26，Intel 用 `macos-26-intel`）。
+CI 的 `fmt` / `clippy` 只在 `linux-x86_64` 跑一次。相机采集本身仍需在对应硬件上人工验证。
+
+| 平台 | CI 覆盖 | 相机采集 |
 | --- | --- | --- |
-| Linux | ✅ | ✅ nokhwa / V4L2 |
-| macOS | 🧪 CI 目标 | ✅ nokhwa / AVFoundation（需要相机权限） |
-| Windows | 🧪 CI 目标 | ✅ nokhwa / Media Foundation |
+| Linux x86_64 | ✅ build + test + clippy | ✅ nokhwa / V4L2 |
+| Linux aarch64 | ✅ build + test | ✅ nokhwa / V4L2 |
+| macOS arm64 | ✅ build + test | ✅ nokhwa / AVFoundation（需要相机权限） |
+| macOS x86_64 | ✅ build + test | ✅ nokhwa / AVFoundation（需要相机权限） |
+| Windows x86_64 | ✅ build + test | ✅ nokhwa / Media Foundation |
+| Windows ARM64 | ✅ build + test | ✅ nokhwa / Media Foundation |
 
 采集统一走 `nokhwa`，Linux 使用 V4L2，macOS 使用 AVFoundation，Windows 使用 Media Foundation。
 macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app`，并自带

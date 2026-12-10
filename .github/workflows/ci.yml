@@ -15,12 +15,44 @@ env:
 
 jobs:
   build:
-    name: build (${{ matrix.os }})
+    name: build (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # 覆盖 3 个 OS × 2 种架构，全部使用 GitHub 原生 runner，
+        # 与 release.yml 的产出一一对应，避免“能发布但没测过”的组合。
+        include:
+          # 桌面/服务器一律用最新 GA 镜像：x86 走 -latest（自动跟随新版），
+          # ARM 没有 -latest 别名，显式钉到当前最新（Ubuntu 26.04 / Win11）。
+          #
+          # cache_targets：GitHub 的 Actions cache 是 10 GB / 仓库硬上限（公共仓库也一样）。
+          # 本项目单个平台的 target/ 依赖缓存就有数 GB，六个平台全开必然互相驱逐。
+          # 因此只在主开发平台缓存 target/，其余平台只缓存 ~/.cargo（registry/git，几百 MB）。
+          # 想给第二个平台加速时，先去仓库 Settings → Actions → Caches 看实际占用，
+          # 确认总量留有余量后再把对应项改成 true。
+          - os: ubuntu-latest
+            name: linux-x86_64
+            cache_targets: true
+          - os: ubuntu-26.04-arm
+            name: linux-aarch64
+            cache_targets: false
+          # macOS 是唯一需要按架构区分的特例：arm64 用 -latest，
+          # Intel 用专门的 -intel 标签（当前最新是 macOS 26）。
+          - os: macos-latest
+            name: macos-aarch64
+            cache_targets: false
+          - os: macos-26-intel
+            name: macos-x86_64
+            cache_targets: false
+          - os: windows-latest
+            name: windows-x86_64
+            cache_targets: false
+          - os: windows-11-arm
+            name: windows-aarch64
+            cache_targets: false
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+
     steps:
       - uses: actions/checkout@v7
 
@@ -30,6 +62,12 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          # 按平台区分缓存，避免不同架构/target 互相覆盖。
+          key: ${{ matrix.name }}
+          # 只有主平台缓存 target/，其余平台只缓存 cargo registry（见矩阵注释）。
+          cache-targets: ${{ matrix.cache_targets }}
+          # CI 不往 ~/.cargo/bin 装工具，跳过这部分。
+          cache-bin: false
           # 失败时也保存依赖缓存，重试/修复后可直接复用。
           cache-on-failure: true
           # PR 只复用 main 的缓存，避免每个 PR 都写入独立的大缓存、挤占配额。
@@ -39,17 +77,23 @@ jobs:
         if: runner.os == 'Linux'
         uses: awalsh128/cache-apt-pkgs-action@v2
         with:
+          # cmake 是 zxing-cpp bundled 构建所需；runner 镜像自带，
+          # 这里显式声明，避免镜像更新后悄悄缺失。
           packages: >-
-            clang libclang-dev pkg-config
+            clang libclang-dev cmake pkg-config
             libxkbcommon-dev libxkbcommon-x11-dev
             libwayland-dev libvulkan-dev
             libfontconfig1-dev libfreetype-dev
             libx11-dev libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev
             libssl-dev
-          version: 1.0
+          # 换了 Ubuntu 大版本要递增：缓存键只含包列表/版本号（非 x86 还带架构），
+          # 不区分发行版，否则可能复用旧发行版的 .deb。
+          version: 2.0
 
+      # 格式和 Clippy 是源码级检查，与目标架构无关，只在主平台跑一次。
+      # 真正需要每个平台各跑一遍的是 build + test。
       - name: Format
-        if: runner.os == 'Linux'
+        if: matrix.name == 'linux-x86_64'
         run: cargo fmt --all --check
 
       - name: Build
@@ -59,5 +103,5 @@ jobs:
         run: cargo test --all-targets --locked
 
       - name: Clippy
-        if: runner.os == 'Linux'
+        if: matrix.name == 'linux-x86_64'
         run: cargo clippy --all-targets --locked -- -D warnings

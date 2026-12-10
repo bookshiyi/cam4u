@@ -18,15 +18,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
+          - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             artifact: cam4u-linux-x86_64
             archive: tar.gz
-          - os: ubuntu-24.04-arm
+          - os: ubuntu-26.04-arm
             target: aarch64-unknown-linux-gnu
             artifact: cam4u-linux-aarch64
             archive: tar.gz
-          - os: macos-15-intel
+          - os: macos-26-intel
             target: x86_64-apple-darwin
             artifact: cam4u-macos-x86_64
             archive: tar.gz
@@ -56,6 +56,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
+          # release 的 fat-LTO target/ 单个平台就可能数 GB，六个平台会把 CI 缓存挤掉。
+          # 发布只缓存 cargo registry，target/ 交给一次性构建。
+          cache-targets: false
+          cache-bin: false
           cache-on-failure: true
           save-if: ${{ startsWith(github.ref, 'refs/tags/') }}
 
@@ -70,7 +74,16 @@ jobs:
             libfontconfig1-dev libfreetype-dev
             libx11-dev libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev
             libssl-dev
-          version: 1.0
+          # 换了 Ubuntu 大版本要递增：缓存键只含包列表/版本号（非 x86 还带架构），
+          # 不区分发行版，否则可能复用旧发行版的 .deb。
+          version: 2.0
+
+      # 与 packaging/macos/Info.plist 的 LSMinimumSystemVersion 保持一致。
+      # 不显式指定时，新 SDK 可能把 rustc / CMake(zxing-cpp) 的
+      # -mmacosx-version-min 抬到构建机版本，缩小可运行的 macOS 范围。
+      - name: Configure macOS deployment target
+        if: runner.os == 'macOS'
+        run: echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
 
       - name: Build release
         run: cargo build --release --locked --target ${{ matrix.target }}
@@ -113,8 +126,9 @@ jobs:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.artifact }}.${{ matrix.archive }}
           if-no-files-found: error
-          # 中间产物只在本次 release 任务内使用，尽量少占存储。
-          retention-days: 1
+          # 公共仓库的 artifact 存储不计量，保留 7 天便于排查失败的发布；
+          # 注意这只影响 artifact，Actions cache 仍是独立的 10 GB/repo 上限。
+          retention-days: 7
 
   release:
     name: publish release
