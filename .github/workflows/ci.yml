@@ -24,45 +24,12 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "false"
 
 jobs:
-  build:
-    name: build (${{ matrix.name }})
-    strategy:
-      fail-fast: false
-      matrix:
-        # 覆盖 3 个 OS × 2 种架构，全部使用 GitHub 原生 runner，
-        # 与 release.yml 的产出一一对应，避免“能发布但没测过”的组合。
-        include:
-          # 桌面/服务器一律用最新 GA 镜像：x86 走 -latest（自动跟随新版），
-          # ARM 没有 -latest 别名，显式钉到当前最新（Ubuntu 26.04 / Win11）。
-          #
-          # cache_targets：全部开启。实测 target 缓存约：linux-x86 0.78 GB、
-          # macOS 各 0.57 GB；Windows 按老数据预估 ~1 GB/个。
-          # 六个合计约 5-6 GB，10 GB 上限下仍有余量。
-          # 注意：依赖大版本更新会短暂出现新旧两代缓存（旧缓存 7 天未访问才淘汰）。
-          # 如果 Settings → Actions → Caches 接近 8-9 GB，优先关掉 windows-aarch64。
-          - os: ubuntu-latest
-            name: linux-x86_64
-            cache_targets: true
-          - os: ubuntu-26.04-arm
-            name: linux-aarch64
-            cache_targets: true
-          # macOS 是唯一需要按架构区分的特例：arm64 用 -latest，
-          # Intel 用专门的 -intel 标签（当前最新是 macOS 26）。
-          - os: macos-latest
-            name: macos-aarch64
-            cache_targets: true
-          - os: macos-26-intel
-            name: macos-x86_64
-            cache_targets: true
-          - os: windows-latest
-            name: windows-x86_64
-            cache_targets: true
-          - os: windows-11-arm
-            name: windows-aarch64
-            cache_targets: true
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-
+  # 第一道门：只在一个平台验证“代码本身”是否完整。
+  # fmt / clippy / build / test 都在这跑，失败就不再浪费多平台资源。
+  integrity:
+    name: integrity (linux-x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -73,15 +40,13 @@ jobs:
       # Linux 用 lld 链接，比默认 GNU ld 快；放在 rust-cache 之前，
       # 让 RUSTFLAGS 进入缓存键。macOS/Windows 保持默认链接器。
       - name: Configure Linux linker
-        if: runner.os == 'Linux'
         run: echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # 按平台区分缓存，避免不同架构/target 互相覆盖。
-          key: ${{ matrix.name }}
-          # 只有主平台缓存 target/，其余平台只缓存 cargo registry（见矩阵注释）。
-          cache-targets: ${{ matrix.cache_targets }}
+          # 所有平台都缓存 target/；单平台实测约 0.6-0.8 GB，总量仍在 10 GB 内。
+          key: linux-x86_64
+          cache-targets: true
           # CI 不往 ~/.cargo/bin 装工具，跳过这部分。
           cache-bin: false
           # 失败时也保存依赖缓存，重试/修复后可直接复用。
@@ -92,11 +57,9 @@ jobs:
       # 新 runner 镜像可能不带 apt 索引，先更新，否则所有包都会
       # 报 "Unable to locate package"。
       - name: Update apt lists
-        if: runner.os == 'Linux'
         run: sudo apt-get update
 
       - name: Install Linux dependencies
-        if: runner.os == 'Linux'
         uses: awalsh128/cache-apt-pkgs-action@9b0ebd2696a96af6cadc7d8863f1facc97353a82 # v2.0.4
         with:
           # cmake 是 zxing-cpp bundled 构建所需；runner 镜像自带，
@@ -112,10 +75,7 @@ jobs:
           # 不区分发行版，否则可能复用旧发行版的 .deb。
           version: 2.0
 
-      # 格式和 Clippy 是源码级检查，与目标架构无关，只在主平台跑一次。
-      # 真正需要每个平台各跑一遍的是 build + test。
       - name: Format
-        if: matrix.name == 'linux-x86_64'
         run: cargo fmt --all --check
 
       - name: Build
@@ -125,13 +85,14 @@ jobs:
         run: cargo test --all-targets --locked
 
       - name: Clippy
-        if: matrix.name == 'linux-x86_64'
         run: cargo clippy --all-targets --locked -- -D warnings
 
-  # 防止后续提交把 action 改回可变 tag：pinact 校验所有 uses 是否为完整 commit SHA。
+  # 第二道门：workflow 自身也必须保持 SHA 固定。
+  # 和 integrity 并行，只有两者都通过才进入平台矩阵。
   pinning:
     name: actions pinned
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -140,3 +101,74 @@ jobs:
         uses: suzuki-shunsuke/pinact-action@b1a1f46bb10f2908950d95f626ca8cc109e2cf7d # v3.1.0
         with:
           fix: "false"
+
+  # 代码 + workflow 都通过后，才跑其余 5 个平台。
+  # linux-x86_64 已由 integrity 覆盖，不再重复。
+  build:
+    name: build (${{ matrix.name }})
+    needs: [integrity, pinning]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 桌面/服务器一律用最新 GA 镜像：x86 走 -latest（自动跟随新版），
+          # ARM 没有 -latest 别名，显式钉到当前最新（Ubuntu 26.04 / Win11）。
+          - os: ubuntu-26.04-arm
+            name: linux-aarch64
+          # macOS 是唯一需要按架构区分的特例：arm64 用 -latest，
+          # Intel 用专门的 -intel 标签（当前最新是 macOS 26）。
+          - os: macos-latest
+            name: macos-aarch64
+          - os: macos-26-intel
+            name: macos-x86_64
+          - os: windows-latest
+            name: windows-x86_64
+          - os: windows-11-arm
+            name: windows-aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy, rustfmt
+
+      # linux-aarch64 同样走 lld；macOS/Windows 保持默认链接器。
+      - name: Configure Linux linker
+        if: runner.os == 'Linux'
+        run: echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # 按平台区分缓存，避免不同架构/target 互相覆盖。
+          key: ${{ matrix.name }}
+          # 所有平台都缓存 target/；单平台实测约 0.6-0.8 GB。
+          cache-targets: true
+          cache-bin: false
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Update apt lists
+        if: runner.os == 'Linux'
+        run: sudo apt-get update
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        uses: awalsh128/cache-apt-pkgs-action@9b0ebd2696a96af6cadc7d8863f1facc97353a82 # v2.0.4
+        with:
+          packages: >-
+            clang libclang-dev cmake pkg-config lld
+            libxkbcommon-dev libxkbcommon-x11-dev
+            libwayland-dev libvulkan-dev
+            libfontconfig1-dev libfreetype-dev
+            libx11-dev libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev
+            libssl-dev
+          version: 2.0
+
+      - name: Build
+        run: cargo build --all-targets --locked
+
+      - name: Test
+        run: cargo test --all-targets --locked
