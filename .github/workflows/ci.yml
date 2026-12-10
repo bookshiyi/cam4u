@@ -35,18 +35,17 @@ jobs:
           # 桌面/服务器一律用最新 GA 镜像：x86 走 -latest（自动跟随新版），
           # ARM 没有 -latest 别名，显式钉到当前最新（Ubuntu 26.04 / Win11）。
           #
-          # cache_targets：GitHub 的 Actions cache 是 10 GB / 仓库硬上限（公共仓库也一样）。
-          # 只给“调用频率最高”和“最慢”的平台缓存 target/：
-          # - linux-x86_64：每个 PR + main 都跑，还带 fmt/clippy，频率最高；
-          # - macOS（arm64 + Intel）：runner 最慢，同一份 target/ 省下的时间最多。
-          # 其余平台只缓存 ~/.cargo（每个约 0.17 GB）。实测单个 macOS target 缓存
-          # 约 0.57 GB，三个 target 缓存 + 所有 registry 仍远低于 10 GB。
+          # cache_targets：全部开启。实测 target 缓存约：linux-x86 0.78 GB、
+          # macOS 各 0.57 GB；Windows 按老数据预估 ~1 GB/个。
+          # 六个合计约 5-6 GB，10 GB 上限下仍有余量。
+          # 注意：依赖大版本更新会短暂出现新旧两代缓存（旧缓存 7 天未访问才淘汰）。
+          # 如果 Settings → Actions → Caches 接近 8-9 GB，优先关掉 windows-aarch64。
           - os: ubuntu-latest
             name: linux-x86_64
             cache_targets: true
           - os: ubuntu-26.04-arm
             name: linux-aarch64
-            cache_targets: false
+            cache_targets: true
           # macOS 是唯一需要按架构区分的特例：arm64 用 -latest，
           # Intel 用专门的 -intel 标签（当前最新是 macOS 26）。
           - os: macos-latest
@@ -57,10 +56,10 @@ jobs:
             cache_targets: true
           - os: windows-latest
             name: windows-x86_64
-            cache_targets: false
+            cache_targets: true
           - os: windows-11-arm
             name: windows-aarch64
-            cache_targets: false
+            cache_targets: true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
 
