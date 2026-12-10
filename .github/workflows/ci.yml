@@ -19,15 +19,15 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   # CI 不需要调试符号：关闭后编译、链接和 target 体积都会降。
-  # test profile 继承 dev，这里两个都显式设置，避免依赖继承细节。
+  # 注意：这里只关调试信息，构建仍是 debug profile；
+  # 只有 release.yml 的 build 使用 --release。
   CARGO_PROFILE_DEV_DEBUG: "false"
   CARGO_PROFILE_TEST_DEBUG: "false"
 
 jobs:
-  # 第一道门：只在一个平台验证“代码本身”是否完整。
-  # fmt / clippy / build / test 都在这跑，失败就不再浪费多平台资源。
+  # 第一道门：只在一个平台做基础检查（格式 + lint），快速失败。
   integrity:
-    name: integrity (linux-x86_64)
+    name: integrity (fmt + clippy)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -38,20 +38,18 @@ jobs:
           components: clippy, rustfmt
 
       # Linux 用 lld 链接，比默认 GNU ld 快；放在 rust-cache 之前，
-      # 让 RUSTFLAGS 进入缓存键。macOS/Windows 保持默认链接器。
+      # 让 RUSTFLAGS 进入缓存键。
       - name: Configure Linux linker
         run: echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
 
       - uses: Swatinem/rust-cache@v2
         with:
-          # 所有平台都缓存 target/；单平台实测约 0.6-0.8 GB，总量仍在 10 GB 内。
-          key: linux-x86_64
+          # 与平台矩阵分开，避免基础检查和完整构建互相驱逐。
+          key: integrity
           cache-targets: true
           # CI 不往 ~/.cargo/bin 装工具，跳过这部分。
           cache-bin: false
-          # 失败时也保存依赖缓存，重试/修复后可直接复用。
           cache-on-failure: true
-          # PR 只复用 main 的缓存，避免每个 PR 都写入独立的大缓存、挤占配额。
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # 新 runner 镜像可能不带 apt 索引，先更新，否则所有包都会
@@ -78,17 +76,11 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
-      - name: Build
-        run: cargo build --all-targets --locked
-
-      - name: Test
-        run: cargo test --all-targets --locked
-
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
-  # 代码通过后，才跑其余 5 个平台。
-  # linux-x86_64 已由 integrity 覆盖，不再重复。
+  # 基础检查通过后，才进入全平台验证。
+  # 这里覆盖所有 6 个平台（包括 linux-x86_64），且全部使用 debug profile。
   build:
     name: build (${{ matrix.name }})
     needs: integrity
@@ -98,6 +90,8 @@ jobs:
         include:
           # 桌面/服务器一律用最新 GA 镜像：x86 走 -latest（自动跟随新版），
           # ARM 没有 -latest 别名，显式钉到当前最新（Ubuntu 26.04 / Win11）。
+          - os: ubuntu-latest
+            name: linux-x86_64
           - os: ubuntu-26.04-arm
             name: linux-aarch64
           # macOS 是唯一需要按架构区分的特例：arm64 用 -latest，
@@ -120,7 +114,7 @@ jobs:
         with:
           components: clippy, rustfmt
 
-      # linux-aarch64 同样走 lld；macOS/Windows 保持默认链接器。
+      # Linux 同样走 lld；macOS/Windows 保持默认链接器。
       - name: Configure Linux linker
         if: runner.os == 'Linux'
         run: echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
@@ -152,6 +146,7 @@ jobs:
             libssl-dev
           version: 2.0
 
+      # debug 构建/测试；不要在这里加 --release。
       - name: Build
         run: cargo build --all-targets --locked
 
