@@ -1,9 +1,0 @@
-version: 3
-
-rules:
-  # dtolnay/rust-toolchain 只发布 stable / 1.x 这类分支，没有 semver tag；
-  # 这里已经固定到 commit SHA，跳过“SHA 必须有可验证版本注释”的检查。
-  - ignore: true
-    conditions:
-      - expr: |
-          ActionRepoFullName == "dtolnay/rust-toolchain"

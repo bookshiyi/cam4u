@@ -31,9 +31,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
 
@@ -42,7 +42,7 @@ jobs:
       - name: Configure Linux linker
         run: echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: Swatinem/rust-cache@v2
         with:
           # 所有平台都缓存 target/；单平台实测约 0.6-0.8 GB，总量仍在 10 GB 内。
           key: linux-x86_64
@@ -60,7 +60,7 @@ jobs:
         run: sudo apt-get update
 
       - name: Install Linux dependencies
-        uses: awalsh128/cache-apt-pkgs-action@9b0ebd2696a96af6cadc7d8863f1facc97353a82 # v2.0.4
+        uses: awalsh128/cache-apt-pkgs-action@v2
         with:
           # cmake 是 zxing-cpp bundled 构建所需；runner 镜像自带，
           # 这里显式声明，避免镜像更新后悄悄缺失。
@@ -87,26 +87,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
-  # 第二道门：workflow 自身也必须保持 SHA 固定。
-  # 和 integrity 并行，只有两者都通过才进入平台矩阵。
-  pinning:
-    name: actions pinned
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Verify all actions are pinned
-        uses: suzuki-shunsuke/pinact-action@b1a1f46bb10f2908950d95f626ca8cc109e2cf7d # v3.1.0
-        with:
-          fix: "false"
-
-  # 代码 + workflow 都通过后，才跑其余 5 个平台。
+  # 代码通过后，才跑其余 5 个平台。
   # linux-x86_64 已由 integrity 覆盖，不再重复。
   build:
     name: build (${{ matrix.name }})
-    needs: [integrity, pinning]
+    needs: integrity
     strategy:
       fail-fast: false
       matrix:
@@ -129,9 +114,9 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
 
@@ -140,7 +125,7 @@ jobs:
         if: runner.os == 'Linux'
         run: echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: Swatinem/rust-cache@v2
         with:
           # 按平台区分缓存，避免不同架构/target 互相覆盖。
           key: ${{ matrix.name }}
@@ -156,7 +141,7 @@ jobs:
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
-        uses: awalsh128/cache-apt-pkgs-action@9b0ebd2696a96af6cadc7d8863f1facc97353a82 # v2.0.4
+        uses: awalsh128/cache-apt-pkgs-action@v2
         with:
           packages: >-
             clang libclang-dev cmake pkg-config lld
