@@ -2,8 +2,20 @@
 //!
 //! 测试图片由 zint 生成：`zint -b 20 -d 'CAM4U-123456' ...`。
 
-use cam4u::domain::frame::Frame;
+use cam4u::domain::frame::{Frame, swap_red_blue};
 use cam4u::vision::{DetectionKind, analyze};
+
+/// 测试图片是 RGBA；`Frame` 使用 BGRA，先交换通道再构造。
+fn frame_from_rgba(width: u32, height: u32, mut pixels: Vec<u8>) -> Frame {
+    swap_red_blue(&mut pixels);
+    Frame {
+        width,
+        height,
+        pixels,
+        capture_fps: 30.0,
+        detections: Vec::new(),
+    }
+}
 
 #[test]
 fn decodes_code128_fixture() {
@@ -11,13 +23,7 @@ fn decodes_code128_fixture() {
         .expect("fixture image")
         .to_rgba8();
     let (width, height) = image.dimensions();
-    let frame = Frame {
-        width,
-        height,
-        pixels: image.into_raw(),
-        capture_fps: 30.0,
-        detections: Vec::new(),
-    };
+    let frame = frame_from_rgba(width, height, image.into_raw());
 
     let detections = analyze(&frame);
     assert!(
@@ -37,13 +43,7 @@ fn decodes_rotated_barcode() {
     let rotated = image::imageops::rotate90(&barcode);
     let (width, height) = rotated.dimensions();
 
-    let frame = Frame {
-        width,
-        height,
-        pixels: rotated.into_raw(),
-        capture_fps: 30.0,
-        detections: Vec::new(),
-    };
+    let frame = frame_from_rgba(width, height, rotated.into_raw());
 
     let detections = analyze(&frame);
     let detection = detections
@@ -83,13 +83,7 @@ fn tiny_blurry_barcode_does_not_create_a_giant_false_roi() {
     let mut canvas = image::RgbaImage::from_pixel(1280, 720, image::Rgba([245, 245, 245, 255]));
     image::imageops::replace(&mut canvas, &tiny, 580, 336);
 
-    let frame = Frame {
-        width: 1280,
-        height: 720,
-        pixels: canvas.into_raw(),
-        capture_fps: 30.0,
-        detections: Vec::new(),
-    };
+    let frame = frame_from_rgba(1280, 720, canvas.into_raw());
 
     let detections = analyze(&frame);
     // 上游检测不到就返回空，不再手搓一个覆盖大半画面的假 ROI。
@@ -113,13 +107,7 @@ fn decodes_small_barcode_inside_a_large_frame() {
     let mut canvas = image::RgbaImage::from_pixel(1280, 720, image::Rgba([245, 245, 245, 255]));
     image::imageops::replace(&mut canvas, &small, 440, 280);
 
-    let frame = Frame {
-        width: 1280,
-        height: 720,
-        pixels: canvas.into_raw(),
-        capture_fps: 30.0,
-        detections: Vec::new(),
-    };
+    let frame = frame_from_rgba(1280, 720, canvas.into_raw());
 
     let detections = analyze(&frame);
     assert!(
@@ -137,13 +125,7 @@ fn decodes_qr_and_keeps_a_square_box() {
         .expect("qr fixture")
         .to_rgba8();
     let (width, height) = image.dimensions();
-    let frame = Frame {
-        width,
-        height,
-        pixels: image.into_raw(),
-        capture_fps: 30.0,
-        detections: Vec::new(),
-    };
+    let frame = frame_from_rgba(width, height, image.into_raw());
 
     let detections = analyze(&frame);
     let detection = detections

@@ -11,6 +11,7 @@ use super::Cam4uApp;
 use super::camera_tile::CameraTile;
 use crate::capture::{recording_path, snapshot_path};
 use crate::domain::camera::CameraId;
+use crate::domain::frame::swap_red_blue;
 
 impl Cam4uApp {
     /// 把当前画面保存为 PNG，并弹出通知。
@@ -172,12 +173,14 @@ fn write_snapshot(tile: &CameraTile) -> Result<std::path::PathBuf, String> {
     let size = image.size(0);
     let width = u32::try_from(size.width.0).map_err(|_| "invalid frame width")?;
     let height = u32::try_from(size.height.0).map_err(|_| "invalid frame height")?;
-    let pixels = image.as_bytes(0).ok_or("no frame available yet")?;
+    let mut pixels = image.as_bytes(0).ok_or("no frame available yet")?.to_vec();
+    // RenderImage 内部是 BGRA；PNG 需要 RGBA。
+    swap_red_blue(&mut pixels);
 
     let path = snapshot_path(tile.info.index);
     image::save_buffer_with_format(
         &path,
-        pixels,
+        &pixels,
         width,
         height,
         image::ColorType::Rgba8,

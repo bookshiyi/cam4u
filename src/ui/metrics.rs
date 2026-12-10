@@ -1,6 +1,6 @@
 //! 资源指标的类型、格式化与图表卡片。
 //!
-//! 单个相机磁贴和顶部「整个应用」汇总栏共用这里的图表样式。
+//! 单个相机磁贴和左侧栏底部「整个应用」汇总栏共用这里的图表样式。
 
 use std::collections::VecDeque;
 
@@ -114,8 +114,8 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// 顶部「Application」汇总栏：整个应用的实时值 + 最近一分钟曲线。
-pub fn metrics_bar(current: MetricsPoint, history: &VecDeque<MetricsPoint>) -> AnyElement {
+/// 左侧栏底部「Application」汇总栏：整个应用的实时值 + 最近一分钟曲线。
+pub fn metrics_column(current: MetricsPoint, history: &VecDeque<MetricsPoint>) -> AnyElement {
     let gpu_value = if current.gpu_available {
         format!("{:.1}%", current.gpu)
     } else {
@@ -124,13 +124,10 @@ pub fn metrics_bar(current: MetricsPoint, history: &VecDeque<MetricsPoint>) -> A
 
     div()
         .flex()
-        .items_center()
+        .flex_col()
         .gap_3()
-        .px_4()
-        .py_2()
-        .border_b_1()
-        .border_color(theme::border())
-        .bg(theme::surface())
+        .w_full()
+        .min_w_0()
         .child(metric_card(
             "all-fps-chart".to_string(),
             "FPS",

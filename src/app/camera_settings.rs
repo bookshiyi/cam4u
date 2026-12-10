@@ -1,25 +1,32 @@
-//! 相机参数面板：格式选择 + nokhwa 相机控制。
+//! 相机参数面板：nokhwa 相机控制（滑动条 / Switch / Reset）。
 
-use gpui_kit::component::Sizable;
+use std::collections::BTreeMap;
+
 use gpui_kit::component::button::Button;
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::slider::{Slider, SliderState};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::{AnyElement, Context, Entity, SharedString, div, prelude::*, px};
 
-use super::Cam4uApp;
 use super::camera_tile::CameraTile;
-use crate::domain::camera::{CameraId, StreamFormat};
-use crate::domain::control::ControlInfo;
+use super::{Cam4uApp, ControlSlider};
+use crate::domain::camera::CameraId;
+use crate::domain::control::{ControlId, ControlInfo, ControlKind, ControlValue};
 use crate::ui::theme;
 
-pub fn settings_view(tile: &CameraTile, cx: &mut Context<Cam4uApp>) -> AnyElement {
+pub(crate) fn settings_view(
+    tile: &CameraTile,
+    sliders: &BTreeMap<(CameraId, ControlId), ControlSlider>,
+    cx: &mut Context<Cam4uApp>,
+) -> AnyElement {
     let device = tile.info.id.clone();
 
     div()
         .flex()
         .gap_3()
         .size_full()
-        .child(div().flex_1().min_w_0().child(tile.render(cx, true)))
+        .child(div().flex_1().min_w_0().child(tile.render(cx)))
         .child(
             div()
                 .w(px(380.0))
@@ -37,17 +44,21 @@ pub fn settings_view(tile: &CameraTile, cx: &mut Context<Cam4uApp>) -> AnyElemen
                         .min_h_0()
                         .overflow_y_scrollbar()
                         .p_3()
-                        .child(content(tile, &device, cx)),
+                        .child(content(tile, &device, sliders, cx)),
                 ),
         )
         .into_any_element()
 }
 
 fn header(tile: &CameraTile, cx: &mut Context<Cam4uApp>) -> AnyElement {
+    let device = tile.info.id.clone();
+    let can_reset = tile
+        .capabilities()
+        .is_some_and(|capabilities| !capabilities.controls.is_empty());
+
     div()
         .flex()
-        .items_center()
-        .justify_between()
+        .flex_col()
         .gap_2()
         .p_3()
         .border_b_1()
@@ -72,201 +83,192 @@ fn header(tile: &CameraTile, cx: &mut Context<Cam4uApp>) -> AnyElement {
                 ),
         )
         .child(
-            Button::new("settings-close")
-                .xsmall()
-                .label("Close")
-                .on_click(cx.listener(|app, _, _, cx| app.close_settings(cx))),
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new(format!("settings-reset-{}", tile.info.id))
+                        .xsmall()
+                        .label("Reset")
+                        .disabled(!can_reset)
+                        .tooltip("Reset camera controls to defaults")
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.reset_camera_controls(&device, cx);
+                        })),
+                )
+                .child(
+                    Button::new("settings-close")
+                        .xsmall()
+                        .label("Close")
+                        .on_click(cx.listener(|app, _, _, cx| app.close_settings(cx))),
+                ),
         )
         .into_any_element()
 }
 
-fn content(tile: &CameraTile, device: &CameraId, cx: &mut Context<Cam4uApp>) -> AnyElement {
+fn content(
+    tile: &CameraTile,
+    device: &CameraId,
+    sliders: &BTreeMap<(CameraId, ControlId), ControlSlider>,
+    cx: &mut Context<Cam4uApp>,
+) -> AnyElement {
     let Some(capabilities) = tile.capabilities() else {
         return section_text("Waiting for camera capabilities…");
     };
-
-    let current = capabilities.current.clone();
-    let app = cx.entity();
-    let resolution_options = capabilities
-        .resolutions()
-        .into_iter()
-        .filter_map(|(width, height)| {
-            let target = capabilities.pick_format(
-                width,
-                height,
-                &current.pixel_format,
-                current.frame_rate,
-            )?;
-            Some((format!("{width}×{height}"), target))
-        })
-        .collect();
-    let format_options = capabilities
-        .pixel_formats_for((current.width, current.height))
-        .into_iter()
-        .filter_map(|pixel_format| {
-            let target = capabilities.pick_format(
-                current.width,
-                current.height,
-                &pixel_format,
-                current.frame_rate,
-            )?;
-            Some((pixel_format.to_string(), target))
-        })
-        .collect();
-    let fps_options = capabilities
-        .frame_rates_for((current.width, current.height), &current.pixel_format)
-        .into_iter()
-        .filter_map(|frame_rate| {
-            let target = capabilities.pick_format(
-                current.width,
-                current.height,
-                &current.pixel_format,
-                frame_rate,
-            )?;
-            Some((format!("{frame_rate} fps"), target))
-        })
-        .collect();
 
     let mut element = div()
         .flex()
         .flex_col()
         .gap_4()
-        .child(section_title("Resolution"))
-        .child(format_dropdown(
-            format!("resolution-{device}"),
-            format!("{}×{}", current.width, current.height),
-            resolution_options,
-            device,
-            &app,
-        ))
-        .child(section_title("Format"))
-        .child(format_dropdown(
-            format!("format-select-{device}"),
-            current.pixel_format.to_string(),
-            format_options,
-            device,
-            &app,
-        ))
-        .child(section_title("FPS"))
-        .child(format_dropdown(
-            format!("fps-select-{device}"),
-            format!("{} fps", current.frame_rate),
-            fps_options,
-            device,
-            &app,
-        ))
         .child(section_title("Controls"));
 
     if capabilities.controls.is_empty() {
         element = element.child(section_text("No adjustable controls"));
     } else {
         for control in &capabilities.controls {
-            element = element.child(control_row(control, device, cx));
+            let slider = sliders
+                .get(&(device.clone(), control.id))
+                .map(|slider| slider.entity.clone());
+            element = element.child(control_row(control, device, slider, cx));
         }
     }
 
     element.into_any_element()
 }
 
-fn format_dropdown(
-    id: String,
-    selected: String,
-    options: Vec<(String, StreamFormat)>,
+fn control_row(
+    control: &ControlInfo,
     device: &CameraId,
-    app: &Entity<Cam4uApp>,
+    slider: Option<Entity<SliderState>>,
+    cx: &mut Context<Cam4uApp>,
 ) -> AnyElement {
-    let device = device.clone();
-    let app = app.clone();
-    let selected_for_menu = selected.clone();
-
-    Button::new(id)
-        .xsmall()
-        .w_full()
-        .dropdown_caret(true)
-        .label(selected)
-        .dropdown_menu(move |mut menu, _, _| {
-            for (label, format) in options.clone() {
-                let app = app.clone();
-                let device = device.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(label.clone())
-                        .checked(label == selected_for_menu)
-                        .on_click(move |_, _, cx| {
-                            app.update(cx, |app, cx| {
-                                app.set_camera_format(&device, format.clone(), cx);
-                            });
-                        }),
-                );
-            }
-            menu
-        })
-        .into_any_element()
-}
-
-fn control_row(control: &ControlInfo, device: &CameraId, cx: &mut Context<Cam4uApp>) -> AnyElement {
     let id = control.id;
-    let decrease = control.adjust(false);
-    let increase = control.adjust(true);
-    let device = device.clone();
-
-    let value = div()
-        .min_w(px(48.0))
+    let name = div()
+        .flex_1()
+        .min_w_0()
+        .truncate()
         .text_sm()
-        .text_color(theme::text())
-        .child(SharedString::from(control.value_label()));
-
-    let row = div().flex().items_center().justify_between().gap_2().child(
+        .child(SharedString::from(control.name.clone()));
+    let value_text = |text: String| {
         div()
-            .flex_1()
-            .min_w_0()
-            .truncate()
-            .text_sm()
-            .child(SharedString::from(control.name.clone())),
-    );
-
-    let controls = if control.can_step() {
-        let decrease_device = device.clone();
-        let increase_device = device.clone();
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
             .flex_none()
-            .child(
-                Button::new(format!("ctl-dec-{}-{id:?}", device))
-                    .xsmall()
-                    .label("-")
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        if let Some(value) = decrease {
-                            app.set_camera_control(&decrease_device, id, value, cx);
-                        }
-                    })),
-            )
-            .child(value)
-            .child(
-                Button::new(format!("ctl-inc-{}-{id:?}", device))
-                    .xsmall()
-                    .label("+")
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        if let Some(value) = increase {
-                            app.set_camera_control(&increase_device, id, value, cx);
-                        }
-                    })),
-            )
-    } else {
-        div().flex_none().child(
-            Button::new(format!("ctl-toggle-{}-{id:?}", device))
-                .xsmall()
-                .label(control.value_label())
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    if let Some(value) = increase {
-                        app.set_camera_control(&device, id, value, cx);
-                    }
-                })),
-        )
+            .min_w(px(56.0))
+            .text_right()
+            .text_sm()
+            .text_color(theme::text())
+            .child(SharedString::from(text))
     };
 
-    row.child(controls).into_any_element()
+    match &control.kind {
+        ControlKind::Integer {
+            min,
+            max,
+            value: current,
+            ..
+        } => {
+            let Some(slider) = slider.filter(|_| max > min) else {
+                return div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(name)
+                    .child(value_text(current.to_string()))
+                    .into_any_element();
+            };
+
+            let current = slider.read(cx).value().end().round() as i64;
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(name)
+                        .child(value_text(current.to_string())),
+                )
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Slider::new(&slider)
+                            .horizontal()
+                            .w_full()
+                            .accessibility_label(control.name.clone()),
+                    ),
+                )
+                .into_any_element()
+        }
+        ControlKind::Boolean { value } => {
+            let device = device.clone();
+            let app = cx.entity();
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(name)
+                .child(
+                    Switch::new(format!("ctl-switch-{device}-{id:?}"))
+                        .checked(*value)
+                        .accessibility_label(control.name.clone())
+                        .on_click(move |checked: &bool, _, cx| {
+                            app.update(cx, |app, cx| {
+                                app.set_camera_control(
+                                    &device,
+                                    id,
+                                    ControlValue::Boolean(*checked),
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+                .into_any_element()
+        }
+        ControlKind::Enum { .. } => {
+            let decrease = control.adjust(false);
+            let increase = control.adjust(true);
+            let device = device.clone();
+            let decrease_device = device.clone();
+            let increase_device = device.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(name)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .flex_none()
+                        .child(
+                            Button::new(format!("ctl-dec-{}-{id:?}", device))
+                                .xsmall()
+                                .label("-")
+                                .accessibility_label(format!("Decrease {}", control.name))
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    if let Some(value) = decrease {
+                                        app.set_camera_control(&decrease_device, id, value, cx);
+                                    }
+                                })),
+                        )
+                        .child(value_text(control.value_label()))
+                        .child(
+                            Button::new(format!("ctl-inc-{}-{id:?}", device))
+                                .xsmall()
+                                .label("+")
+                                .accessibility_label(format!("Increase {}", control.name))
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    if let Some(value) = increase {
+                                        app.set_camera_control(&increase_device, id, value, cx);
+                                    }
+                                })),
+                        ),
+                )
+                .into_any_element()
+        }
+    }
 }
 
 fn section_title(title: &'static str) -> AnyElement {

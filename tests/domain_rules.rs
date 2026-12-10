@@ -14,13 +14,14 @@ fn integer_control_clamps_before_sending_to_camera() {
             step: 20,
             value: 250,
         },
+        default: ControlValue::Integer(128),
     };
 
     assert_eq!(control.adjust(true), Some(ControlValue::Integer(255)));
 }
 
 #[test]
-fn frame_validates_rgba_layout() {
+fn frame_validates_bgra_layout() {
     let frame = Frame {
         width: 3,
         height: 2,

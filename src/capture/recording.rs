@@ -1,7 +1,7 @@
 //! 录像：通过 ffmpeg 子进程写入 MKV。
 //!
 //! - MJPG 相机：原始 JPEG 直接 `-c:v copy`，不重编码。
-//! - 其他格式：把已解码的 RGBA 交给 ffmpeg 编码为 H.264。
+//! - 其他格式：把已解码的 BGRA 交给 ffmpeg 编码为 H.264。
 //!
 //! 写帧通过独立线程和有界队列完成，避免 ffmpeg/磁盘反压阻塞采集线程。
 
@@ -76,15 +76,15 @@ impl FfmpegRecorder {
         })
     }
 
-    /// 写入一帧。MJPEG 输入使用 `raw`，其他格式使用 `rgba`。
+    /// 写入一帧。MJPEG 输入使用 `raw`，其他格式使用 `bgra`。
     ///
     /// 写入是 `try_send`，队列满时丢帧而不是阻塞采集线程。
-    pub fn push_frame(&mut self, raw: &[u8], rgba: &[u8]) -> io::Result<()> {
+    pub fn push_frame(&mut self, raw: &[u8], bgra: &[u8]) -> io::Result<()> {
         if let Some(message) = self.error.lock().ok().and_then(|mut error| error.take()) {
             return Err(io::Error::other(message));
         }
 
-        let data = if self.mjpeg_input { raw } else { rgba };
+        let data = if self.mjpeg_input { raw } else { bgra };
         let Some(tx) = self.tx.as_ref() else {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -221,7 +221,7 @@ impl FfmpegArgs {
                     "-f",
                     "rawvideo",
                     "-pix_fmt",
-                    "rgba",
+                    "bgra",
                     "-s",
                     &size_arg,
                     "-framerate",
@@ -281,7 +281,7 @@ mod tests {
         let args = FfmpegArgs::new(false, 640, 480, 15.0);
         let args = args.as_slice().join(" ");
         assert!(args.contains("-f rawvideo"));
-        assert!(args.contains("-pix_fmt rgba"));
+        assert!(args.contains("-pix_fmt bgra"));
         assert!(args.contains("-s 640x480"));
         assert!(args.contains("-framerate 15.000"));
         assert!(args.contains("-c:v libx264"));

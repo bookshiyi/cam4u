@@ -109,6 +109,7 @@ impl Drop for VisionWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::frame::swap_red_blue;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -117,10 +118,12 @@ mod tests {
             .expect("barcode fixture")
             .to_rgba8();
         let (width, height) = image.dimensions();
+        let mut pixels = image.into_raw();
+        swap_red_blue(&mut pixels);
         let frame = Frame {
             width,
             height,
-            pixels: image.into_raw(),
+            pixels,
             capture_fps: 30.0,
             detections: Vec::new(),
         };

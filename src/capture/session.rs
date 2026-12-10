@@ -228,6 +228,10 @@ impl CaptureSession {
             .command_tx
             .send(CameraCommand::SetControl { id, value });
     }
+
+    pub fn reset_controls(&self) {
+        let _ = self.command_tx.send(CameraCommand::ResetControls);
+    }
 }
 
 impl Drop for CaptureSession {

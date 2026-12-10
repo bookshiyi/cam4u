@@ -7,24 +7,43 @@
 mod actions;
 pub mod camera_settings;
 pub mod camera_tile;
+mod format_select;
 pub mod registry;
 mod view;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
+use gpui_kit::AppContext;
+use gpui_kit::Entity;
+use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::{Context, Window};
 
 use self::camera_tile::CameraTile;
 use self::registry::CameraRegistry;
 use crate::capture::{CameraSnapshot, CaptureSession, SessionReaper, list_cameras};
 use crate::domain::camera::{CameraId, CameraInfo, StreamFormat};
-use crate::domain::control::{ControlId, ControlValue};
+use crate::domain::control::{ControlId, ControlKind, ControlValue};
 use crate::platform::app_metrics::AppMetrics;
 use crate::ui::metrics::MetricsPoint;
 
 /// 顶部汇总栏保留的采样点数（1 秒一个点，即最近一分钟）。
 const SUMMARY_HISTORY_LEN: usize = 60;
+
+/// 数字控制项使用的滑动条。
+pub(crate) struct ControlSlider {
+    pub(crate) entity: Entity<SliderState>,
+    /// 上一次同步时驱动报告的值域和当前值。
+    signature: SliderSignature,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SliderSignature {
+    min: i64,
+    max: i64,
+    step: i64,
+    value: i64,
+}
 
 pub struct Cam4uApp {
     pub(crate) cameras: Vec<CameraTile>,
@@ -43,8 +62,8 @@ pub struct Cam4uApp {
     pub(crate) summary: MetricsPoint,
     /// 整个应用的历史汇总曲线。
     pub(crate) summary_history: VecDeque<MetricsPoint>,
-    /// 是否显示 gpui-fps 自带的性能 HUD。
-    pub(crate) show_perf: bool,
+    /// 每个相机每个数字控制项的滑动条状态。
+    control_sliders: BTreeMap<(CameraId, ControlId), ControlSlider>,
 }
 
 impl Cam4uApp {
@@ -59,7 +78,7 @@ impl Cam4uApp {
             app_metrics: AppMetrics::new(),
             summary: MetricsPoint::default(),
             summary_history: VecDeque::with_capacity(SUMMARY_HISTORY_LEN),
-            show_perf: true,
+            control_sliders: BTreeMap::new(),
         };
 
         app.apply_scan(
@@ -137,7 +156,100 @@ impl Cam4uApp {
         };
 
         tile.apply(snapshot, cx);
+        self.sync_control_sliders(id, cx);
         cx.notify();
+    }
+
+    /// 让每个数字控制项都有一个与当前 capabilities 对齐的滑动条。
+    ///
+    /// 滑动条在用户拖动时自己维护数值；这里只在驱动报告的值域/当前值变化时
+    /// 重建对应实体（例如 Reset、格式切换、或驱动自动改变值）。
+    fn sync_control_sliders(&mut self, device: &CameraId, cx: &mut Context<Self>) {
+        let controls: Vec<(ControlId, i64, i64, i64, i64)> = self
+            .cameras
+            .iter()
+            .find(|tile| &tile.info.id == device)
+            .and_then(CameraTile::capabilities)
+            .map(|capabilities| {
+                capabilities
+                    .controls
+                    .iter()
+                    .filter_map(|control| match control.kind {
+                        ControlKind::Integer {
+                            min,
+                            max,
+                            step,
+                            value,
+                        } => Some((control.id, min, max, step, value)),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let stale: Vec<_> = self
+            .control_sliders
+            .keys()
+            .filter(|(camera, control)| {
+                camera == device && !controls.iter().any(|(id, ..)| id == control)
+            })
+            .cloned()
+            .collect();
+        for key in stale {
+            self.control_sliders.remove(&key);
+        }
+
+        for (id, min, max, step, value) in controls {
+            if min >= max {
+                self.control_sliders.remove(&(device.clone(), id));
+                continue;
+            }
+
+            let key = (device.clone(), id);
+            let signature = SliderSignature {
+                min,
+                max,
+                step,
+                value,
+            };
+            if let Some(existing) = self.control_sliders.get_mut(&key) {
+                if existing.signature == signature {
+                    continue;
+                }
+                let limits_unchanged = existing.signature.min == min
+                    && existing.signature.max == max
+                    && existing.signature.step == step;
+                let slider_value = existing.entity.read(cx).value().end().round() as i64;
+                if limits_unchanged && slider_value == value {
+                    existing.signature = signature;
+                    continue;
+                }
+            }
+
+            let slider = cx.new(|_| {
+                SliderState::new()
+                    .min(min as f32)
+                    .max(max as f32)
+                    .step(step.max(1) as f32)
+                    .default_value(value as f32)
+            });
+            let control_device = device.clone();
+            let subscription = cx.subscribe(&slider, move |app, _, event: &SliderEvent, cx| {
+                let SliderEvent::Release(value) = event else {
+                    return;
+                };
+                let value = value.end().round() as i64;
+                app.set_camera_control(&control_device, id, ControlValue::Integer(value), cx);
+            });
+            subscription.detach();
+            self.control_sliders.insert(
+                key,
+                ControlSlider {
+                    entity: slider,
+                    signature,
+                },
+            );
+        }
     }
 
     /// 每秒调用：采样整个应用和各相机的资源，并追加历史点。
@@ -189,26 +301,14 @@ impl Cam4uApp {
         cx.notify();
     }
 
-    /// 展开/收起某个相机的资源曲线。
-    pub(crate) fn toggle_metrics(&mut self, device: &CameraId, cx: &mut Context<Self>) {
-        let auto_show = self.focused.as_ref() == Some(device) || self.cameras.len() <= 2;
-        if let Some(tile) = self.cameras.iter_mut().find(|tile| &tile.info.id == device) {
-            tile.toggle_metrics(auto_show);
-            cx.notify();
-        }
-    }
-
-    /// 显示/隐藏 gpui-fps 的性能 HUD。
-    pub(crate) fn toggle_perf(&mut self, cx: &mut Context<Self>) {
-        self.show_perf = !self.show_perf;
-        cx.notify();
-    }
-
     fn remove_camera(&mut self, device: &CameraId, cx: &mut Context<Self>) {
         // 会话的 join 可能等待驱动返回，交给后台 reaper，避免冻结 UI。
         if let Some(session) = self.sessions.remove(device) {
             self.reaper.reap(session);
         }
+
+        self.control_sliders
+            .retain(|(camera, _), _| camera != device);
 
         if let Some(index) = self.cameras.iter().position(|tile| &tile.info.id == device) {
             let mut tile = self.cameras.remove(index);
@@ -366,6 +466,13 @@ impl Cam4uApp {
     ) {
         if let Some(session) = self.sessions.get(device) {
             session.set_control(id, value);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn reset_camera_controls(&mut self, device: &CameraId, cx: &mut Context<Self>) {
+        if let Some(session) = self.sessions.get(device) {
+            session.reset_controls();
         }
         cx.notify();
     }

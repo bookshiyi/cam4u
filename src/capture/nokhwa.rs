@@ -313,26 +313,39 @@ pub(super) fn from_camera_control(control: &CameraControl) -> Option<ControlInfo
         return None;
     }
 
-    let kind = match control.description() {
+    let (kind, default) = match control.description() {
         ControlValueDescription::IntegerRange {
             min,
             max,
             value,
             step,
+            default,
             ..
-        } => ControlKind::Integer {
-            min: *min,
-            max: *max,
-            step: (*step).max(1),
-            value: *value,
-        },
-        ControlValueDescription::Boolean { value, .. } => ControlKind::Boolean { value: *value },
+        } => (
+            ControlKind::Integer {
+                min: *min,
+                max: *max,
+                step: (*step).max(1),
+                value: *value,
+            },
+            ControlValue::Integer(*default),
+        ),
+        ControlValueDescription::Boolean { value, default } => (
+            ControlKind::Boolean { value: *value },
+            ControlValue::Boolean(*default),
+        ),
         ControlValueDescription::Enum {
-            value, possible, ..
-        } => ControlKind::Enum {
-            value: *value,
-            possible: possible.clone(),
-        },
+            value,
+            possible,
+            default,
+            ..
+        } => (
+            ControlKind::Enum {
+                value: *value,
+                possible: possible.clone(),
+            },
+            ControlValue::Enum(*default),
+        ),
         _ => return None,
     };
 
@@ -340,6 +353,7 @@ pub(super) fn from_camera_control(control: &CameraControl) -> Option<ControlInfo
         id: from_control_id(control.control()),
         name: control.name().to_string(),
         kind,
+        default,
     })
 }
 

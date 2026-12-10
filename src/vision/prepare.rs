@@ -1,4 +1,4 @@
-//! 分析前的图像准备：RGBA → 灰度，并限制分析尺寸。
+//! 分析前的图像准备：BGRA → 灰度，并限制分析尺寸。
 
 use crate::domain::frame::Frame;
 
@@ -21,9 +21,9 @@ impl Prepared {
 
         let (width, height) = fit_within(frame.width, frame.height, MAX_ANALYSIS_DIM);
         let luma = if width == frame.width && height == frame.height {
-            rgba_to_luma(&frame.pixels)
+            bgra_to_luma(&frame.pixels)
         } else {
-            let full = rgba_to_luma(&frame.pixels);
+            let full = bgra_to_luma(&frame.pixels);
             resize(&full, frame.width, frame.height, width, height)
         };
 
@@ -59,16 +59,16 @@ pub fn fit_within(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
     (scaled_width, scaled_height)
 }
 
-/// RGBA8 → 灰度。使用 Rec.601 权重，与大多数条形码检测器一致。
-pub fn rgba_to_luma(pixels: &[u8]) -> Vec<u8> {
+/// BGRA8 → 灰度。使用 Rec.601 权重，与大多数条形码检测器一致。
+pub fn bgra_to_luma(pixels: &[u8]) -> Vec<u8> {
     pixels
         .as_chunks::<4>()
         .0
         .iter()
         .map(|pixel| {
-            let r = u32::from(pixel[0]);
+            let b = u32::from(pixel[0]);
             let g = u32::from(pixel[1]);
-            let b = u32::from(pixel[2]);
+            let r = u32::from(pixel[2]);
             ((77 * r + 150 * g + 29 * b) >> 8) as u8
         })
         .collect()
@@ -110,9 +110,9 @@ mod tests {
 
     #[test]
     fn luma_conversion_uses_rec601_weights() {
-        assert_eq!(rgba_to_luma(&[255, 255, 255, 255]), vec![255]);
-        assert_eq!(rgba_to_luma(&[0, 0, 0, 255]), vec![0]);
-        assert!(rgba_to_luma(&[0, 255, 0, 255])[0] > rgba_to_luma(&[255, 0, 0, 255])[0]);
+        assert_eq!(bgra_to_luma(&[255, 255, 255, 255]), vec![255]);
+        assert_eq!(bgra_to_luma(&[0, 0, 0, 255]), vec![0]);
+        assert!(bgra_to_luma(&[0, 255, 0, 255])[0] > bgra_to_luma(&[0, 0, 255, 255])[0]);
     }
 
     #[test]

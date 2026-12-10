@@ -61,6 +61,8 @@ pub struct ControlInfo {
     pub id: ControlId,
     pub name: String,
     pub kind: ControlKind,
+    /// 驱动报告的默认值，供设置页 Reset 使用。
+    pub default: ControlValue,
 }
 
 impl ControlInfo {
@@ -133,6 +135,7 @@ mod tests {
                 step,
                 value,
             },
+            default: ControlValue::Integer(100),
         }
     }
 
@@ -155,6 +158,7 @@ mod tests {
             id: ControlId::WhiteBalance,
             name: "White balance".to_string(),
             kind: ControlKind::Boolean { value: true },
+            default: ControlValue::Boolean(true),
         };
         assert_eq!(control.adjust(true), Some(ControlValue::Boolean(false)));
         assert_eq!(control.value_label(), "On");
@@ -170,6 +174,7 @@ mod tests {
                 value: 1,
                 possible: vec![1, 2, 3],
             },
+            default: ControlValue::Enum(1),
         };
         assert_eq!(control.adjust(true), Some(ControlValue::Enum(2)));
         assert_eq!(control.adjust(false), Some(ControlValue::Enum(3)));
@@ -193,6 +198,7 @@ mod tests {
                 value: 99,
                 possible: vec![1, 2, 3],
             },
+            default: ControlValue::Enum(1),
         };
         assert_eq!(control.adjust(true), None);
     }

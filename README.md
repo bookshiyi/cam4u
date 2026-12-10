@@ -38,27 +38,27 @@ macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app
 
 - 自动枚举相机；Linux 下过滤 UVC 的 metadata 节点
 - 通过 nokhwa 枚举设备真实支持的格式，再逐个 `Exact` 尝试，优先 `MJPEG`；不依赖 `Closest`，解决只支持 640×480 YUYV 的 UVC 相机打不开的问题
-- 每相机独立采集线程，MJPEG / YUYV / NV12 等格式解码为 RGBA
+- 每相机独立采集线程，MJPEG / YUYV / NV12 等格式解码为 RGBA，并在采集线程转换为 BGRA（GPUI `RenderImage` 的内部字节序）
 - 「只保留最新一帧」的邮箱机制，UI 卡顿时自动丢帧，不累积延迟
 - 响应式网格布局（1 / 2 / 3 列）
 - 单击画面打开设置面板；双击画面进入单相机聚焦视图并切换窗口全屏，`Grid` 返回网格
-- 每个相机信息条提供分辨率 / 帧率 / 格式 三个下拉框（与设置页共享约束逻辑），不再单独显示实时采集 FPS 文本；右侧设置图标可打开设置面板
+- 每个相机信息条提供分辨率 / 帧率 / 格式 三个下拉框（共享相机真实 capabilities 约束），不再单独显示实时采集 FPS 文本；下拉框右侧的设置图标可打开设置面板
 - 每相机 CPU / GPU / 内存占用统计：最近一分钟 FPS / CPU / GPU / RAM 历史曲线（基于 gpui-kit 的 `LineChart`）
   - 始终显示在相机信息条右侧，不再提供 Stats 隐藏/展开按钮
   - CPU：采集线程的 `/proc/self/task/<tid>/stat` 差值
   - GPU：通过 `sysinfo` 的 `gpu` feature 读取进程 GPU 占用（Linux 走 DRM fdinfo，Windows 走 GPU Engine 计数器），再按「分辨率 × 帧率」分摊到各相机（单相机数值为估算）
   - RAM：按采集线程归属的 Rust 堆内存（`tracking-allocator` 分配组；不含内核 mmap 缓冲、GPU 纹理和 ffmpeg 子进程）
-- 顶部信息条右侧「Application」汇总栏：整个应用的实时 FPS / CPU / GPU / RAM 和最近一分钟曲线
+- 左侧栏底部「Application」汇总栏：整个应用的实时 FPS / CPU / GPU / RAM 和最近一分钟曲线
   - FPS：应用重绘帧率；CPU：进程 CPU（单核百分比，可超过 100%）
   - RAM：进程 RSS；GPU：进程 GPU，依赖驱动暴露 DRM fdinfo / GPU Engine 计数，不可用时显示 `N/A`
-- 顶部信息条中间操作区的仪表盘图标按钮显示 [gpui-fps](https://crates.io/crates/gpui-fps) 自带的性能浮层：帧率、帧时间曲线、进程 CPU / GPU / 内存
 - 指标实现尽量复用上游：GPU 用 [sysinfo](https://crates.io/crates/sysinfo) 的 `gpu` feature，堆内存用 [tracking-allocator](https://crates.io/crates/tracking-allocator)，图表用 gpui-kit 的 `LineChart`，性能 HUD 用 `gpui-fps`
-- 设备自动检测：每 2 秒检查插拔；顶部信息条左侧相机列表的复选框选择启用哪些相机，未启用的相机不采集、不显示
-- 顶部信息条：左侧相机列表、中间截图/录像/HUD/Grid 操作、右侧 Application 资源图表
+- `gpui-fps` HUD 固定在整个窗口右上角，始终显示；HUD 自身支持展开/最小化，不再提供单独的显示/隐藏按钮
+- 设备自动检测：每 2 秒检查插拔；左侧栏上方的相机列表复选框选择启用哪些相机，未启用的相机不采集、不显示
+- 左侧栏：上方相机列表、中间截图/录像/Grid 操作、下方 Application 资源图表
 - 单相机异常可在磁贴内 `Retry`，禁用其他相机释放带宽后会自动重试失败相机
-- 单击画面打开设置面板，可用「分辨率 / 格式 / FPS」三个下拉框切换组合，并调节 nokhwa 提供的相机控制（亮度、对比度、曝光等）
+- 单击画面打开设置面板，调节 nokhwa 提供的相机控制（亮度、对比度、曝光等）；数字项使用滑动条，开关项使用 Switch
   - 设置面板的 `Reset` 按钮会把相机控制恢复为驱动报告的默认值（不影响分辨率/格式/FPS）
-  - 下拉框共享相机真实 capabilities；切换分辨率/格式时自动选择合法 FPS，不会产生相机不支持的组合
+  - 预览页信息条的分辨率 / 格式 / FPS 下拉框共享相机真实 capabilities；切换分辨率/格式时自动选择合法 FPS，不会产生相机不支持的组合
 - 截图：保存当前画面为 PNG
 - 录像：通过 ffmpeg 写成 MKV（MJPG 直接 copy，YUYV 编码为 H.264），不自己实现封装
 - 自动 ROI + 条形码/二维码识别：使用 [zxing-cpp](https://crates.io/crates/zxing-cpp) 的上游检测器，后台 vision 线程隔帧分析
@@ -166,7 +166,7 @@ src/
 │   ├── camera.rs           # CameraId / CameraInfo / StreamFormat / CameraStatus
 │   ├── control.rs          # ControlId / ControlValue / ControlInfo
 │   ├── detection.rs        # Detection / NormalizedRect / NormalizedQuad
-│   ├── frame.rs            # Frame 与 RGBA 校验
+│   ├── frame.rs            # Frame 与 BGRA 校验
 │   ├── recording.rs        # 录像状态与统计
 │   └── error.rs            # CaptureError
 ├── capture/                # 采集适配器：nokhwa / ffmpeg / 平台设备
@@ -187,15 +187,16 @@ src/
 │   ├── mod.rs              # 根视图、生命周期、指标采样
 │   ├── registry.rs         # 设备发现差量 + 用户启用状态
 │   ├── actions.rs          # 截图、录像、重试
-│   ├── view.rs             # 顶部信息条/操作区、网格、选择器、Render
+│   ├── view.rs             # 左侧栏、网格、选择器、Render
 │   ├── camera_tile.rs      # 相机磁贴、图像绘制、ROI/识别文字
-│   └── camera_settings.rs  # 分辨率/格式/FPS 下拉框 + 相机控制面板
+│   ├── format_select.rs    # 预览页格式下拉框 + 约束逻辑
+│   └── camera_settings.rs  # 相机控制面板（滑动条 / Switch / Reset）
 ├── ui/                     # 可复用展示组件，不反向依赖 app
 │   ├── metrics.rs          # 指标卡片、图表格式化
 │   └── theme.rs            # 配色常量
 └── vision/                 # 条形码/二维码检测
     ├── mod.rs              # analyze 入口
-    ├── prepare.rs          # RGBA→灰度、缩放
+    ├── prepare.rs          # BGRA→灰度、缩放
     ├── decode.rs           # zxing-cpp 检测/识别 + 四角坐标
     ├── refine.rs           # 拟合旋转矩形并扩展到完整条码高度
     └── worker.rs           # 每相机分析线程 + 最新结果邮箱
@@ -207,7 +208,7 @@ src/
 nokhwa 相机
    │  Camera::frame()
    ▼
-采集线程 ── 解码为 RGBA ── 隔帧提交到 vision worker
+采集线程 ── 解码为 RGBA → 转 BGRA ── 隔帧提交到 vision worker
    │                              │
    │                              ▼
    │                    灰度化 / 缩放
@@ -241,7 +242,7 @@ Canvas 绘制图像 + 绿色旋转框 + 紧邻框的识别文字
 - 截图：`snapshot_<设备序号>_<毫秒时间戳>.png`
 - 录像：`record_<设备序号>_<毫秒时间戳>.mkv`，可直接用 mpv / VLC / ffplay 播放。
 - 每路磁贴信息条中间的相机/录像图标按钮分别用于单路截图和开始/停止录像；录像中会显示红色 `REC mm:ss`。
-- 顶部信息条中间的截图/录像图标按钮对全部相机统一操作：一键保存所有画面截图，或对所有正在出流的相机同时开始/停止录像。
+- 左侧栏中间的截图/录像图标按钮对全部相机统一操作：一键保存所有画面截图，或对所有正在出流的相机同时开始/停止录像。
 - 录像使用 ffmpeg 的 wallclock 时间戳，低光下相机自动降帧也不会导致播放速度异常。
 
 ## 条形码 / 二维码

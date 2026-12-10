@@ -1,4 +1,7 @@
 //! 帧解码：MJPEG / YUYV → RGBA8。
+//!
+//! 解码器原生输出 RGBA（zune-jpeg 的 SIMD 路径只覆盖 RGBA）；采集线程在发布前
+//! 统一转换为 GPUI `RenderImage` 需要的 BGRA，避免在 UI 线程逐帧转码。
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use yuvutils_rs::{

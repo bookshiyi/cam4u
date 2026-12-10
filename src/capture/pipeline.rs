@@ -23,7 +23,7 @@ use super::profile::{PreviewProfiler, env_flag};
 use super::recording::FfmpegRecorder;
 use super::session::FramePublisher;
 use crate::domain::camera::{CameraInfo, CameraStatus, PixelFormat, StreamInfo};
-use crate::domain::frame::Frame;
+use crate::domain::frame::{Frame, swap_red_blue};
 use crate::domain::recording::RecordingState;
 use crate::vision::VisionWorker;
 
@@ -210,6 +210,25 @@ fn capture_loop(
                         }
                     }
                 }
+                CameraCommand::ResetControls => {
+                    let defaults: Vec<_> = capabilities
+                        .controls
+                        .iter()
+                        .map(|control| (control.id, control.default))
+                        .collect();
+                    for (id, value) in defaults {
+                        if let Err(error) = camera
+                            .set_camera_control(to_known_control(id), to_control_setter(value))
+                        {
+                            log::warn!(
+                                "camera {}: failed to reset control {id:?}: {error}",
+                                info.name
+                            );
+                        }
+                    }
+                    capabilities = Arc::new(read_capabilities(&mut camera));
+                    publisher.set_capabilities(Arc::clone(&capabilities));
+                }
                 CameraCommand::SetControl { id, value } => {
                     let nokhwa_id = to_known_control(id);
                     if let Err(error) =
@@ -253,7 +272,7 @@ fn capture_loop(
         let frame_format = buffer.source_frame_format();
         let mjpeg =
             (frame_format == FrameFormat::MJPEG).then(|| decode::mjpeg_payload(buffer.buffer()));
-        let decoded = match frame_format {
+        let mut decoded = match frame_format {
             FrameFormat::MJPEG => decode::decode_mjpeg(buffer.buffer())?,
             FrameFormat::YUYV => {
                 decode::decode_yuyv(buffer.buffer(), resolution.width_x, resolution.height_y)?
@@ -275,6 +294,8 @@ fn capture_loop(
                 }
             }
         };
+        // 解码器输出 RGBA；`Frame` 与 GPUI `RenderImage` 统一使用 BGRA。
+        swap_red_blue(&mut decoded.pixels);
         let decode_elapsed = decode_started.elapsed();
 
         if let Some(active) = recorder.as_mut()

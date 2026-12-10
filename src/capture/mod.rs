@@ -31,4 +31,5 @@ pub(crate) enum CameraCommand {
     StopRecording,
     SetFormat(StreamFormat),
     SetControl { id: ControlId, value: ControlValue },
+    ResetControls,
 }

@@ -14,7 +14,7 @@ fn main() {
     capture::initialize();
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx: &mut App| {
             // 初始化 GPUI Kit 的组件层、主题、图标和全局状态。
             gpui_kit::init(cx);
