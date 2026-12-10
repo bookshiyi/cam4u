@@ -6,7 +6,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   # 发布前先跑和 CI 相同的完整检查；失败则不会进入构建/发布。
@@ -23,95 +23,14 @@ jobs:
       profile: release
 
   # 打包 + 生成来源证明 + 创建 GitHub Release。
-  # 放在 macOS runner 上是因为 macOS 的 .app 需要 PlistBuddy 和 codesign。
   release:
     name: publish release
     needs: build
-    runs-on: macos-latest
     permissions:
       contents: write
       id-token: write
       attestations: write
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Download binaries
-        uses: actions/download-artifact@v8
-        with:
-          path: binaries
-          merge-multiple: true
-
-      - name: Package release assets
-        shell: bash
-        run: |
-          set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          mkdir -p dist
-
-          # Linux：cam4u + README + LICENSE
-          for f in binaries/cam4u-linux-*; do
-            [ -e "$f" ] || continue
-            name="$(basename "$f")"
-            tmp="$(mktemp -d)"
-            cp "$f" "$tmp/cam4u"
-            cp README.md LICENSE "$tmp/"
-            tar -czf "dist/${name}.tar.gz" -C "$tmp" .
-          done
-
-          # macOS：cam4u.app + README + LICENSE
-          for f in binaries/cam4u-macos-*; do
-            [ -e "$f" ] || continue
-            name="$(basename "$f")"
-            tmp="$(mktemp -d)"
-            app="$tmp/cam4u.app"
-            mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-            cp "$f" "$app/Contents/MacOS/cam4u"
-            cp packaging/macos/Info.plist "$app/Contents/Info.plist"
-            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${version}" "$app/Contents/Info.plist"
-            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${version}" "$app/Contents/Info.plist"
-            cp README.md LICENSE "$tmp/"
-            codesign --force --deep --sign - "$app"
-            tar -czf "dist/${name}.tar.gz" -C "$tmp" .
-          done
-
-          # Windows：cam4u.exe + README + LICENSE
-          for f in binaries/cam4u-windows-*.exe; do
-            [ -e "$f" ] || continue
-            name="$(basename "$f" .exe)"
-            tmp="$(mktemp -d)"
-            cp "$f" "$tmp/cam4u.exe"
-            cp README.md LICENSE "$tmp/"
-            (cd "$tmp" && zip -q -r "$OLDPWD/dist/${name}.zip" .)
-          done
-
-          ls -lh dist
-
-      # 官方 action：为每个发布产物生成 SLSA 构建来源证明，
-      # 用户可用 `gh attestation verify <file> --repo bookshiyi/cam4u` 校验。
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@v4
-        with:
-          subject-path: dist/*
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: ${{ github.ref_name }}
-          files: dist/*
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          make_latest: true
-          body: |
-            ### 下载与运行
-
-            - `cam4u-linux-x86_64` / `cam4u-linux-aarch64`：需要 Vulkan、X11 或 Wayland；录像功能需要 `ffmpeg` 在 `PATH` 中。
-            - `cam4u-macos-x86_64` / `cam4u-macos-aarch64`：解压后打开 `cam4u.app`；首次运行需允许相机权限（已包含 `NSCameraUsageDescription`）。如果系统阻止，请到“系统设置 → 隐私与安全性 → 相机”手动允许；录像功能需要 `ffmpeg`。
-            - `cam4u-windows-x86_64` / `cam4u-windows-aarch64`：使用系统相机驱动；录像功能需要 `ffmpeg` 在 `PATH` 中。
-
-            Linux / Windows 解压后直接运行 `cam4u`（Windows 为 `cam4u.exe`）；macOS 打开 `cam4u.app`。
-
-            校验构建来源：`gh attestation verify <下载的文件> --repo bookshiyi/cam4u`。
+    uses: ./.github/workflows/release.yml
 
   winget-gate:
     name: check winget token
