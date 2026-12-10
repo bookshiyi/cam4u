@@ -25,7 +25,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "false"
 
 jobs:
-  # 第一道门：只在一个平台做基础检查（格式 + lint），快速失败。
+  # 第一道门：先在一个平台完成完整检查（fmt + build + test + clippy），
+  # 任何一步失败就停止，不进入昂贵的平台矩阵。
   integrity:
     name: integrity (fmt + clippy)
     runs-on: ubuntu-latest
@@ -75,6 +76,12 @@ jobs:
 
       - name: Format
         run: cargo fmt --all --check
+
+      - name: Build
+        run: cargo build --all-targets --locked
+
+      - name: Test
+        run: cargo test --all-targets --locked
 
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
