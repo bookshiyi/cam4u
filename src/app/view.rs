@@ -7,7 +7,8 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::{
-    AnyElement, Context, IntoElement, Render, SharedString, Window, div, prelude::*, px,
+    AnyElement, Context, IntoElement, Pixels, Render, SharedString, TextRun, Window, div,
+    font as text_font, prelude::*, px,
 };
 
 use super::Cam4uApp;
@@ -145,6 +146,25 @@ pub fn camera_selector(registry: &CameraRegistry, cx: &mut Context<Cam4uApp>) ->
         .into_any_element()
 }
 
+fn text_width(window: &mut Window, text: &str, font_size: Pixels) -> f32 {
+    let run = TextRun {
+        len: text.len(),
+        font: text_font(".SystemUIFont"),
+        color: theme::text().into(),
+        ..TextRun::default()
+    };
+    window
+        .text_system()
+        .shape_line(
+            SharedString::from(text.to_string()),
+            font_size,
+            &[run],
+            None,
+        )
+        .width()
+        .into()
+}
+
 impl Render for Cam4uApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.app_metrics.record_frame();
@@ -191,8 +211,17 @@ impl Render for Cam4uApp {
             .flex_col()
             .child(metrics::metrics_column(self.summary, &self.summary_history));
 
+        // 侧栏宽度跟随最长的设备名，并给勾选框、内边距和操作按钮留出余量。
+        let device_name_width = self
+            .registry
+            .sorted_infos()
+            .into_iter()
+            .map(|info| text_width(window, info.short_name(), px(14.0)))
+            .fold(0.0_f32, f32::max);
+        let sidebar_width = px((device_name_width + 56.0).max(160.0));
+
         let sidebar = div()
-            .w(px(280.0))
+            .w(sidebar_width)
             .h_full()
             .flex()
             .flex_col()
