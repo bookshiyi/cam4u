@@ -4,13 +4,13 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Sizable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::{
-    AnyElement, App, Bounds, ClickEvent, Context, Corners, Hsla, ObjectFit, PathBuilder, Pixels,
-    RenderImage, SharedString, TextAlign, TextRun, Window, canvas, div, font as text_font, point,
-    prelude::*, px, quad, size,
+    AnyElement, App, Bounds, ClickEvent, Context, Corners, Div, Hsla, ObjectFit, PathBuilder,
+    Pixels, RenderImage, SharedString, TextAlign, TextRun, Window, canvas, div, font as text_font,
+    point, prelude::*, px, quad, size,
 };
 use image::{Frame as ImageFrame, RgbaImage};
 
@@ -46,8 +46,6 @@ pub struct CameraTile {
     gpu_percent: f32,
     gpu_available: bool,
     memory_bytes: u64,
-    /// 单击延时确认用的令牌；双击时递增，取消待执行的单击动作。
-    click_token: u64,
 }
 
 impl CameraTile {
@@ -66,7 +64,6 @@ impl CameraTile {
             gpu_percent: 0.0,
             gpu_available: false,
             memory_bytes: 0,
-            click_token: 0,
         }
     }
 
@@ -197,6 +194,30 @@ impl CameraTile {
     }
 
     pub fn render(&self, cx: &mut Context<Cam4uApp>) -> AnyElement {
+        self.render_tile_shell(format!("surface-{}", self.info.id), None, cx)
+            .child(self.render_footer(cx))
+            .into_any_element()
+    }
+
+    /// 次要画面的紧凑版本：只保留预览和状态，不显示底部工具条。
+    ///
+    /// 点击缩略画面会把它切换成主画面；再次点击主画面回到等分网格。
+    pub fn render_thumbnail(&self, cx: &mut Context<Cam4uApp>) -> AnyElement {
+        self.render_tile_shell(
+            format!("thumb-surface-{}", self.info.id),
+            Some(SharedString::from(self.info.short_name().to_string())),
+            cx,
+        )
+        .into_any_element()
+    }
+
+    /// 主画面和次要画面共用的磁贴外壳与预览区域。
+    fn render_tile_shell(
+        &self,
+        surface_id: String,
+        name_overlay: Option<SharedString>,
+        cx: &mut Context<Cam4uApp>,
+    ) -> Div {
         let live = self.status.is_live();
         let device = self.info.id.clone();
 
@@ -205,6 +226,7 @@ impl CameraTile {
             .flex_col()
             .size_full()
             .min_w_0()
+            .min_h_0()
             .rounded(px(theme::RADIUS))
             .overflow_hidden()
             .bg(theme::surface())
@@ -216,24 +238,38 @@ impl CameraTile {
             })
             .child(
                 div()
-                    .id(SharedString::from(format!("surface-{}", self.info.id)))
+                    .id(SharedString::from(surface_id))
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .bg(gpui_kit::black())
                     .when(live, |element| {
                         element.cursor_pointer().on_click(cx.listener(
-                            move |app, event: &ClickEvent, window, cx| {
-                                app.handle_camera_click(&device, event.click_count(), window, cx);
+                            move |app, event: &ClickEvent, _, cx| {
+                                app.handle_camera_click(&device, event.click_count(), cx);
                             },
                         ))
                     })
                     .child(self.render_surface())
                     .child(self.render_badges())
-                    .when(!live, |element| element.child(self.render_overlay(cx))),
+                    .when(!live, |element| element.child(self.render_overlay(cx)))
+                    .when_some(name_overlay, |element, name| {
+                        element.child(
+                            div()
+                                .absolute()
+                                .left_2()
+                                .bottom_2()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(4.0))
+                                .bg(gpui_kit::rgba(0x0b0f14cc))
+                                .text_xs()
+                                .text_color(theme::text())
+                                .truncate()
+                                .child(name),
+                        )
+                    }),
             )
-            .child(self.render_footer(cx))
-            .into_any_element()
     }
 
     /// FPS / CPU / GPU / RAM 最近一分钟的曲线。
@@ -448,13 +484,6 @@ impl CameraTile {
     }
 
     fn render_footer(&self, cx: &mut Context<Cam4uApp>) -> AnyElement {
-        let device = self.info.id.to_string();
-        let live = self.status.is_live();
-        let has_image = self.image.is_some();
-        let is_recording = self.recording.is_recording();
-
-        let snapshot_device = self.info.id.clone();
-        let record_device = self.info.id.clone();
         let selectors = self.capabilities.as_ref().map(|capabilities| {
             let current = capabilities.current.clone();
             let options = options_for(capabilities, &current);
@@ -494,44 +523,6 @@ impl CameraTile {
                 .child(settings_button(id, cx))
                 .into_any_element()
         });
-
-        let mut record_button = Button::new(format!("record-{}", device))
-            .xsmall()
-            .icon(if is_recording {
-                IconName::CircleStop
-            } else {
-                IconName::Video
-            })
-            .disabled(!live)
-            .accessibility_label(if is_recording {
-                "Stop recording"
-            } else {
-                "Start recording"
-            })
-            .tooltip(match &self.recording {
-                RecordingState::Recording { path, .. } => {
-                    format!("Stop recording\n{}", path.display())
-                }
-                RecordingState::Error(message) => format!("Recording error: {message}"),
-                RecordingState::Idle => "Start recording".to_string(),
-            });
-        if is_recording {
-            record_button = record_button.danger();
-        }
-
-        let snapshot_button = Button::new(format!("snapshot-{}", self.info.id))
-            .xsmall()
-            .icon(IconName::Camera)
-            .disabled(!has_image)
-            .accessibility_label("Save snapshot")
-            .tooltip("Save snapshot")
-            .on_click(cx.listener(move |app, _, window, cx| {
-                app.save_snapshot(&snapshot_device, window, cx);
-            }));
-
-        let record_button = record_button.on_click(cx.listener(move |app, _, _, cx| {
-            app.toggle_recording(&record_device, cx);
-        }));
 
         let metrics = self.metrics.is_some().then(|| self.render_metrics_panel());
 
@@ -582,15 +573,6 @@ impl CameraTile {
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap_2()
-                    .flex_none()
-                    .child(snapshot_button)
-                    .child(record_button),
-            )
-            .child(
-                div()
-                    .flex()
                     .flex_1()
                     .min_w_0()
                     .items_center()
@@ -598,15 +580,6 @@ impl CameraTile {
                     .when_some(metrics, |element, metrics| element.child(metrics)),
             )
             .into_any_element()
-    }
-
-    pub(crate) fn bump_click_token(&mut self) -> u64 {
-        self.click_token = self.click_token.wrapping_add(1);
-        self.click_token
-    }
-
-    pub(crate) fn click_token(&self) -> u64 {
-        self.click_token
     }
 
     fn stream_info(&self) -> Option<&StreamInfo> {

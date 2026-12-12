@@ -14,54 +14,6 @@ use crate::domain::camera::CameraId;
 use crate::domain::frame::swap_red_blue;
 
 impl Cam4uApp {
-    /// 把当前画面保存为 PNG，并弹出通知。
-    pub(crate) fn save_snapshot(
-        &mut self,
-        device: &CameraId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(tile) = self.cameras.iter().find(|tile| &tile.info.id == device) else {
-            return;
-        };
-
-        match write_snapshot(tile) {
-            Ok(path) => {
-                log::info!("snapshot saved to {}", path.display());
-                window.push_notification(
-                    Notification::success(format!("Saved to {}", path.display()))
-                        .title("Snapshot saved"),
-                    cx,
-                );
-            }
-            Err(error) => {
-                log::error!("failed to save snapshot: {error}");
-                window.push_notification(
-                    Notification::error(format!("Failed to save snapshot: {error}")),
-                    cx,
-                );
-            }
-        }
-    }
-
-    /// 开始/停止当前相机的录像。
-    pub(crate) fn toggle_recording(&mut self, device: &CameraId, cx: &mut Context<Self>) {
-        let Some(tile) = self.cameras.iter().find(|tile| &tile.info.id == device) else {
-            return;
-        };
-        let Some(session) = self.sessions.get(device) else {
-            return;
-        };
-
-        if tile.is_recording() {
-            session.stop_recording();
-        } else if tile.status().is_live() {
-            session.start_recording(recording_path(tile.info.index));
-        }
-
-        cx.notify();
-    }
-
     /// 对所有有画面的相机执行截图，只弹出一条汇总通知。
     pub(crate) fn save_all_snapshots(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut saved = 0usize;

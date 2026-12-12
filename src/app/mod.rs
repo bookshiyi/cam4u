@@ -2,9 +2,10 @@
 //!
 //! `Cam4uApp` 只负责把相机注册表、采集会话、指标和 UI 视图粘合起来；
 //! 具体的发现差量逻辑在 [`registry`]，录制/截图等动作在 [`actions`]，
-//! 布局在 [`view`]。这样根视图不会继续膨胀成上帝对象。
+//! 布局计算和主次切换动画在 [`camera_layout`]。这样根视图不会继续膨胀成上帝对象。
 
 mod actions;
+mod camera_layout;
 pub mod camera_settings;
 pub mod camera_tile;
 mod format_select;
@@ -15,9 +16,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use gpui_kit::AppContext;
+use gpui_kit::Context;
 use gpui_kit::Entity;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
-use gpui_kit::{Context, Window};
 
 use self::camera_tile::CameraTile;
 use self::registry::CameraRegistry;
@@ -54,6 +55,10 @@ pub struct Cam4uApp {
     pub(crate) registry: CameraRegistry,
     /// 单相机聚焦视图。
     pub(crate) focused: Option<CameraId>,
+    /// 切换前的聚焦相机；用于计算每个画面动画的起点。
+    pub(crate) layout_previous_focus: Option<CameraId>,
+    /// 主次布局切换次数；作为动画元素 ID，保证每次切换都重新播放过渡。
+    pub(crate) layout_animation: u64,
     /// 参数设置视图对应的相机。
     pub(crate) settings: Option<CameraId>,
     /// 整个应用的资源占用采样。
@@ -74,6 +79,8 @@ impl Cam4uApp {
             reaper: SessionReaper::new(),
             registry: CameraRegistry::new(),
             focused: None,
+            layout_previous_focus: None,
+            layout_animation: 0,
             settings: None,
             app_metrics: AppMetrics::new(),
             summary: MetricsPoint::default(),
@@ -316,67 +323,47 @@ impl Cam4uApp {
         }
 
         if self.focused.as_ref() == Some(device) {
-            self.focused = None;
+            self.set_focused(None, cx);
         }
         if self.settings.as_ref() == Some(device) {
             self.settings = None;
         }
     }
 
-    /// 画面单击/双击处理：单击延时打开设置，双击切换聚焦视图。
+    /// 画面单击处理：把该相机放大为主画面，其余相机缩到底部边缘；
+    /// 再次点击已经居中的主画面则回到等分网格。
     ///
-    /// 单击延时是为了避免双击时的第一次 click 立刻打开设置面板。
+    /// 设置面板只由信息条上的设置按钮打开，画面点击不再打开设置。
+    /// 双击仍会触发两次 click 事件，这里忽略第二次，避免刚放大的画面又被还原。
     pub(crate) fn handle_camera_click(
         &mut self,
         device: &CameraId,
         click_count: usize,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(token) = self
-            .cameras
-            .iter_mut()
-            .find(|tile| &tile.info.id == device)
-            .map(CameraTile::bump_click_token)
-        else {
-            return;
-        };
-
-        if click_count >= 2 {
-            window.toggle_fullscreen();
-            self.toggle_focus_camera(device, cx);
+        if click_count > 1 {
             return;
         }
-
-        let device = device.clone();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(250))
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                let should_open = app
-                    .cameras
-                    .iter()
-                    .find(|tile| tile.info.id == device)
-                    .is_some_and(|tile| tile.click_token() == token);
-                if should_open {
-                    app.open_settings(&device, cx);
-                }
-            });
-        })
-        .detach();
+        self.toggle_focus_camera(device, cx);
     }
 
     pub(crate) fn toggle_focus_camera(&mut self, device: &CameraId, cx: &mut Context<Self>) {
-        let already_focused = self.focused.as_ref() == Some(device);
-        self.focused = if already_focused {
+        let target = if self.focused.as_ref() == Some(device) {
             None
         } else {
             Some(device.clone())
         };
-        if !already_focused {
-            self.settings = None;
+        self.set_focused(target, cx);
+    }
+
+    /// 统一更新聚焦相机；任何会改变主次布局的入口都经过这里，保证动画起点和代数同步。
+    fn set_focused(&mut self, focused: Option<CameraId>, cx: &mut Context<Self>) {
+        if self.focused == focused {
+            return;
         }
+        self.layout_previous_focus = self.focused.take();
+        self.focused = focused;
+        self.layout_animation = self.layout_animation.wrapping_add(1);
         cx.notify();
     }
 
@@ -426,15 +413,10 @@ impl Cam4uApp {
     }
 
     pub(crate) fn show_grid(&mut self, cx: &mut Context<Self>) {
-        let had_focus = self.focused.take().is_some();
-        let had_settings = self.settings.take().is_some();
-        if had_focus || had_settings {
-            cx.notify();
-        }
+        self.set_focused(None, cx);
     }
 
     pub(crate) fn open_settings(&mut self, device: &CameraId, cx: &mut Context<Self>) {
-        self.focused = None;
         self.settings = Some(device.clone());
         cx.notify();
     }
@@ -479,11 +461,6 @@ impl Cam4uApp {
 
     pub(crate) fn settings_tile(&self) -> Option<&CameraTile> {
         let device = self.settings.as_ref()?;
-        self.cameras.iter().find(|tile| &tile.info.id == device)
-    }
-
-    pub(crate) fn focused_tile(&self) -> Option<&CameraTile> {
-        let device = self.focused.as_ref()?;
         self.cameras.iter().find(|tile| &tile.info.id == device)
     }
 
@@ -558,6 +535,6 @@ impl Cam4uApp {
     }
 
     pub(crate) fn is_focused(&self) -> bool {
-        self.focused.is_some() || self.settings.is_some()
+        self.focused.is_some()
     }
 }

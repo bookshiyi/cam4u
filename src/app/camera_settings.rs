@@ -15,6 +15,7 @@ use crate::domain::camera::CameraId;
 use crate::domain::control::{ControlId, ControlInfo, ControlKind, ControlValue};
 use crate::ui::theme;
 
+/// 右侧设置栏：容器样式与左侧竖栏保持一致（整列、侧边框、surface 背景）。
 pub(crate) fn settings_view(
     tile: &CameraTile,
     sliders: &BTreeMap<(CameraId, ControlId), ControlSlider>,
@@ -23,29 +24,22 @@ pub(crate) fn settings_view(
     let device = tile.info.id.clone();
 
     div()
+        .w(px(theme::SETTINGS_WIDTH))
+        .h_full()
         .flex()
-        .gap_3()
-        .size_full()
-        .child(div().flex_1().min_w_0().child(tile.render(cx)))
+        .flex_col()
+        .flex_none()
+        .border_l_1()
+        .border_color(theme::border())
+        .bg(theme::surface())
+        .child(header(tile, cx))
         .child(
             div()
-                .w(px(380.0))
-                .h_full()
-                .flex()
-                .flex_col()
-                .rounded(px(theme::RADIUS))
-                .border_1()
-                .border_color(theme::border())
-                .bg(theme::surface())
-                .child(header(tile, cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scrollbar()
-                        .p_3()
-                        .child(content(tile, &device, sliders, cx)),
-                ),
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .p_3()
+                .child(content(tile, &device, sliders, cx)),
         )
         .into_any_element()
 }

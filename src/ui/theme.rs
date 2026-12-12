@@ -48,3 +48,5 @@ pub fn memory() -> Rgba {
 
 pub const RADIUS: f32 = 10.0;
 pub const GAP: f32 = 12.0;
+/// 右侧相机设置栏宽度；布局计算和设置栏本身共用。
+pub const SETTINGS_WIDTH: f32 = 380.0;

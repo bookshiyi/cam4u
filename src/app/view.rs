@@ -1,21 +1,23 @@
-//! 根视图、左侧栏、相机网格和选择器。
+//! 根视图、左侧栏、相机选择器和 Render。
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle};
-use gpui_kit::component::tag::Tag;
+use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::{
     AnyElement, Context, IntoElement, Pixels, Render, SharedString, TextRun, Window, div,
     font as text_font, prelude::*, px,
 };
 
 use super::Cam4uApp;
+use super::camera_layout::{LayoutSize, animated_camera_layout};
 use super::camera_settings::settings_view;
-use super::camera_tile::CameraTile;
 use super::registry::CameraRegistry;
 use crate::ui::{metrics, theme};
+
+/// 全局拍照/录像按钮的直径，比普通图标按钮更大，并用圆形包裹。
+const ACTION_BUTTON_SIZE: f32 = 44.0;
 
 /// 侧栏操作按钮需要的应用状态。
 pub struct SidebarStats {
@@ -26,32 +28,40 @@ pub struct SidebarStats {
 }
 
 pub fn sidebar_actions(stats: SidebarStats, cx: &mut Context<Cam4uApp>) -> AnyElement {
-    let snapshot_all = Button::new("snapshot-all")
-        .icon(IconName::Camera)
+    let action_button = |id: &'static str, icon| {
+        Button::new(id)
+            .with_size(px(ACTION_BUTTON_SIZE))
+            .rounded(px(ACTION_BUTTON_SIZE / 2.0))
+            .icon(icon)
+    };
+
+    let snapshot_all = action_button("snapshot-all", IconName::Camera)
         .disabled(!stats.has_frames)
         .accessibility_label("Save snapshots from all cameras")
         .tooltip("Save a PNG from every camera")
         .on_click(cx.listener(|app, _, window, cx| app.save_all_snapshots(window, cx)));
 
-    let record_all = if stats.recording_count > 0 {
-        Button::new("record-all")
-            .danger()
-            .icon(IconName::CircleStop)
-            .accessibility_label("Stop all recordings")
+    let record_icon = if stats.recording_count > 0 {
+        IconName::CircleStop
     } else {
-        Button::new("record-all")
-            .icon(IconName::Video)
-            .accessibility_label("Start recording on all live cameras")
-    }
-    .disabled(stats.live_count == 0)
-    .tooltip(if stats.recording_count > 0 {
-        "Stop all recordings"
-    } else {
-        "Start recording on all live cameras"
-    })
-    .on_click(cx.listener(|app, _, window, cx| {
-        app.toggle_all_recordings(window, cx);
-    }));
+        IconName::Video
+    };
+    let record_all = action_button("record-all", record_icon)
+        .danger()
+        .disabled(stats.live_count == 0)
+        .accessibility_label(if stats.recording_count > 0 {
+            "Stop all recordings"
+        } else {
+            "Start recording on all live cameras"
+        })
+        .tooltip(if stats.recording_count > 0 {
+            "Stop all recordings"
+        } else {
+            "Start recording on all live cameras"
+        })
+        .on_click(cx.listener(|app, _, window, cx| {
+            app.toggle_all_recordings(window, cx);
+        }));
 
     let actions = div()
         .flex()
@@ -72,34 +82,6 @@ pub fn sidebar_actions(stats: SidebarStats, cx: &mut Context<Cam4uApp>) -> AnyEl
         });
 
     actions.into_any_element()
-}
-
-pub fn camera_grid(cameras: &[CameraTile], cx: &mut Context<Cam4uApp>) -> AnyElement {
-    let columns = match cameras.len() {
-        0 | 1 => 1,
-        2..=4 => 2,
-        _ => 3,
-    };
-
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .size_full()
-        .children(cameras.chunks(columns).map(|row| {
-            div()
-                .flex()
-                .flex_row()
-                .gap_3()
-                .flex_1()
-                .min_h_0()
-                .children(
-                    row.iter()
-                        .map(|camera| div().flex_1().min_w_0().child(camera.render(cx))),
-                )
-                .children((row.len()..columns).map(|_| div().flex_1()))
-        }))
-        .into_any_element()
 }
 
 pub fn empty_state(has_discovered: bool) -> AnyElement {
@@ -165,20 +147,65 @@ fn text_width(window: &mut Window, text: &str, font_size: Pixels) -> f32 {
         .into()
 }
 
+/// 相机画布内容区尺寸；必须与根布局中的左右栏宽度和页面 GAP 保持一致。
+fn camera_canvas_size(
+    viewport_width: f32,
+    viewport_height: f32,
+    sidebar_width: f32,
+    settings_open: bool,
+) -> LayoutSize {
+    let settings_width = if settings_open {
+        theme::SETTINGS_WIDTH
+    } else {
+        0.0
+    };
+
+    LayoutSize {
+        width: (viewport_width - sidebar_width - settings_width - theme::GAP * 2.0).max(1.0),
+        height: (viewport_height - theme::GAP * 2.0).max(1.0),
+    }
+}
+
 impl Render for Cam4uApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.app_metrics.record_frame();
 
+        // 侧栏宽度跟随最长的设备名，并给勾选框、内边距和操作按钮留出余量。
+        let device_name_width = self
+            .registry
+            .sorted_infos()
+            .into_iter()
+            .map(|info| text_width(window, info.short_name(), px(14.0)))
+            .fold(0.0_f32, f32::max);
+        let sidebar_width = px((device_name_width + 56.0).max(160.0));
+
+        // 设置栏是否真正渲染，也决定相机会不会为它让出宽度。
+        let settings_tile = self.settings_tile();
+
+        // 相机画布使用绝对坐标做布局过渡；这里先算出内容区尺寸。
+        let viewport = window.viewport_size();
+        let body_size = camera_canvas_size(
+            viewport.width.as_f32(),
+            viewport.height.as_f32(),
+            sidebar_width.as_f32(),
+            settings_tile.is_some(),
+        );
+
         let focused = self.is_focused();
-        let body = if let Some(tile) = self.settings_tile() {
-            settings_view(tile, &self.control_sliders, cx)
-        } else if let Some(tile) = self.focused_tile() {
-            div().size_full().child(tile.render(cx)).into_any_element()
-        } else if self.cameras.is_empty() {
+        let body = if self.cameras.is_empty() {
             empty_state(!self.registry.discovered().is_empty())
         } else {
-            camera_grid(&self.cameras, cx)
+            animated_camera_layout(
+                &self.cameras,
+                self.focused.as_ref(),
+                self.layout_previous_focus.as_ref(),
+                body_size,
+                self.layout_animation,
+                cx,
+            )
         };
+        let settings_sidebar =
+            settings_tile.map(|tile| settings_view(tile, &self.control_sliders, cx));
         let selector =
             (!self.registry.discovered().is_empty()).then(|| camera_selector(&self.registry, cx));
         let recording_count = self.recording_count();
@@ -195,14 +222,7 @@ impl Render for Cam4uApp {
         let camera_group = div()
             .flex()
             .flex_col()
-            .when_some(selector, |element, selector| element.child(selector))
-            .when(recording_count > 0, |element| {
-                element.child(
-                    Tag::danger()
-                        .rounded_full()
-                        .child(format!("REC {recording_count}")),
-                )
-            });
+            .when_some(selector, |element, selector| element.child(selector));
 
         let actions_group = div().flex().flex_col().child(actions);
 
@@ -210,15 +230,6 @@ impl Render for Cam4uApp {
             .flex()
             .flex_col()
             .child(metrics::metrics_column(self.summary, &self.summary_history));
-
-        // 侧栏宽度跟随最长的设备名，并给勾选框、内边距和操作按钮留出余量。
-        let device_name_width = self
-            .registry
-            .sorted_infos()
-            .into_iter()
-            .map(|info| text_width(window, info.short_name(), px(14.0)))
-            .fold(0.0_f32, f32::max);
-        let sidebar_width = px((device_name_width + 56.0).max(160.0));
 
         let sidebar = div()
             .w(sidebar_width)
@@ -251,6 +262,9 @@ impl Render for Cam4uApp {
                     .p(px(theme::GAP))
                     .child(body),
             )
+            .when_some(settings_sidebar, |element, settings| {
+                element.child(settings)
+            })
             .child(gpui_fps::fps_monitor(window, cx))
     }
 }
