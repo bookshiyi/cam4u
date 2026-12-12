@@ -10,6 +10,7 @@ pub mod camera_settings;
 pub mod camera_tile;
 mod format_select;
 pub mod registry;
+mod update;
 mod view;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -69,6 +70,8 @@ pub struct Cam4uApp {
     pub(crate) summary_history: VecDeque<MetricsPoint>,
     /// 每个相机每个数字控制项的滑动条状态。
     control_sliders: BTreeMap<(CameraId, ControlId), ControlSlider>,
+    /// 启动检查、下载进度、更新对话框状态。
+    pub(crate) update: update::UpdateModel,
 }
 
 impl Cam4uApp {
@@ -86,6 +89,7 @@ impl Cam4uApp {
             summary: MetricsPoint::default(),
             summary_history: VecDeque::with_capacity(SUMMARY_HISTORY_LEN),
             control_sliders: BTreeMap::new(),
+            update: update::UpdateModel::default(),
         };
 
         app.apply_scan(
@@ -121,6 +125,9 @@ impl Cam4uApp {
             }
         })
         .detach();
+
+        // 启动后延迟检查更新；debug 构建默认跳过，避免开发时覆盖本地二进制。
+        app.start_update_check(false, cx);
 
         app
     }

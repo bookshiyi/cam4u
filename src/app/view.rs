@@ -14,6 +14,7 @@ use super::Cam4uApp;
 use super::camera_layout::{LayoutSize, animated_camera_layout};
 use super::camera_settings::settings_view;
 use super::registry::CameraRegistry;
+use super::update;
 use crate::ui::{metrics, theme};
 
 /// 全局拍照/录像按钮的直径，比普通图标按钮更大，并用圆形包裹。
@@ -208,6 +209,10 @@ impl Render for Cam4uApp {
             settings_tile.map(|tile| settings_view(tile, &self.control_sliders, cx));
         let selector =
             (!self.registry.discovered().is_empty()).then(|| camera_selector(&self.registry, cx));
+        let update_overlay = self
+            .update
+            .dialog_open
+            .then(|| update::update_dialog(&self.update, cx));
         let recording_count = self.recording_count();
         let actions = sidebar_actions(
             SidebarStats {
@@ -229,7 +234,10 @@ impl Render for Cam4uApp {
         let metrics_group = div()
             .flex()
             .flex_col()
-            .child(metrics::metrics_column(self.summary, &self.summary_history));
+            .items_center()
+            .gap_2()
+            .child(metrics::metrics_column(self.summary, &self.summary_history))
+            .child(update::sidebar_update_controls(&self.update, cx));
 
         let sidebar = div()
             .w(sidebar_width)
@@ -266,5 +274,6 @@ impl Render for Cam4uApp {
                 element.child(settings)
             })
             .child(gpui_fps::fps_monitor(window, cx))
+            .when_some(update_overlay, |element, overlay| element.child(overlay))
     }
 }

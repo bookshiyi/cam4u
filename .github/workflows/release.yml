@@ -24,50 +24,13 @@ jobs:
           path: binaries
           merge-multiple: true
 
+      - name: Verify version matches tag
+        shell: bash
+        run: bash .github/packaging/release/check-version.sh
+
       - name: Package release assets
         shell: bash
-        run: |
-          set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          mkdir -p dist
-
-          # Linux：cam4u + README + LICENSE
-          for f in binaries/cam4u-linux-*; do
-            [ -e "$f" ] || continue
-            name="$(basename "$f")"
-            tmp="$(mktemp -d)"
-            cp "$f" "$tmp/cam4u"
-            cp README.md LICENSE "$tmp/"
-            tar -czf "dist/${name}.tar.gz" -C "$tmp" .
-          done
-
-          # macOS：cam4u.app + README + LICENSE
-          for f in binaries/cam4u-macos-*; do
-            [ -e "$f" ] || continue
-            name="$(basename "$f")"
-            tmp="$(mktemp -d)"
-            app="$tmp/cam4u.app"
-            mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-            cp "$f" "$app/Contents/MacOS/cam4u"
-            cp packaging/macos/Info.plist "$app/Contents/Info.plist"
-            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${version}" "$app/Contents/Info.plist"
-            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${version}" "$app/Contents/Info.plist"
-            cp README.md LICENSE "$tmp/"
-            codesign --force --deep --sign - "$app"
-            tar -czf "dist/${name}.tar.gz" -C "$tmp" .
-          done
-
-          # Windows：cam4u.exe + README + LICENSE
-          for f in binaries/cam4u-windows-*.exe; do
-            [ -e "$f" ] || continue
-            name="$(basename "$f" .exe)"
-            tmp="$(mktemp -d)"
-            cp "$f" "$tmp/cam4u.exe"
-            cp README.md LICENSE "$tmp/"
-            (cd "$tmp" && zip -q -r "$OLDPWD/dist/${name}.zip" .)
-          done
-
-          ls -lh dist
+        run: bash .github/packaging/release/package.sh
 
       # 官方 action：为每个发布产物生成 SLSA 构建来源证明，
       # 用户可用 `gh attestation verify <file> --repo bookshiyi/cam4u` 校验。
@@ -82,16 +45,12 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }}
           files: dist/*
-          generate_release_notes: true
           fail_on_unmatched_files: true
           make_latest: true
-          body: |
-            ### 下载与运行
+          body_path: ${{ runner.temp }}/release-body.md
 
-            - `cam4u-linux-x86_64` / `cam4u-linux-aarch64`：需要 Vulkan、X11 或 Wayland；录像功能需要 `ffmpeg` 在 `PATH` 中。
-            - `cam4u-macos-x86_64` / `cam4u-macos-aarch64`：解压后打开 `cam4u.app`；首次运行需允许相机权限（已包含 `NSCameraUsageDescription`）。如果系统阻止，请到“系统设置 → 隐私与安全性 → 相机”手动允许；录像功能需要 `ffmpeg`。
-            - `cam4u-windows-x86_64` / `cam4u-windows-aarch64`：使用系统相机驱动；录像功能需要 `ffmpeg` 在 `PATH` 中。
-
-            Linux / Windows 解压后直接运行 `cam4u`（Windows 为 `cam4u.exe`）；macOS 打开 `cam4u.app`。
-
-            校验构建来源：`gh attestation verify <下载的文件> --repo bookshiyi/cam4u`。
+      # 发布后用客户端真正会访问的稳定地址再验一遍，尽早发现 latest.json、
+      # 资产命名或上传遗漏的问题。
+      - name: Verify published update manifest
+        shell: bash
+        run: bash .github/packaging/release/verify-published.sh

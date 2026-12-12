@@ -29,7 +29,7 @@ jobs:
         uses: vedantmgoyal9/winget-releaser@v2
         with:
           identifier: Bookshiyi.Cam4u
-          installers-regex: 'cam4u-windows-(x86_64|aarch64)\.zip$'
+          installers-regex: 'cam4u-(x86_64|aarch64)-pc-windows-msvc\.zip$'
           release-tag: ${{ inputs.tag }}
           token: ${{ secrets.WINGET_TOKEN }}
           fork-user: bookshiyi

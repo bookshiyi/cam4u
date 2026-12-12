@@ -31,7 +31,7 @@ CI 的 `fmt` / `clippy` 只在 `linux-x86_64` 跑一次。相机采集本身仍�
 
 采集统一走 `nokhwa`，Linux 使用 V4L2，macOS 使用 AVFoundation，Windows 使用 Media Foundation。
 macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app`，并自带
-`packaging/macos/Info.plist` 中的 `NSCameraUsageDescription`；如果系统阻止，
+`.github/packaging/macos/Info.plist` 中的 `NSCameraUsageDescription`；如果系统阻止，
 可在“系统设置 → 隐私与安全性 → 相机”中手动允许。
 
 ## 功能现状
@@ -157,6 +157,38 @@ git push origin v0.1.0
 Linux / Windows 解压后直接运行 `cam4u`（Windows 为 `cam4u.exe`）；macOS 解压后打开
 `cam4u.app`，首次启动会请求相机权限。
 
+发布完成后，workflow 会再通过客户端真正使用的
+`releases/latest/download/latest.json` 拉一次清单，并对每个资产发 HEAD 请求，
+提前发现清单、命名或上传遗漏。
+
+### 自动更新
+
+应用启动后会在后台检查更新，有新版本时在左下角版本号旁出现更新按钮。检查读取的是
+Release 里的 `latest.json`：
+
+```text
+https://github.com/bookshiyi/cam4u/releases/latest/download/latest.json
+```
+
+清单由 `.github/packaging/release/gen_manifest.py` 在发布流水线里生成，包含每个平台产物的下载地址和
+SHA-256。`build.yml` 的 artifact 名直接使用 target triple（例如
+`cam4u-x86_64-unknown-linux-gnu`），发布时只按平台打包，不再维护额外的 target 映射表；
+`latest.json` 和 Release 页面的下载表格都从最终归档生成。`self_update` 会按架构和系统
+自动选择资产。更新说明使用清单里的 `notes_url`，流水线固定写成该版本的 Release 页面
+（`/releases/tag/vX.Y.Z`），客户端不再二次拼 URL，也不维护 `notes.md`。
+
+debug 构建默认不检查更新，避免开发时覆盖本地二进制。联调时可以指定自己的清单地址：
+
+```bash
+CAM4U_UPDATE_DEV=1 \
+CAM4U_UPDATE_MANIFEST=http://127.0.0.1:8000/latest.json \
+cargo run
+```
+
+当前只校验 `latest.json` 里的 SHA-256；签名（zipsign）和 macOS 公证/Windows 代码签名尚未接入。
+macOS 首次运行请先把 `cam4u.app` 放进 `/Applications` 等可写目录，避免 App Translocation
+导致无法原地更新；ad-hoc 签名下更新后系统可能重新询问相机权限。
+
 ## 架构
 
 ```
@@ -184,6 +216,7 @@ src/
 ├── platform/               # 平台/运行时观测
 │   ├── metrics.rs          # 每相机 CPU / 堆内存（tracking-allocator）
 │   └── app_metrics.rs      # 应用 FPS / CPU / GPU / RSS（sysinfo）
+├── update.rs               # 更新服务：清单、下载、校验、替换（不依赖 GPUI）
 ├── app/                    # 应用编排 + GPUI 视图
 │   ├── mod.rs              # 根视图、生命周期、指标采样
 │   ├── registry.rs         # 设备发现差量 + 用户启用状态
@@ -192,7 +225,8 @@ src/
 │   ├── view.rs             # 左侧栏、选择器、Render
 │   ├── camera_tile.rs      # 相机磁贴、图像绘制、ROI/识别文字
 │   ├── format_select.rs    # 预览页格式下拉框 + 约束逻辑
-│   └── camera_settings.rs  # 相机控制面板（滑动条 / Switch / Reset）
+│   ├── camera_settings.rs  # 相机控制面板（滑动条 / Switch / Reset）
+│   └── update.rs           # 更新状态、左下角入口、详情对话框
 ├── ui/                     # 可复用展示组件，不反向依赖 app
 │   ├── metrics.rs          # 指标卡片、图表格式化
 │   └── theme.rs            # 配色常量

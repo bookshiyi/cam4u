@@ -6,6 +6,7 @@
 //! - [`platform`]：CPU / GPU / 内存等运行时观测；
 //! - [`app`]：应用编排与 GPUI 视图；
 //! - [`ui`]：可复用的展示组件，不反向依赖 `app`；
+//! - [`update`]：更新清单、下载与替换，不依赖 UI；
 //! - [`vision`]：帧分析入口。
 
 pub mod app;
@@ -13,6 +14,7 @@ pub mod capture;
 pub mod domain;
 pub mod platform;
 pub mod ui;
+pub mod update;
 pub mod vision;
 
 /// 按相机分配组统计堆内存占用；见 [`platform::metrics`]。

@@ -25,16 +25,16 @@ winget-pkgs 的包**。因此首次发布需要手动提交一版 manifest，之
 
 ```bash
 # 需要 gh CLI 已登录，并且 release 已经发布
-./packaging/winget/generate-manifests.sh v0.1.0
+./.github/packaging/winget/generate-manifests.sh v0.1.0
 ```
 
 脚本会下载两个 Windows zip、计算 SHA256，并在
-`packaging/winget/Bookshiyi.Cam4u/0.1.0/` 生成三个 YAML。
+`.github/packaging/winget/Bookshiyi.Cam4u/0.1.0/` 生成三个 YAML。
 
 提交到 winget-pkgs：
 
 ```bash
-wingetcreate submit packaging/winget/Bookshiyi.Cam4u/0.1.0 --token <你的 PAT>
+wingetcreate submit .github/packaging/winget/Bookshiyi.Cam4u/0.1.0 --token <你的 PAT>
 ```
 
 或者手动把这三个文件按 winget-pkgs 的目录结构提交 PR：

@@ -1,20 +1,23 @@
 #!/usr/bin/env bash
 # 为已经发布的 tag 生成 WinGet 三件套 manifest。
 #
-# 用法：packaging/winget/generate-manifests.sh v0.1.0
+# 用法：.github/packaging/winget/generate-manifests.sh v0.1.0
 # 依赖：gh（已登录）、sha256sum 或 shasum
 set -euo pipefail
 
-tag="${1:?usage: packaging/winget/generate-manifests.sh <tag, e.g. v0.1.0>}"
+tag="${1:?usage: .github/packaging/winget/generate-manifests.sh <tag, e.g. v0.1.0>}"
 version="${tag#v}"
 repo="${GITHUB_REPOSITORY:-bookshiyi/cam4u}"
 identifier="Bookshiyi.Cam4u"
 publisher="bookshiyi"
 manifest_version="1.28.0"
 schema_base="https://aka.ms/winget-manifest"
-out_dir="packaging/winget/${identifier}/${version}"
+out_dir=".github/packaging/winget/${identifier}/${version}"
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
+
+x64_asset="cam4u-x86_64-pc-windows-msvc.zip"
+arm64_asset="cam4u-aarch64-pc-windows-msvc.zip"
 
 if command -v sha256sum >/dev/null 2>&1; then
     sha256() { sha256sum "$1" | awk '{print toupper($1)}'; }
@@ -24,12 +27,12 @@ fi
 
 echo "Downloading Windows assets for ${tag} from ${repo}..."
 gh release download "$tag" --repo "$repo" \
-    --pattern 'cam4u-windows-x86_64.zip' \
-    --pattern 'cam4u-windows-aarch64.zip' \
+    --pattern "$x64_asset" \
+    --pattern "$arm64_asset" \
     --dir "$tmp_dir"
 
-sha_x64="$(sha256 "$tmp_dir/cam4u-windows-x86_64.zip")"
-sha_arm64="$(sha256 "$tmp_dir/cam4u-windows-aarch64.zip")"
+sha_x64="$(sha256 "$tmp_dir/$x64_asset")"
+sha_arm64="$(sha256 "$tmp_dir/$arm64_asset")"
 base_url="https://github.com/${repo}/releases/download/${tag}"
 mkdir -p "$out_dir"
 
@@ -53,10 +56,10 @@ NestedInstallerFiles:
     PortableCommandAlias: cam4u
 Installers:
   - Architecture: x64
-    InstallerUrl: ${base_url}/cam4u-windows-x86_64.zip
+    InstallerUrl: ${base_url}/${x64_asset}
     InstallerSha256: ${sha_x64}
   - Architecture: arm64
-    InstallerUrl: ${base_url}/cam4u-windows-aarch64.zip
+    InstallerUrl: ${base_url}/${arm64_asset}
     InstallerSha256: ${sha_arm64}
 ManifestType: installer
 ManifestVersion: ${manifest_version}
