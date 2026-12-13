@@ -60,7 +60,7 @@ impl Issue {
         if self.detail.is_empty() {
             self.summary.clone()
         } else {
-            format!("{}：{}", self.summary, self.detail)
+            format!("{}: {}", self.summary, self.detail)
         }
     }
 
@@ -147,7 +147,7 @@ mod tests {
     #[test]
     fn issue_log_text_includes_summary_and_detail() {
         let issue = Issue::error("相机不可用", "device busy");
-        assert_eq!(issue.log_text(), "相机不可用：device busy");
+        assert_eq!(issue.log_text(), "相机不可用: device busy");
         assert_eq!(issue.severity, Severity::Error);
     }
 

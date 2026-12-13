@@ -170,18 +170,18 @@ session:
 
 actions:
   no_frame: "No frame to save"
-  saved_count: "Saved %{saved} snapshots"
+  saved_count: "Snapshots saved: %{saved}"
   snapshot_saved_title: "Snapshots saved"
   snapshot_result: "Snapshots: %{saved} saved, %{failed} failed"
-  snapshot_all_failed: "%{failed} snapshots failed to save"
+  snapshot_all_failed: "Snapshots failed to save: %{failed}"
   snapshot_hint: "Check that the cam4u folder under the system Pictures directory exists and is writable, and that there is enough disk space."
-  stopping_recordings: "Stopping %{count} recordings"
+  stopping_recordings: "Stopping recordings: %{count}"
   stop_recording: "Stop recording"
   start_recording: "Start recording"
   no_live_camera: "No live camera"
-  recording_count: "Recording %{count} cameras"
+  recording_count: "Cameras recording: %{count}"
   command_result: "%{action}: %{completed} succeeded, %{failed} failed"
-  command_failed: "%{action} failed (%{failed} cameras)"
+  command_failed: "%{action} failed (failed cameras: %{failed})"
   command_hint: "The camera capture thread may have exited. Click Retry to reconnect, then try again."
   camera_no_frame: "Camera %{camera} has no frame to save yet"
   frame_incomplete: "A complete frame has not arrived yet."
@@ -194,7 +194,7 @@ actions:
   write_detail: "%{path}: %{error}"
 
 app:
-  scan_sync_failed: "Barcode settings could not be synced to %{count} cameras"
+  scan_sync_failed: "Barcode settings sync failed (cameras: %{count})"
   scan_sync_hint: "These cameras may have stopped. Click Retry on the preview to reconnect."
 
 util:
