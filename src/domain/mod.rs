@@ -13,7 +13,10 @@ pub mod recording;
 
 pub use camera::{CameraId, CameraInfo, CameraStatus, StreamFormat, StreamInfo};
 pub use control::{ControlId, ControlInfo, ControlKind, ControlValue};
-pub use detection::{Detection, DetectionKind, NormalizedPoint, NormalizedQuad, NormalizedRect};
+pub use detection::{
+    Detection, DetectionKind, NormalizedPoint, NormalizedQuad, NormalizedRect, ScanFormat,
+    ScanFormats,
+};
 pub use error::{CaptureError, CaptureResult, Issue, Severity, io_hint};
 pub use frame::Frame;
 pub use recording::{RecordingState, RecordingSummary};

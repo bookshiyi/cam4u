@@ -3,7 +3,7 @@
 //! 测试图片由 zint 生成：`zint -b 20 -d 'CAM4U-123456' ...`。
 
 use cam4u::domain::frame::{Frame, swap_red_blue};
-use cam4u::vision::{DetectionKind, analyze};
+use cam4u::vision::{DetectionKind, ScanFormats, analyze, analyze_with_formats};
 
 /// 测试图片是 RGBA；`Frame` 使用 BGRA，先交换通道再构造。
 fn frame_from_rgba(width: u32, height: u32, mut pixels: Vec<u8>) -> Frame {
@@ -116,6 +116,45 @@ fn decodes_small_barcode_inside_a_large_frame() {
                 && detection.payload.as_deref() == Some("CAM4U-123456")
         }),
         "no decoded small barcode in {detections:?}"
+    );
+}
+
+#[test]
+fn scan_formats_filter_barcode_and_qr() {
+    let barcode = image::open("tests/fixtures/code128.png")
+        .expect("fixture image")
+        .to_rgba8();
+    let (width, height) = barcode.dimensions();
+    let barcode_frame = frame_from_rgba(width, height, barcode.into_raw());
+    assert!(
+        analyze_with_formats(&barcode_frame, ScanFormats::BARCODES_ONLY)
+            .iter()
+            .any(|detection| detection.payload.as_deref() == Some("CAM4U-123456")),
+        "barcode formats should still decode Code 128"
+    );
+    assert!(
+        analyze_with_formats(&barcode_frame, ScanFormats::QR_ONLY).is_empty(),
+        "QR-only formats should not report a 1D barcode"
+    );
+
+    let qr = image::open("tests/fixtures/qr.png")
+        .expect("qr fixture")
+        .to_rgba8();
+    let (width, height) = qr.dimensions();
+    let qr_frame = frame_from_rgba(width, height, qr.into_raw());
+    assert!(
+        analyze_with_formats(&qr_frame, ScanFormats::QR_ONLY)
+            .iter()
+            .any(|detection| detection.payload.as_deref() == Some("CAM4U-QR")),
+        "QR-only formats should decode the QR fixture"
+    );
+    assert!(
+        analyze_with_formats(&qr_frame, ScanFormats::BARCODES_ONLY).is_empty(),
+        "barcode-only formats should not report a QR code"
+    );
+    assert!(
+        analyze_with_formats(&qr_frame, ScanFormats::NONE).is_empty(),
+        "empty formats should not run any detection"
     );
 }
 

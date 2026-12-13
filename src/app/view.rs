@@ -4,10 +4,11 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::{
-    AnyElement, Context, IntoElement, Pixels, Render, SharedString, TextRun, Window, div,
-    font as text_font, prelude::*, px,
+    AnyElement, Context, Entity, IntoElement, Pixels, Render, SharedString, StyleRefinement,
+    TextRun, Window, div, font as text_font, prelude::*, px,
 };
 
 use super::Cam4uApp;
@@ -15,6 +16,7 @@ use super::camera_layout::{LayoutSize, animated_camera_layout};
 use super::camera_settings::settings_view;
 use super::registry::CameraRegistry;
 use super::update;
+use crate::domain::detection::{ScanFormat, ScanFormats};
 use crate::ui::{metrics, theme};
 
 /// 全局拍照/录像按钮的直径，比普通图标按钮更大，并用圆形包裹。
@@ -129,6 +131,132 @@ pub fn camera_selector(registry: &CameraRegistry, cx: &mut Context<Cam4uApp>) ->
         .into_any_element()
 }
 
+/// 左侧栏相机列表下方的扫码检测码制选择，作用于所有相机。
+pub fn scan_formats_selector(formats: ScanFormats, cx: &mut Context<Cam4uApp>) -> AnyElement {
+    let app = cx.entity();
+
+    Popover::new("scan-formats-popover")
+        .trigger_style(StyleRefinement::default().w_full())
+        .trigger(
+            Button::new("scan-formats")
+                .xsmall()
+                .dropdown_caret(true)
+                .label(format!("扫码：{}", formats.summary()))
+                .w_full()
+                .accessibility_label("扫码检测码制")
+                .tooltip("选择要识别的码制，可多选"),
+        )
+        .content(move |_, _, _| {
+            let mut barcodes = div().flex().flex_wrap().gap_1();
+            for format in ScanFormat::BARCODES {
+                barcodes = barcodes.child(scan_format_checkbox(format, formats, &app));
+            }
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .w(px(260.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child("扫码检测"),
+                        )
+                        .child(div().text_xs().text_color(theme::muted()).child(format!(
+                            "已选 {} / {}",
+                            formats.len(),
+                            ScanFormat::ALL.len()
+                        ))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(scan_preset_button(
+                            "scan-preset-all",
+                            "全部",
+                            ScanFormats::ALL,
+                            formats,
+                            &app,
+                        ))
+                        .child(scan_preset_button(
+                            "scan-preset-barcode",
+                            "一维码",
+                            ScanFormats::BARCODES_ONLY,
+                            formats,
+                            &app,
+                        ))
+                        .child(scan_preset_button(
+                            "scan-preset-qr",
+                            "二维码",
+                            ScanFormats::QR_ONLY,
+                            formats,
+                            &app,
+                        ))
+                        .child(scan_preset_button(
+                            "scan-preset-none",
+                            "关闭",
+                            ScanFormats::NONE,
+                            formats,
+                            &app,
+                        )),
+                )
+                .child(scan_section_label("一维码"))
+                .child(barcodes)
+                .child(scan_section_label("二维码"))
+                .child(scan_format_checkbox(ScanFormat::QrCode, formats, &app))
+        })
+        .into_any_element()
+}
+
+fn scan_format_checkbox(
+    format: ScanFormat,
+    formats: ScanFormats,
+    app: &Entity<Cam4uApp>,
+) -> Checkbox {
+    let app = app.clone();
+    Checkbox::new(SharedString::from(format!("scan-format-{}", format.key())))
+        .checked(formats.contains(format))
+        .label(format.label().to_string())
+        .on_click(move |checked: &bool, _, cx| {
+            app.update(cx, |app, cx| app.set_scan_format(format, *checked, cx));
+        })
+}
+
+fn scan_preset_button(
+    id: &'static str,
+    label: &'static str,
+    preset: ScanFormats,
+    current: ScanFormats,
+    app: &Entity<Cam4uApp>,
+) -> Button {
+    let app = app.clone();
+    let button = Button::new(id).xsmall().label(label);
+    let button = if current == preset {
+        button.primary()
+    } else {
+        button
+    };
+    button.on_click(move |_, _, cx| {
+        app.update(cx, |app, cx| app.set_scan_formats(preset, cx));
+    })
+}
+
+fn scan_section_label(label: &'static str) -> AnyElement {
+    div()
+        .text_xs()
+        .text_color(theme::muted())
+        .child(label)
+        .into_any_element()
+}
+
 fn text_width(window: &mut Window, text: &str, font_size: Pixels) -> f32 {
     let run = TextRun {
         len: text.len(),
@@ -228,7 +356,9 @@ impl Render for Cam4uApp {
         let camera_group = div()
             .flex()
             .flex_col()
-            .when_some(selector, |element, selector| element.child(selector));
+            .gap_2()
+            .when_some(selector, |element, selector| element.child(selector))
+            .child(scan_formats_selector(self.scan_formats, cx));
 
         let actions_group = div().flex().flex_col().child(actions);
 

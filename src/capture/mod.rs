@@ -19,6 +19,7 @@ use std::path::PathBuf;
 
 use crate::domain::camera::StreamFormat;
 use crate::domain::control::{ControlId, ControlValue};
+use crate::domain::detection::ScanFormats;
 
 pub use nokhwa::{initialize, list_cameras};
 pub use session::{CameraSnapshot, CaptureSession, SessionReaper};
@@ -32,4 +33,5 @@ pub(crate) enum CameraCommand {
     SetFormat(StreamFormat),
     SetControl { id: ControlId, value: ControlValue },
     ResetControls,
+    SetScanFormats(ScanFormats),
 }

@@ -11,6 +11,7 @@ use super::CameraCommand;
 use super::pipeline;
 use crate::domain::camera::{CameraCapabilities, CameraInfo, CameraStatus, StreamFormat};
 use crate::domain::control::{ControlId, ControlValue};
+use crate::domain::detection::ScanFormats;
 use crate::domain::error::{CaptureError, CaptureResult, Issue};
 use crate::domain::frame::Frame;
 use crate::domain::recording::RecordingState;
@@ -182,7 +183,10 @@ pub struct CaptureSession {
 
 impl CaptureSession {
     /// 启动采集线程并立即返回。
-    pub fn start(info: CameraInfo) -> CaptureResult<(Self, Receiver<()>)> {
+    pub fn start(
+        info: CameraInfo,
+        scan_formats: ScanFormats,
+    ) -> CaptureResult<(Self, Receiver<()>)> {
         let (wake_tx, wake_rx) = async_channel::bounded(1);
         let mailbox = Arc::new(CameraMailbox::new());
         let stop = Arc::new(AtomicBool::new(false));
@@ -205,7 +209,13 @@ impl CaptureSession {
             .spawn(move || {
                 let _metrics_guard = token.as_mut().map(|token| token.enter());
                 thread_metrics.start_thread();
-                pipeline::run(thread_info, publisher, thread_stop, command_rx);
+                pipeline::run(
+                    thread_info,
+                    publisher,
+                    thread_stop,
+                    command_rx,
+                    scan_formats,
+                );
             })?;
 
         Ok((
@@ -257,6 +267,10 @@ impl CaptureSession {
 
     pub fn reset_controls(&self) -> CaptureResult<()> {
         self.send(CameraCommand::ResetControls)
+    }
+
+    pub fn set_scan_formats(&self, formats: ScanFormats) -> CaptureResult<()> {
+        self.send(CameraCommand::SetScanFormats(formats))
     }
 }
 

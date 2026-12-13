@@ -11,11 +11,24 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::prepare::Prepared;
-use crate::domain::detection::Detection;
+use crate::domain::detection::{Detection, ScanFormats};
 use crate::domain::frame::Frame;
 
+/// 一次待分析的任务；码制集合随任务一起进入工作线程，
+/// 避免分析过程中设置被修改导致结果和当前选择不一致。
+struct Job {
+    prepared: Prepared,
+    formats: ScanFormats,
+}
+
+/// 每分析多少帧触发一次“所有二值化器都试一遍”的深度扫描。
+///
+/// 普通帧只在出现候选但解码失败时回退；深度扫描额外覆盖“默认二值化器
+/// 完全没看到码”的极端情况。按 30fps 估算约 2 秒一次。
+const DEEP_SCAN_INTERVAL: u64 = 60;
+
 pub struct VisionWorker {
-    job: Arc<Mutex<Option<Prepared>>>,
+    job: Arc<Mutex<Option<Job>>>,
     wake: Option<SyncSender<()>>,
     latest: Arc<Mutex<Vec<Detection>>>,
     join: Option<JoinHandle<()>>,
@@ -25,7 +38,7 @@ impl VisionWorker {
     /// 创建分析线程。线程创建失败会返回错误，由调用方决定是否禁用识别。
     pub fn new(label: impl Into<String>) -> io::Result<Self> {
         let (wake_tx, wake_rx) = mpsc::sync_channel::<()>(1);
-        let job = Arc::new(Mutex::new(None));
+        let job = Arc::new(Mutex::new(None::<Job>));
         let latest = Arc::new(Mutex::new(Vec::new()));
         let thread_job = Arc::clone(&job);
         let thread_latest = Arc::clone(&latest);
@@ -37,12 +50,13 @@ impl VisionWorker {
             .spawn(move || {
                 let profile = crate::capture::profile::env_flag("CAM4U_PROFILE");
                 let mut analyses = 0u64;
+                let mut sequence = 0u64;
                 let mut analysis_total = Duration::ZERO;
                 let mut report_started = Instant::now();
                 let mut panics = 0u64;
 
                 while wake_rx.recv().is_ok() {
-                    let Some(prepared) = thread_job
+                    let Some(job) = thread_job
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .take()
@@ -50,8 +64,10 @@ impl VisionWorker {
                         continue;
                     };
                     let started = Instant::now();
+                    let exhaustive = sequence.is_multiple_of(DEEP_SCAN_INTERVAL);
+                    sequence = sequence.wrapping_add(1);
                     let detections = match catch_unwind(AssertUnwindSafe(|| {
-                        super::analyze_prepared(&prepared)
+                        super::analyze_prepared(&job.prepared, job.formats, exhaustive)
                     })) {
                         Ok(detections) => detections,
                         Err(payload) => {
@@ -99,16 +115,32 @@ impl VisionWorker {
         })
     }
 
-    /// 提交一帧；工作线程忙或队列已满时静默丢帧。
-    pub fn submit(&self, frame: &Frame) {
+    /// 按当前选中的码制提交一帧；工作线程忙或队列已满时静默丢帧。
+    ///
+    /// 没有选中任何码制时会同时清空待分析任务和最近结果，
+    /// 避免旧框继续留在画面上。
+    pub fn submit(&self, frame: &Frame, formats: ScanFormats) {
         let Some(wake) = self.wake.as_ref() else {
             return;
         };
+        if formats.is_empty() {
+            *self.job.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            self.clear();
+            return;
+        }
         let Some(prepared) = Prepared::from_frame(frame) else {
             return;
         };
-        *self.job.lock().unwrap_or_else(PoisonError::into_inner) = Some(prepared);
+        *self.job.lock().unwrap_or_else(PoisonError::into_inner) = Some(Job { prepared, formats });
         let _ = wake.try_send(());
+    }
+
+    /// 清空最近一次分析结果；切换扫码类型时立即生效。
+    pub fn clear(&self) {
+        self.latest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// 最近一次分析结果。坐标已归一化，可直接用于当前帧。
@@ -153,7 +185,7 @@ mod tests {
         };
 
         let worker = VisionWorker::new("test").expect("vision worker thread");
-        worker.submit(&frame);
+        worker.submit(&frame, ScanFormats::ALL);
 
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {

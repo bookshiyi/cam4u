@@ -27,6 +27,7 @@ use self::registry::CameraRegistry;
 use crate::capture::{CameraSnapshot, CaptureSession, SessionReaper, list_cameras};
 use crate::domain::camera::{CameraId, CameraInfo, StreamFormat};
 use crate::domain::control::{ControlId, ControlKind, ControlValue};
+use crate::domain::detection::{ScanFormat, ScanFormats};
 use crate::domain::error::Issue;
 use crate::platform::app_metrics::AppMetrics;
 use crate::ui::metrics::MetricsPoint;
@@ -64,6 +65,8 @@ pub struct Cam4uApp {
     pub(crate) layout_animation: u64,
     /// 参数设置视图对应的相机。
     pub(crate) settings: Option<CameraId>,
+    /// 全局扫码检测码制；新建的相机会沿用当前选择。
+    pub(crate) scan_formats: ScanFormats,
     /// 整个应用的资源占用采样。
     pub(crate) app_metrics: AppMetrics,
     /// 整个应用最近一次采样值。
@@ -91,6 +94,7 @@ impl Cam4uApp {
             layout_previous_focus: None,
             layout_animation: 0,
             settings: None,
+            scan_formats: ScanFormats::default(),
             app_metrics: AppMetrics::new(),
             summary: MetricsPoint::default(),
             summary_history: VecDeque::with_capacity(SUMMARY_HISTORY_LEN),
@@ -141,7 +145,7 @@ impl Cam4uApp {
     }
 
     fn start_camera(&mut self, info: CameraInfo, cx: &mut Context<Self>) {
-        match CaptureSession::start(info.clone()) {
+        match CaptureSession::start(info.clone(), self.scan_formats) {
             Ok((session, wake_rx)) => {
                 let mailbox = session.mailbox().clone();
                 let metrics = session.metrics().clone();
@@ -453,6 +457,37 @@ impl Cam4uApp {
         if self.settings.take().is_some() {
             cx.notify();
         }
+    }
+
+    /// 勾选或取消勾选单个码制。
+    pub(crate) fn set_scan_format(
+        &mut self,
+        format: ScanFormat,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut formats = self.scan_formats;
+        formats.set(format, enabled);
+        self.set_scan_formats(formats, cx);
+    }
+
+    /// 替换全局扫码检测码制，并通知所有正在运行的采集线程。
+    ///
+    /// 新相机启动时会使用最新的 `scan_formats`，所以这里不需要重启会话。
+    pub(crate) fn set_scan_formats(&mut self, formats: ScanFormats, cx: &mut Context<Self>) {
+        if self.scan_formats == formats {
+            return;
+        }
+        self.scan_formats = formats;
+
+        for session in self.sessions.values() {
+            if let Err(error) = session.set_scan_formats(formats) {
+                // 采集线程已经退出时会返回错误；相机的“重试”会以新设置重建会话。
+                let issue = error.issue();
+                log::warn!("{}", issue.log_text());
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn set_camera_format(

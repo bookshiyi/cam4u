@@ -23,6 +23,7 @@ use super::profile::{PreviewProfiler, env_flag};
 use super::recording::FfmpegRecorder;
 use super::session::FramePublisher;
 use crate::domain::camera::{CameraInfo, CameraStatus, PixelFormat, StreamInfo};
+use crate::domain::detection::ScanFormats;
 use crate::domain::error::{Issue, Severity};
 use crate::domain::frame::{Frame, swap_red_blue};
 use crate::domain::recording::RecordingState;
@@ -33,9 +34,10 @@ pub(super) fn run(
     publisher: FramePublisher,
     stop: Arc<AtomicBool>,
     recording_rx: CommandReceiver<CameraCommand>,
+    scan_formats: ScanFormats,
 ) {
     let result = catch_unwind(AssertUnwindSafe(|| {
-        capture_loop(&info, &publisher, &stop, recording_rx)
+        capture_loop(&info, &publisher, &stop, recording_rx, scan_formats)
     }));
 
     match result {
@@ -99,6 +101,7 @@ fn capture_loop(
     publisher: &FramePublisher,
     stop: &AtomicBool,
     recording_rx: CommandReceiver<CameraCommand>,
+    mut scan_formats: ScanFormats,
 ) -> Result<()> {
     let (mut camera, mut format) = open_camera(info).map_err(|error| anyhow!(error.to_string()))?;
 
@@ -220,6 +223,12 @@ fn capture_loop(
                         }
                     } else {
                         publisher.set_recording(RecordingState::Idle);
+                    }
+                }
+                CameraCommand::SetScanFormats(requested) => {
+                    scan_formats = requested;
+                    if let Some(vision) = &vision {
+                        vision.clear();
                     }
                 }
                 CameraCommand::SetFormat(requested) => {
@@ -446,14 +455,17 @@ fn capture_loop(
             detections: Vec::new(),
         };
 
-        // 分析走独立线程，队列容量为 1；解码/识别慢时只丢分析帧，不拖慢取帧。
-        // 隔帧提交即可满足「实时圈出」，同时把 CPU 开销控制在可接受范围。
+        // 分析走独立线程，队列容量为 1；每帧都提交，工作线程忙时自然丢弃旧请求，
+        // 保证尽量用最新画面识别，同时不拖慢取帧。
         let vision_started = Instant::now();
         if let Some(vision) = &vision {
-            if frame_count == 1 || frame_count.is_multiple_of(2) {
-                vision.submit(&frame);
+            if scan_formats.is_empty() {
+                // 没有选中任何码制时不提交分析，也不读取旧结果，避免残留的绿框。
+                frame.detections.clear();
+            } else {
+                vision.submit(&frame, scan_formats);
+                frame.detections = vision.latest();
             }
-            frame.detections = vision.latest();
         }
         let vision_elapsed = vision_started.elapsed();
 

@@ -2,9 +2,11 @@
 
 use crate::domain::frame::Frame;
 
-/// 分析用图像的最长边。上游检测器会继续做旋转/降采样尝试，
-/// 这里保留 1080p 原生细节，避免先把小条码缩小；4K 以上再降采样。
-pub const MAX_ANALYSIS_DIM: u32 = 1920;
+/// 分析用图像的最长边。
+///
+/// 这是面向多相机 demo 的取值：1080p 以下保持原生分辨率，4K 相机降到
+/// 2560 长边，尽量保留小条码细节，而不是直接压到 1080p。
+pub const MAX_ANALYSIS_DIM: u32 = 2560;
 
 #[derive(Debug, Clone)]
 pub struct Prepared {

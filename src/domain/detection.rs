@@ -176,6 +176,161 @@ pub(crate) fn normalize(vector: (f32, f32)) -> Option<(f32, f32)> {
     (length > 1e-6).then(|| (vector.0 / length, vector.1 / length))
 }
 
+/// 一个可以单独开关的码制。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ScanFormat {
+    Code128 = 0,
+    Code39 = 1,
+    Code93 = 2,
+    Ean13 = 3,
+    Ean8 = 4,
+    UpcA = 5,
+    UpcE = 6,
+    Itf = 7,
+    Codabar = 8,
+    QrCode = 9,
+}
+
+impl ScanFormat {
+    /// 全部码制，顺序即设置面板里的展示顺序。
+    pub const ALL: [ScanFormat; 10] = [
+        Self::Code128,
+        Self::Code39,
+        Self::Code93,
+        Self::Ean13,
+        Self::Ean8,
+        Self::UpcA,
+        Self::UpcE,
+        Self::Itf,
+        Self::Codabar,
+        Self::QrCode,
+    ];
+
+    /// 一维码；设置面板按这个顺序排成一组。
+    pub const BARCODES: [ScanFormat; 9] = [
+        Self::Code128,
+        Self::Code39,
+        Self::Code93,
+        Self::Ean13,
+        Self::Ean8,
+        Self::UpcA,
+        Self::UpcE,
+        Self::Itf,
+        Self::Codabar,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Code128 => "Code 128",
+            Self::Code39 => "Code 39",
+            Self::Code93 => "Code 93",
+            Self::Ean13 => "EAN-13",
+            Self::Ean8 => "EAN-8",
+            Self::UpcA => "UPC-A",
+            Self::UpcE => "UPC-E",
+            Self::Itf => "ITF",
+            Self::Codabar => "Codabar",
+            Self::QrCode => "二维码",
+        }
+    }
+
+    /// 用作 UI 元素 ID 的稳定短名。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Code128 => "code128",
+            Self::Code39 => "code39",
+            Self::Code93 => "code93",
+            Self::Ean13 => "ean13",
+            Self::Ean8 => "ean8",
+            Self::UpcA => "upca",
+            Self::UpcE => "upce",
+            Self::Itf => "itf",
+            Self::Codabar => "codabar",
+            Self::QrCode => "qr",
+        }
+    }
+
+    const fn bit(self) -> u16 {
+        1 << (self as u8)
+    }
+}
+
+/// 选中要识别的码制集合。
+///
+/// 这是全局设置，左侧栏的扫码控件会把它同步到所有相机的视觉分析线程。
+/// 空集合表示关闭识别，只停止识别和 ROI 绘制，预览、截图、录像不受影响。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScanFormats(u16);
+
+impl Default for ScanFormats {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl ScanFormats {
+    pub const NONE: Self = Self(0);
+    pub const ALL: Self = Self((1 << ScanFormat::ALL.len()) - 1);
+    pub const QR_ONLY: Self = Self(ScanFormat::QrCode.bit());
+    pub const BARCODES_ONLY: Self = Self(Self::ALL.0 & !ScanFormat::QrCode.bit());
+
+    pub fn contains(self, format: ScanFormat) -> bool {
+        self.0 & format.bit() != 0
+    }
+
+    pub fn set(&mut self, format: ScanFormat, enabled: bool) {
+        if enabled {
+            self.insert(format);
+        } else {
+            self.remove(format);
+        }
+    }
+
+    pub fn insert(&mut self, format: ScanFormat) {
+        self.0 |= format.bit();
+    }
+
+    pub fn remove(&mut self, format: ScanFormat) {
+        self.0 &= !format.bit();
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    /// 按 [`ScanFormat::ALL`] 的顺序遍历已选码制。
+    pub fn iter(self) -> impl Iterator<Item = ScanFormat> {
+        ScanFormat::ALL
+            .into_iter()
+            .filter(move |format| self.contains(*format))
+    }
+
+    /// 侧栏按钮的摘要文字。
+    pub fn summary(self) -> String {
+        if self.is_empty() {
+            "关闭".to_string()
+        } else if self == Self::ALL {
+            "全部".to_string()
+        } else if self == Self::QR_ONLY {
+            "仅二维码".to_string()
+        } else if self == Self::BARCODES_ONLY {
+            "仅条形码".to_string()
+        } else if self.len() == 1 {
+            self.iter()
+                .next()
+                .map(|format| format.label().to_string())
+                .unwrap_or_default()
+        } else {
+            format!("{} 项", self.len())
+        }
+    }
+}
+
 /// 检测结果的类型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DetectionKind {
@@ -300,5 +455,43 @@ mod tests {
     fn degenerate_quad_is_invalid() {
         let point = NormalizedPoint::new(0.5, 0.5);
         assert!(NormalizedQuad::from_corners(point, point, point, point).is_none());
+    }
+
+    #[test]
+    fn scan_formats_default_to_all_and_can_be_toggled() {
+        let mut formats = ScanFormats::default();
+        assert_eq!(formats, ScanFormats::ALL);
+        assert_eq!(formats.len(), ScanFormat::ALL.len());
+        assert!(formats.contains(ScanFormat::Code128));
+        assert!(formats.contains(ScanFormat::QrCode));
+
+        formats.set(ScanFormat::Code128, false);
+        assert!(!formats.contains(ScanFormat::Code128));
+        assert_eq!(formats.len(), ScanFormat::ALL.len() - 1);
+        assert_eq!(
+            formats.summary(),
+            format!("{} 项", ScanFormat::ALL.len() - 1)
+        );
+
+        formats.set(ScanFormat::Code128, true);
+        assert_eq!(formats, ScanFormats::ALL);
+        assert_eq!(formats.summary(), "全部");
+    }
+
+    #[test]
+    fn scan_format_presets_have_readable_summaries() {
+        assert_eq!(ScanFormats::NONE.summary(), "关闭");
+        assert_eq!(ScanFormats::QR_ONLY.summary(), "仅二维码");
+        assert_eq!(ScanFormats::BARCODES_ONLY.summary(), "仅条形码");
+        assert!(ScanFormats::NONE.is_empty());
+        assert!(!ScanFormats::QR_ONLY.contains(ScanFormat::Code128));
+        assert!(ScanFormats::BARCODES_ONLY.contains(ScanFormat::Codabar));
+        assert!(!ScanFormats::BARCODES_ONLY.contains(ScanFormat::QrCode));
+
+        let only_ean = ScanFormat::Ean13;
+        let mut formats = ScanFormats::NONE;
+        formats.insert(only_ean);
+        assert_eq!(formats.summary(), "EAN-13");
+        assert_eq!(formats.iter().collect::<Vec<_>>(), vec![only_ean]);
     }
 }
