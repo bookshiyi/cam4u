@@ -1,11 +1,11 @@
 //! 已解码的一帧画面。
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 
 use crate::domain::detection::Detection;
 
 /// 共享的空检测结果，避免没有识别结果时每帧分配一个新的 `Arc<Vec<_>>`。
-static EMPTY_DETECTIONS: OnceLock<Arc<Vec<Detection>>> = OnceLock::new();
+static EMPTY_DETECTIONS: LazyLock<Arc<Vec<Detection>>> = LazyLock::new(|| Arc::new(Vec::new()));
 
 /// 一帧已解码为 BGRA8 的画面。
 ///
@@ -29,9 +29,20 @@ pub struct Frame {
 impl Frame {
     /// 共享的空检测结果。
     pub(crate) fn empty_detections() -> Arc<Vec<Detection>> {
-        EMPTY_DETECTIONS
-            .get_or_init(|| Arc::new(Vec::new()))
-            .clone()
+        Arc::clone(&EMPTY_DETECTIONS)
+    }
+
+    /// 从 RGBA8 像素构造帧，并转换成 GPUI 需要的 BGRA 字节序。
+    pub fn from_rgba(width: u32, height: u32, mut pixels: Vec<u8>, capture_fps: f32) -> Self {
+        debug_assert_eq!(Self::expected_pixel_len(width, height), Some(pixels.len()));
+        swap_red_blue(&mut pixels);
+        Self {
+            width,
+            height,
+            pixels,
+            capture_fps,
+            detections: Self::empty_detections(),
+        }
     }
 
     /// BGRA8 数据应有的字节数；尺寸溢出时返回 `None`。
@@ -101,5 +112,13 @@ mod tests {
         let mut pixels = vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255];
         swap_red_blue(&mut pixels);
         assert_eq!(pixels, vec![0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn rgba_frames_are_converted_to_bgra() {
+        let frame = Frame::from_rgba(1, 1, vec![255, 0, 0, 255], 30.0);
+        assert_eq!(frame.pixels, vec![0, 0, 255, 255]);
+        assert!(frame.has_valid_pixels());
+        assert!(frame.detections.is_empty());
     }
 }

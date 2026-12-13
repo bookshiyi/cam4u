@@ -1,6 +1,4 @@
-//! 相机参数面板：nokhwa 相机控制（滑动条 / Switch / Reset）。
-
-use std::collections::BTreeMap;
+//! 相机参数面板：nokhwa 相机控制（滑动条 / Switch / 重置）。
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::scroll::ScrollableElement;
@@ -9,16 +7,17 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::{AnyElement, Context, Entity, SharedString, div, prelude::*, px};
 
+use super::Cam4uApp;
 use super::camera_tile::CameraTile;
-use super::{Cam4uApp, ControlSlider};
+use super::control_sliders::ControlSliders;
 use crate::domain::camera::CameraId;
-use crate::domain::control::{ControlId, ControlInfo, ControlKind, ControlValue};
+use crate::domain::control::{ControlInfo, ControlKind, ControlValue};
 use crate::ui::theme;
 
 /// 右侧设置栏：容器样式与左侧竖栏保持一致（整列、侧边框、surface 背景）。
 pub(crate) fn settings_view(
     tile: &CameraTile,
-    sliders: &BTreeMap<(CameraId, ControlId), ControlSlider>,
+    sliders: &ControlSliders,
     cx: &mut Context<Cam4uApp>,
 ) -> AnyElement {
     let device = tile.info.id.clone();
@@ -66,7 +65,7 @@ fn header(tile: &CameraTile, cx: &mut Context<Cam4uApp>) -> AnyElement {
                     div()
                         .text_sm()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .child("Camera settings"),
+                        .child("相机设置"),
                 )
                 .child(
                     div()
@@ -84,9 +83,9 @@ fn header(tile: &CameraTile, cx: &mut Context<Cam4uApp>) -> AnyElement {
                 .child(
                     Button::new(format!("settings-reset-{}", tile.info.id))
                         .xsmall()
-                        .label("Reset")
+                        .label("重置")
                         .disabled(!can_reset)
-                        .tooltip("Reset camera controls to defaults")
+                        .tooltip("将相机控制项恢复为默认值")
                         .on_click(cx.listener(move |app, _, _, cx| {
                             app.reset_camera_controls(&device, cx);
                         })),
@@ -94,7 +93,7 @@ fn header(tile: &CameraTile, cx: &mut Context<Cam4uApp>) -> AnyElement {
                 .child(
                     Button::new("settings-close")
                         .xsmall()
-                        .label("Close")
+                        .label("关闭")
                         .on_click(cx.listener(|app, _, _, cx| app.close_settings(cx))),
                 ),
         )
@@ -104,26 +103,24 @@ fn header(tile: &CameraTile, cx: &mut Context<Cam4uApp>) -> AnyElement {
 fn content(
     tile: &CameraTile,
     device: &CameraId,
-    sliders: &BTreeMap<(CameraId, ControlId), ControlSlider>,
+    sliders: &ControlSliders,
     cx: &mut Context<Cam4uApp>,
 ) -> AnyElement {
     let Some(capabilities) = tile.capabilities() else {
-        return section_text("Waiting for camera capabilities…");
+        return section_text("等待相机能力信息…");
     };
 
     let mut element = div()
         .flex()
         .flex_col()
         .gap_4()
-        .child(section_title("Controls"));
+        .child(section_title("控制项"));
 
     if capabilities.controls.is_empty() {
-        element = element.child(section_text("No adjustable controls"));
+        element = element.child(section_text("没有可调节的控制项"));
     } else {
         for control in &capabilities.controls {
-            let slider = sliders
-                .get(&(device.clone(), control.id))
-                .map(|slider| slider.entity.clone());
+            let slider = sliders.entity(device, control.id);
             element = element.child(control_row(control, device, slider, cx));
         }
     }
@@ -143,7 +140,7 @@ fn control_row(
         .min_w_0()
         .truncate()
         .text_sm()
-        .child(SharedString::from(control.name.clone()));
+        .child(SharedString::from(control.label().to_string()));
     let value_text = |text: String| {
         div()
             .flex_none()
@@ -189,7 +186,7 @@ fn control_row(
                         Slider::new(&slider)
                             .horizontal()
                             .w_full()
-                            .accessibility_label(control.name.clone()),
+                            .accessibility_label(control.label().to_string()),
                     ),
                 )
                 .into_any_element()
@@ -205,7 +202,7 @@ fn control_row(
                 .child(
                     Switch::new(format!("ctl-switch-{device}-{id:?}"))
                         .checked(*value)
-                        .accessibility_label(control.name.clone())
+                        .accessibility_label(control.label().to_string())
                         .on_click(move |checked: &bool, _, cx| {
                             app.update(cx, |app, cx| {
                                 app.set_camera_control(
@@ -240,7 +237,7 @@ fn control_row(
                             Button::new(format!("ctl-dec-{}-{id:?}", device))
                                 .xsmall()
                                 .label("-")
-                                .accessibility_label(format!("Decrease {}", control.name))
+                                .accessibility_label(format!("减小 {}", control.label()))
                                 .on_click(cx.listener(move |app, _, _, cx| {
                                     if let Some(value) = decrease {
                                         app.set_camera_control(&decrease_device, id, value, cx);
@@ -252,7 +249,7 @@ fn control_row(
                             Button::new(format!("ctl-inc-{}-{id:?}", device))
                                 .xsmall()
                                 .label("+")
-                                .accessibility_label(format!("Increase {}", control.name))
+                                .accessibility_label(format!("增大 {}", control.label()))
                                 .on_click(cx.listener(move |app, _, _, cx| {
                                     if let Some(value) = increase {
                                         app.set_camera_control(&increase_device, id, value, cx);

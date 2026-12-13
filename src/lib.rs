@@ -19,7 +19,7 @@ pub mod update;
 mod util;
 pub mod vision;
 
-/// 按相机分配组统计堆内存占用；见 [`platform::metrics`]。
+/// 按相机分配组统计堆内存占用；见 [`platform`]。
 ///
 /// 放在库中而不是 `main.rs`，保证单元测试和二进制使用同一个 allocator。
 #[global_allocator]

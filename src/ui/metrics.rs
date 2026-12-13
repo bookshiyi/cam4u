@@ -1,19 +1,14 @@
 //! 资源指标的类型、格式化与图表卡片。
 //!
-//! 单个相机磁贴和左侧栏底部「整个应用」汇总栏共用这里的图表样式。
-
-use std::collections::VecDeque;
+//! 单个相机磁贴和左侧栏底部「应用资源」栏共用这里的图表样式。
 
 use gpui_kit::component::chart::LineChart;
 use gpui_kit::{AnyElement, Hsla, SharedString, div, prelude::*, px};
 
 use crate::ui::theme;
 
-use crate::platform::MetricsPoint;
+use crate::platform::{MetricsHistory, MetricsPoint};
 use crate::util::{BYTES_PER_MIB, format_bytes};
-
-/// 每个指标保留的历史采样点数（1 秒一个点，即最近一分钟）。
-pub(crate) const HISTORY_LEN: usize = 60;
 
 /// 指标卡片的展示属性。
 struct MetricCard {
@@ -31,7 +26,7 @@ struct MetricCard {
 /// x 访问器返回静态空串，避免每个数据点分配一个 `String`。
 fn metric_card(
     card: MetricCard,
-    history: &VecDeque<MetricsPoint>,
+    history: &MetricsHistory,
     value_of: impl Fn(&MetricsPoint) -> f32,
 ) -> AnyElement {
     let MetricCard {
@@ -117,7 +112,7 @@ pub(crate) fn format_gpu(value: f32, available: bool, estimated: bool) -> String
 fn metric_cards(
     id_prefix: &str,
     current: MetricsPoint,
-    history: &VecDeque<MetricsPoint>,
+    history: &MetricsHistory,
     height: f32,
     cpu_domain: Option<(f32, f32)>,
     gpu_label: String,
@@ -178,7 +173,7 @@ fn metric_cards(
 pub(crate) fn metrics_row(
     id_prefix: &str,
     current: MetricsPoint,
-    history: &VecDeque<MetricsPoint>,
+    history: &MetricsHistory,
     height: f32,
     gpu_label: String,
 ) -> AnyElement {
@@ -198,11 +193,8 @@ pub(crate) fn metrics_row(
         .into_any_element()
 }
 
-/// 左侧栏底部「Application」汇总栏：整个应用的实时值 + 最近一分钟曲线。
-pub(crate) fn metrics_column(
-    current: MetricsPoint,
-    history: &VecDeque<MetricsPoint>,
-) -> AnyElement {
+/// 左侧栏底部「应用资源」汇总栏：整个应用的实时值 + 最近一分钟曲线。
+pub(crate) fn metrics_column(current: MetricsPoint, history: &MetricsHistory) -> AnyElement {
     let gpu_label = format_gpu(current.gpu, current.gpu_available, false);
     div()
         .flex()
@@ -210,6 +202,14 @@ pub(crate) fn metrics_column(
         .gap_3()
         .w_full()
         .min_w_0()
+        .child(
+            div()
+                .flex_none()
+                .text_xs()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(theme::muted())
+                .child("应用资源"),
+        )
         // 应用 CPU 是多线程总和，可能超过 100%，因此使用自适应纵轴。
         .children(metric_cards("all", current, history, 42.0, None, gpu_label))
         .into_any_element()

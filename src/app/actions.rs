@@ -54,9 +54,8 @@ impl Cam4uApp {
             let issue = Issue::error(summary, detail).with_hint(
                 "请检查系统图片目录下的 cam4u 文件夹是否存在且可写，并确认磁盘空间充足。",
             );
-            log::error!("saved {saved} snapshot(s); {}", issue.log_text());
             // 失败统一走 GPUI Kit 通知；toast 只承载成功/信息类反馈。
-            self.show_issue(issue);
+            self.report_issue(issue);
             cx.notify();
         }
     }
@@ -131,17 +130,11 @@ impl Cam4uApp {
         };
         let issue = Issue::error(summary, detail)
             .with_hint("相机采集线程可能已退出；请点击画面上的“重试”重新连接后再试。");
-        issue.log();
-        self.show_issue(issue);
+        self.report_issue(issue);
     }
 
     pub(crate) fn retry_camera(&mut self, device: &CameraId, cx: &mut Context<Self>) {
-        let Some(info) = self
-            .cameras
-            .iter()
-            .find(|tile| &tile.info.id == device)
-            .map(|tile| tile.info.clone())
-        else {
+        let Some(id) = self.tile(device).map(|tile| tile.info.id.clone()) else {
             return;
         };
 
@@ -152,6 +145,13 @@ impl Cam4uApp {
                 let _ = reaped.recv().await;
             }
             let _ = this.update(cx, |app, cx| {
+                // 等待期间用户可能取消勾选或拔掉设备；不要重新打开已禁用的相机。
+                if !app.registry.is_enabled(&id) {
+                    return;
+                }
+                let Some(info) = app.registry.discovered().get(&id).cloned() else {
+                    return;
+                };
                 app.start_camera(info, cx);
                 app.sort_cameras();
                 cx.notify();

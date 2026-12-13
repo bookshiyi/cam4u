@@ -15,7 +15,7 @@ use crate::domain::detection::ScanFormats;
 use crate::domain::error::{CaptureError, CaptureResult, Issue};
 use crate::domain::frame::Frame;
 use crate::domain::recording::RecordingState;
-use crate::platform::metrics::CameraMetrics;
+use crate::platform::CameraMetrics;
 
 /// UI 每次唤醒时取走的一份快照。
 ///

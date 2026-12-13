@@ -96,20 +96,15 @@ pub(crate) fn dropdown(
     field: FormatField,
     device: &CameraId,
     app: &Entity<Cam4uApp>,
-    full_width: bool,
 ) -> AnyElement {
     let device = device.clone();
     let app = app.clone();
     let selected_for_menu = selected.clone();
-    let mut button = Button::new(id)
+
+    Button::new(id)
         .xsmall()
         .dropdown_caret(true)
-        .label(selected);
-    if full_width {
-        button = button.w_full();
-    }
-
-    button
+        .label(selected)
         .dropdown_menu(move |mut menu, _, _| {
             for (label, format) in options.field(field) {
                 let format = *format;

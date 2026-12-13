@@ -1,6 +1,6 @@
 use cam4u::app::Cam4uApp;
 use cam4u::capture;
-use cam4u::platform::metrics;
+use cam4u::platform;
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{App, AppContext, Bounds, TaskExt, WindowBounds, WindowOptions, px, size};
@@ -17,7 +17,7 @@ fn main() {
     }));
 
     // 必须在启动相机之前安装分配跟踪器。
-    metrics::init();
+    platform::init();
     // macOS 首次运行会请求相机权限；其他平台为空操作。
     capture::initialize();
 

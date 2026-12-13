@@ -1,7 +1,5 @@
 //! 相机控制项（亮度、对比度、曝光等）的领域模型。
 
-use std::fmt;
-
 /// 相机控制项的稳定标识。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ControlId {
@@ -21,12 +19,6 @@ pub enum ControlId {
     Iris,
     Focus,
     Other(u128),
-}
-
-impl fmt::Display for ControlId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
-    }
 }
 
 /// 写入相机的一个控制值。
@@ -61,19 +53,47 @@ pub struct ControlInfo {
     pub id: ControlId,
     pub name: String,
     pub kind: ControlKind,
-    /// 驱动报告的默认值，供设置页 Reset 使用。
+    /// 驱动报告的默认值，供设置页重置使用。
     pub default: ControlValue,
 }
 
+impl ControlId {
+    /// 常见控制项的中文展示名；未知控制项回退到驱动名称。
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Brightness => Some("亮度"),
+            Self::Contrast => Some("对比度"),
+            Self::Hue => Some("色相"),
+            Self::Saturation => Some("饱和度"),
+            Self::Sharpness => Some("锐度"),
+            Self::Gamma => Some("伽马"),
+            Self::WhiteBalance => Some("白平衡"),
+            Self::BacklightComp => Some("背光补偿"),
+            Self::Gain => Some("增益"),
+            Self::Pan => Some("平移"),
+            Self::Tilt => Some("倾斜"),
+            Self::Zoom => Some("变焦"),
+            Self::Exposure => Some("曝光"),
+            Self::Iris => Some("光圈"),
+            Self::Focus => Some("对焦"),
+            Self::Other(_) => None,
+        }
+    }
+}
+
 impl ControlInfo {
+    pub fn label(&self) -> &str {
+        self.id.label().unwrap_or(&self.name)
+    }
+
     pub fn value_label(&self) -> String {
         match &self.kind {
             ControlKind::Integer { value, .. } => value.to_string(),
             ControlKind::Boolean { value } => {
                 if *value {
-                    "On".to_string()
+                    "开".to_string()
                 } else {
-                    "Off".to_string()
+                    "关".to_string()
                 }
             }
             ControlKind::Enum { value, .. } => value.to_string(),
@@ -133,6 +153,14 @@ mod tests {
     }
 
     #[test]
+    fn known_controls_have_localized_labels() {
+        assert_eq!(ControlId::Brightness.label(), Some("亮度"));
+        assert_eq!(ControlId::Exposure.label(), Some("曝光"));
+        assert_eq!(ControlId::Other(1).label(), None);
+        assert_eq!(integer(100, 0, 255, 1).label(), "亮度");
+    }
+
+    #[test]
     fn integer_adjustment_is_clamped() {
         let control = integer(250, 0, 255, 10);
         assert_eq!(
@@ -154,7 +182,7 @@ mod tests {
             default: ControlValue::Boolean(true),
         };
         assert_eq!(control.adjust(true), Some(ControlValue::Boolean(false)));
-        assert_eq!(control.value_label(), "On");
+        assert_eq!(control.value_label(), "开");
     }
 
     #[test]

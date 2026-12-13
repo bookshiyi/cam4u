@@ -43,6 +43,18 @@ fn notification_for(issue: Issue) -> Notification {
 }
 
 impl Cam4uApp {
+    /// 记录日志并把同一条 `Issue` 交给 UI，避免两处文案漂移。
+    pub(crate) fn report_issue(&mut self, issue: Issue) {
+        let severity = issue.severity;
+        self.report_issue_at(issue, severity);
+    }
+
+    /// 用指定日志级别记录，但 UI 仍按 `Issue` 自身级别展示。
+    pub(crate) fn report_issue_at(&mut self, issue: Issue, severity: Severity) {
+        issue.log_at(severity);
+        self.show_issue(issue);
+    }
+
     /// 添加一条待展示的通知。真正入队到窗口由 [`Cam4uApp::flush_notices`] 完成。
     pub(crate) fn show_issue(&mut self, issue: Issue) {
         if self.pending_notices.contains(&issue) {

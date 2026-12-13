@@ -1,31 +1,28 @@
-//! 单个相机磁贴：图像绘制、状态与检测叠加框。
+//! 单个相机磁贴：状态、工具条与布局外壳。
+//!
+//! 画面和检测框的绘制在 [`super::camera_overlay`]。
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, Once, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::{
-    AnyElement, App, Bounds, ClickEvent, ContentMask, Context, Corners, Div, Hsla, ObjectFit,
-    PathBuilder, Pixels, RenderImage, SharedString, canvas, div, prelude::*, px, quad, size,
+    AnyElement, App, ClickEvent, Context, Div, RenderImage, SharedString, div, prelude::*, px,
 };
 use image::{Frame as ImageFrame, RgbaImage};
 
 use super::Cam4uApp;
-use super::detection_label;
 use super::format_select::{FormatField, FormatOptions, dropdown, options_for};
 use crate::capture::CameraSnapshot;
 use crate::domain::camera::{CameraCapabilities, CameraId, CameraInfo, CameraStatus, StreamInfo};
-use crate::domain::detection::{Detection, NormalizedPoint, NormalizedRect};
+use crate::domain::detection::Detection;
 use crate::domain::error::Issue;
 use crate::domain::frame::Frame;
 use crate::domain::recording::RecordingState;
-use crate::platform::MetricsPoint;
-use crate::platform::metrics::CameraMetrics;
-use crate::ui::metrics::{HISTORY_LEN, format_gpu, metrics_row};
+use crate::platform::{CameraMetrics, MetricsHistory, MetricsPoint};
+use crate::ui::metrics::{format_gpu, metrics_row};
 use crate::ui::theme;
 
 /// 相机磁贴的显示状态。
@@ -44,18 +41,13 @@ pub struct CameraTile {
     capture_fps: f32,
     /// 采集线程的 CPU/内存指标；启动失败或占位磁贴为 `None`。
     metrics: Option<Arc<CameraMetrics>>,
-    history: VecDeque<MetricsPoint>,
+    history: MetricsHistory,
     /// 最近一次采样值：FPS 用实时采集帧率，CPU/RAM 来自采集线程，
     /// GPU 来自应用级进程 GPU 的分摊结果。
     sample: MetricsPoint,
     /// 无效帧只提示一次，避免逐帧错误刷爆通知面板。
     invalid_frame_reported: bool,
 }
-
-/// 调试坐标日志的节流时间。
-static LAST_DETECTION_LOG: Mutex<Option<Instant>> = Mutex::new(None);
-/// 调试开关只读取一次环境变量，避免渲染热路径反复访问环境。
-static DEBUG_DETECTIONS: OnceLock<bool> = OnceLock::new();
 
 /// 一次快照应用后需要应用层处理的结果。
 pub struct AppliedSnapshot {
@@ -77,7 +69,7 @@ impl CameraTile {
             format_options: None,
             capture_fps: 0.0,
             metrics,
-            history: VecDeque::with_capacity(HISTORY_LEN),
+            history: MetricsHistory::new(),
             sample: MetricsPoint::default(),
             invalid_frame_reported: false,
         }
@@ -129,10 +121,7 @@ impl CameraTile {
         self.sample = sample;
 
         if live {
-            if self.history.len() >= HISTORY_LEN {
-                self.history.pop_front();
-            }
-            self.history.push_back(sample);
+            self.history.push(sample);
         }
     }
 
@@ -210,7 +199,7 @@ impl CameraTile {
         self.invalid_frame_reported = false;
 
         // `has_valid_pixels` 已保证长度匹配；这里仍保留可展示的错误分支，
-        // 避免 UI 线程因不变量漂移直接 panic。
+        // 避免 UI 线程因未来不变量漂移直接 panic。
         let Some(buffer) = RgbaImage::from_raw(frame.width, frame.height, frame.pixels) else {
             return AppliedSnapshot {
                 issue: Some(
@@ -288,7 +277,9 @@ impl CameraTile {
         name_overlay: Option<SharedString>,
         cx: &mut Context<Cam4uApp>,
     ) -> Div {
-        let live = self.status.is_live();
+        // 出流后即可点击聚焦；首帧到达前只是额外显示等待遮罩。
+        let status_live = self.status.is_live();
+        let show_overlay = !self.has_image() || self.status.is_error();
         let device = self.info.id.clone();
 
         div()
@@ -301,7 +292,7 @@ impl CameraTile {
             .overflow_hidden()
             .bg(theme::surface())
             .border_1()
-            .border_color(if live {
+            .border_color(if status_live {
                 theme::border_live()
             } else {
                 theme::border()
@@ -313,7 +304,7 @@ impl CameraTile {
                     .flex_1()
                     .min_h_0()
                     .bg(gpui_kit::black())
-                    .when(live, |element| {
+                    .when(status_live, |element| {
                         element.cursor_pointer().on_click(cx.listener(
                             move |app, event: &ClickEvent, _, cx| {
                                 app.handle_camera_click(&device, event.click_count(), cx);
@@ -322,7 +313,9 @@ impl CameraTile {
                     })
                     .child(self.render_surface())
                     .child(self.render_badges())
-                    .when(!live, |element| element.child(self.render_overlay(cx)))
+                    .when(show_overlay, |element| {
+                        element.child(self.render_overlay(cx))
+                    })
                     .when_some(name_overlay, |element, name| {
                         element.child(
                             div()
@@ -364,95 +357,7 @@ impl CameraTile {
     }
 
     fn render_surface(&self) -> AnyElement {
-        let image = self.image.clone();
-        let detections = self.detections.clone();
-
-        canvas(
-            |_, _, _| (),
-            move |bounds, _, window, cx| {
-                let Some(image) = image.as_ref() else {
-                    return;
-                };
-
-                // 画面按比例居中，叠加框使用同一组坐标，避免 letterbox 偏移。
-                let image_bounds = ObjectFit::Contain.get_bounds(bounds, image.size(0));
-                log_detection_coordinates(bounds, image_bounds, detections.as_slice());
-                if let Err(error) = window.paint_image(
-                    bounds,
-                    image_bounds,
-                    Corners::default(),
-                    image.clone(),
-                    0,
-                    false,
-                ) {
-                    static PAINT_ERROR: Once = Once::new();
-                    PAINT_ERROR.call_once(|| {
-                        log::error!("failed to paint camera frame: {error:#}");
-                    });
-                }
-
-                // 标签放置需要避开所有检测框，先换算成绝对坐标。
-                let detection_quads: Vec<_> = detections
-                    .iter()
-                    .filter_map(|detection| {
-                        detection
-                            .quad
-                            .map(|quad| detection_label::quad_points(&quad, image_bounds))
-                    })
-                    .collect();
-
-                // 叠加框和文字只画在实际画面区域内，不越界到 letterbox。
-                let mask = ContentMask {
-                    bounds: image_bounds,
-                };
-                window.with_content_mask(Some(mask), |window| {
-                    for detection in detections.iter() {
-                        // 已解码用绿色；只检测到候选但没解出内容时用黄色警告。
-                        let color: Hsla = if detection.payload.is_some() {
-                            theme::success().into()
-                        } else {
-                            theme::warning().into()
-                        };
-                        let rect = detection_bounds(detection.rect, image_bounds);
-
-                        // 上游返回四角框时绘制旋转框；没有角点时退回轴对齐框。
-                        if let Some(quad) = detection.quad {
-                            let points =
-                                quad.points().map(|point| image_point(point, image_bounds));
-                            let mut path = PathBuilder::stroke(px(2.0));
-                            path.add_polygon(&points, true);
-                            if let Ok(path) = path.build() {
-                                window.paint_path(path, color);
-                            }
-                        } else {
-                            window.paint_quad(quad(
-                                rect,
-                                px(2.0),
-                                color.opacity(0.12),
-                                px(2.0),
-                                color,
-                                Default::default(),
-                            ));
-                        }
-
-                        // 识别内容贴着条码长边：优先放上方，空间不足时放下方。
-                        if let Some(payload) = detection.payload.as_deref() {
-                            detection_label::paint(
-                                window,
-                                cx,
-                                rect,
-                                detection.quad,
-                                image_bounds,
-                                &detection_quads,
-                                payload,
-                            );
-                        }
-                    }
-                });
-            },
-        )
-        .size_full()
-        .into_any_element()
+        super::camera_overlay::render_surface(self.image.clone(), self.detections.clone())
     }
 
     fn render_badges(&self) -> AnyElement {
@@ -505,12 +410,16 @@ impl CameraTile {
                 "等待第一帧画面…".to_string(),
                 None,
             ),
+            CameraStatus::Streaming(_) => (
+                "正在等待画面".to_string(),
+                "等待第一帧画面…".to_string(),
+                None,
+            ),
             CameraStatus::Error(issue) => (
                 issue.summary.clone(),
                 issue.detail.clone(),
                 issue.hint.clone(),
             ),
-            CameraStatus::Streaming(_) => (String::new(), String::new(), None),
         };
 
         let device = self.info.id.clone();
@@ -595,7 +504,6 @@ impl CameraTile {
                         FormatField::Resolution,
                         id,
                         &app,
-                        false,
                     ))
                     .child(dropdown(
                         format!("tile-fps-{id}"),
@@ -604,7 +512,6 @@ impl CameraTile {
                         FormatField::FrameRate,
                         id,
                         &app,
-                        false,
                     ))
                     .child(dropdown(
                         format!("tile-format-{id}"),
@@ -613,7 +520,6 @@ impl CameraTile {
                         FormatField::PixelFormat,
                         id,
                         &app,
-                        false,
                     ))
                     .child(settings_button(id, cx))
                     .into_any_element()
@@ -690,64 +596,9 @@ fn settings_button(device: &CameraId, cx: &mut Context<Cam4uApp>) -> Button {
     Button::new(format!("tile-settings-{device}"))
         .xsmall()
         .icon(IconName::Settings)
-        .accessibility_label("Camera settings")
-        .tooltip("Camera settings")
+        .accessibility_label("相机设置")
+        .tooltip("相机设置")
         .on_click(cx.listener(move |app, _, _, cx| {
             app.open_settings(&device, cx);
         }))
-}
-
-/// `CAM4U_DEBUG_DETECTIONS=1` 时，每秒打印一次 canvas/image 尺寸和映射后的屏幕坐标。
-fn log_detection_coordinates(
-    canvas: Bounds<Pixels>,
-    image: Bounds<Pixels>,
-    detections: &[Detection],
-) {
-    if !*DEBUG_DETECTIONS.get_or_init(|| crate::util::env_flag("CAM4U_DEBUG_DETECTIONS")) {
-        return;
-    }
-    let Ok(mut last) = LAST_DETECTION_LOG.lock() else {
-        return;
-    };
-    let now = Instant::now();
-    if last.is_some_and(|at| now.duration_since(at) < Duration::from_secs(1)) {
-        return;
-    }
-    *last = Some(now);
-
-    let entries: Vec<_> = detections
-        .iter()
-        .map(|detection| {
-            let points = detection
-                .quad
-                .map(|quad| quad.points().map(|point| image_point(point, image)));
-            (
-                detection.kind,
-                detection.payload.as_deref(),
-                detection.rect,
-                points,
-            )
-        })
-        .collect();
-    log::info!("overlay debug: canvas={canvas:?} image={image:?} detections={entries:?}");
-}
-
-fn image_point(point: NormalizedPoint, frame: Bounds<Pixels>) -> gpui_kit::Point<Pixels> {
-    gpui_kit::point(
-        frame.origin.x + frame.size.width * point.x,
-        frame.origin.y + frame.size.height * point.y,
-    )
-}
-
-fn detection_bounds(rect: NormalizedRect, frame: Bounds<Pixels>) -> Bounds<Pixels> {
-    let rect = rect.clamped();
-    let origin = image_point(NormalizedPoint::new(rect.x, rect.y), frame);
-    let end = image_point(
-        NormalizedPoint::new(rect.x + rect.width, rect.y + rect.height),
-        frame,
-    );
-    Bounds {
-        origin,
-        size: size(end.x - origin.x, end.y - origin.y),
-    }
 }

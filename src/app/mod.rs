@@ -2,13 +2,17 @@
 //!
 //! `Cam4uApp` 只负责把相机注册表、采集会话、指标和 UI 视图粘合起来；
 //! 具体的发现差量逻辑在 [`registry`]，录制/截图等动作在 `actions`，
-//! 布局计算和主次切换动画在 `camera_layout`，识别标签的旋转/底色绘制在
-//! `detection_label`。这样根视图不会继续膨胀成上帝对象。
+//! 布局计算和主次切换动画在 `camera_layout`，画面与检测框绘制在
+//! `camera_overlay`，识别标签的旋转/底色绘制在 `detection_label`，
+//! 数字控制项的滑动条状态在 `control_sliders`。这样根视图不会继续膨胀成
+//! 上帝对象。
 
 mod actions;
 mod camera_layout;
+mod camera_overlay;
 mod camera_settings;
 mod camera_tile;
+mod control_sliders;
 mod detection_label;
 mod format_select;
 mod notices;
@@ -21,37 +25,19 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
-use gpui_kit::AppContext;
 use gpui_kit::Context;
-use gpui_kit::Entity;
-use gpui_kit::component::slider::{SliderEvent, SliderState};
 
 use self::camera_tile::CameraTile;
+use self::control_sliders::ControlSliders;
 use self::registry::CameraRegistry;
 use crate::capture::{CameraSnapshot, CaptureSession, SessionReaper, list_cameras};
 use crate::domain::camera::{CameraId, CameraInfo, StreamFormat};
-use crate::domain::control::{ControlId, ControlKind, ControlValue};
+use crate::domain::control::{ControlId, ControlValue};
 use crate::domain::detection::{ScanFormat, ScanFormats};
 use crate::domain::error::{Issue, Severity};
-use crate::platform::MetricsPoint;
-use crate::platform::app_metrics;
-use crate::ui::metrics::{HISTORY_LEN, format_gpu};
+use crate::platform::{MetricsHistory, MetricsPoint, app_metrics};
+use crate::ui::metrics::format_gpu;
 use crate::util::{env_flag, format_bytes};
-
-/// 数字控制项使用的滑动条。
-pub(crate) struct ControlSlider {
-    pub(crate) entity: Entity<SliderState>,
-    /// 上一次同步时驱动报告的值域和当前值。
-    signature: SliderSignature,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct SliderSignature {
-    min: i64,
-    max: i64,
-    step: i64,
-    value: i64,
-}
 
 pub struct Cam4uApp {
     pub(crate) cameras: Vec<CameraTile>,
@@ -73,13 +59,13 @@ pub struct Cam4uApp {
     /// UI 渲染帧计数；后台采样线程据此计算应用 FPS。
     pub(crate) frames: Arc<AtomicU64>,
     /// 整个应用的历史汇总曲线；最后一个点即当前值。
-    pub(crate) summary_history: VecDeque<MetricsPoint>,
+    pub(crate) summary_history: MetricsHistory,
     /// 侧栏宽度按最长设备名计算；设备集合或 DPI 变化时失效。
     pub(crate) sidebar_width: Option<f32>,
     /// 计算侧栏宽度时的缩放比例。
     pub(crate) sidebar_scale: Option<f32>,
     /// 每个相机每个数字控制项的滑动条状态。
-    control_sliders: BTreeMap<(CameraId, ControlId), ControlSlider>,
+    control_sliders: ControlSliders,
     /// 启动检查、下载进度、更新对话框状态。
     pub(crate) update: update::UpdateModel,
     /// 等待在渲染时交给 GPUI Kit 通知系统的后台错误。
@@ -101,10 +87,10 @@ impl Cam4uApp {
             settings: None,
             scan_formats: ScanFormats::default(),
             frames: Arc::new(AtomicU64::new(0)),
-            summary_history: VecDeque::with_capacity(HISTORY_LEN),
+            summary_history: MetricsHistory::new(),
             sidebar_width: None,
             sidebar_scale: None,
-            control_sliders: BTreeMap::new(),
+            control_sliders: ControlSliders::default(),
             update: update::UpdateModel::default(),
             pending_notices: VecDeque::new(),
             enumeration_failed: false,
@@ -113,10 +99,8 @@ impl Cam4uApp {
         let infos = match list_cameras() {
             Ok(infos) => infos,
             Err(error) => {
-                let issue = error.issue();
-                issue.log_at(Severity::Warning);
                 app.enumeration_failed = true;
-                app.show_issue(issue);
+                app.report_issue_at(error.issue(), Severity::Warning);
                 Vec::new()
             }
         };
@@ -156,6 +140,16 @@ impl Cam4uApp {
     }
 
     fn start_camera(&mut self, info: CameraInfo, cx: &mut Context<Self>) {
+        // 重试/重新启用可能并发触发；已有会话或磁贴时不要覆盖，
+        // 否则会在这个线程上 Drop 旧会话并等待采集线程退出。
+        if self.sessions.contains_key(&info.id) || self.tile(&info.id).is_some() {
+            log::debug!(
+                "camera {}: start skipped; session or tile already exists",
+                info.id
+            );
+            return;
+        }
+
         match CaptureSession::start(info.clone(), self.scan_formats) {
             Ok((session, wake_rx)) => {
                 let mailbox = session.mailbox().clone();
@@ -195,120 +189,41 @@ impl Cam4uApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(issue) = snapshot.issue.take() {
+            // 采集线程已经记录过同一条日志，这里只负责交给 UI。
             self.show_issue(issue);
         }
 
-        let Some(index) = self.cameras.iter().position(|tile| &tile.info.id == id) else {
+        let Some(index) = self.tile_index(id) else {
             return;
         };
 
         let applied = self.cameras[index].apply(snapshot, cx);
         if let Some(issue) = applied.issue {
-            issue.log();
-            self.show_issue(issue);
+            self.report_issue(issue);
         }
         // 控制项只在 capabilities 真正更新时同步；逐帧比较会白跑一遍滑动条扫描。
         if applied.capabilities_changed {
-            self.sync_control_sliders(id, cx);
+            let capabilities = self.tile(id).and_then(CameraTile::capabilities).cloned();
+            self.control_sliders.sync(id, capabilities.as_deref(), cx);
         }
         cx.notify();
     }
 
-    /// 让每个数字控制项都有一个与当前 capabilities 对齐的滑动条。
-    ///
-    /// 滑动条在用户拖动时自己维护数值；这里只在驱动报告的值域/当前值变化时
-    /// 重建对应实体（例如 Reset、格式切换、或驱动自动改变值）。
-    fn sync_control_sliders(&mut self, device: &CameraId, cx: &mut Context<Self>) {
-        let controls: Vec<(ControlId, i64, i64, i64, i64)> = self
-            .cameras
-            .iter()
-            .find(|tile| &tile.info.id == device)
-            .and_then(CameraTile::capabilities)
-            .map(|capabilities| {
-                capabilities
-                    .controls
-                    .iter()
-                    .filter_map(|control| match control.kind {
-                        ControlKind::Integer {
-                            min,
-                            max,
-                            step,
-                            value,
-                        } => Some((control.id, min, max, step, value)),
-                        _ => None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+    pub(crate) fn tile(&self, device: &CameraId) -> Option<&CameraTile> {
+        self.cameras.iter().find(|tile| &tile.info.id == device)
+    }
 
-        let stale: Vec<_> = self
-            .control_sliders
-            .keys()
-            .filter(|(camera, control)| {
-                camera == device && !controls.iter().any(|(id, ..)| id == control)
-            })
-            .cloned()
-            .collect();
-        for key in stale {
-            self.control_sliders.remove(&key);
-        }
+    fn tile_index(&self, device: &CameraId) -> Option<usize> {
+        self.cameras.iter().position(|tile| &tile.info.id == device)
+    }
 
-        for (id, min, max, step, value) in controls {
-            if min >= max {
-                self.control_sliders.remove(&(device.clone(), id));
-                continue;
-            }
-
-            let key = (device.clone(), id);
-            let signature = SliderSignature {
-                min,
-                max,
-                step,
-                value,
-            };
-            if let Some(existing) = self.control_sliders.get_mut(&key) {
-                if existing.signature == signature {
-                    continue;
-                }
-                let limits_unchanged = existing.signature.min == min
-                    && existing.signature.max == max
-                    && existing.signature.step == step;
-                let slider_value = existing.entity.read(cx).value().end().round() as i64;
-                if limits_unchanged && slider_value == value {
-                    existing.signature = signature;
-                    continue;
-                }
-            }
-
-            let slider = cx.new(|_| {
-                SliderState::new()
-                    .min(min as f32)
-                    .max(max as f32)
-                    .step(step.max(1) as f32)
-                    .default_value(value as f32)
-            });
-            let control_device = device.clone();
-            let subscription = cx.subscribe(&slider, move |app, _, event: &SliderEvent, cx| {
-                let SliderEvent::Release(value) = event else {
-                    return;
-                };
-                let value = value.end().round() as i64;
-                app.set_camera_control(&control_device, id, ControlValue::Integer(value), cx);
-            });
-            subscription.detach();
-            self.control_sliders.insert(
-                key,
-                ControlSlider {
-                    entity: slider,
-                    signature,
-                },
-            );
-        }
+    fn tile_mut(&mut self, device: &CameraId) -> Option<&mut CameraTile> {
+        self.cameras.iter_mut().find(|tile| &tile.info.id == device)
     }
 
     /// 整个应用最近一次采样值。
     pub(crate) fn summary(&self) -> MetricsPoint {
-        self.summary_history.back().copied().unwrap_or_default()
+        self.summary_history.current()
     }
 
     /// 后台采样线程每秒推送一次；这里只把结果分摊到相机并更新曲线。
@@ -326,10 +241,7 @@ impl Cam4uApp {
             tile.sample_metrics(share);
         }
 
-        if self.summary_history.len() >= HISTORY_LEN {
-            self.summary_history.pop_front();
-        }
-        self.summary_history.push_back(summary);
+        self.summary_history.push(summary);
 
         if env_flag("CAM4U_PROFILE") {
             log::info!(
@@ -356,10 +268,9 @@ impl Cam4uApp {
             .remove(device)
             .map(|session| self.reaper.reap(session));
 
-        self.control_sliders
-            .retain(|(camera, _), _| camera != device);
+        self.control_sliders.remove_camera(device);
 
-        if let Some(index) = self.cameras.iter().position(|tile| &tile.info.id == device) {
+        if let Some(index) = self.tile_index(device) {
             let mut tile = self.cameras.remove(index);
             tile.release(cx);
         }
@@ -449,7 +360,7 @@ impl Cam4uApp {
             .filter(|info| {
                 self.registry.is_enabled(&info.id)
                     && !self.sessions.contains_key(&info.id)
-                    && !self.cameras.iter().any(|tile| tile.info.id == info.id)
+                    && self.tile(&info.id).is_none()
             })
             .cloned()
             .collect();
@@ -494,12 +405,26 @@ impl Cam4uApp {
         }
         self.scan_formats = formats;
 
-        for session in self.sessions.values() {
-            if let Err(error) = session.set_scan_formats(formats) {
-                // 采集线程已经退出时会返回错误；相机的“重试”会以新设置重建会话。
-                let issue = error.issue();
-                issue.log_at(Severity::Warning);
-            }
+        let failures: Vec<_> = self
+            .sessions
+            .values()
+            .filter_map(|session| session.set_scan_formats(formats).err())
+            .map(|error| error.issue())
+            .collect();
+        if !failures.is_empty() {
+            // 采集线程已经退出时会返回错误；相机的“重试”会以新设置重建会话。
+            // 聚合成一条，避免每次切换码制为每台失效相机各弹一条通知。
+            let detail = failures
+                .iter()
+                .map(Issue::log_text)
+                .collect::<Vec<_>>()
+                .join("; ");
+            let issue = Issue::warning(
+                format!("扫码设置未能同步到 {} 台相机", failures.len()),
+                detail,
+            )
+            .with_hint("这些相机可能已停止；请点击画面上的“重试”重新连接。");
+            self.report_issue_at(issue, Severity::Warning);
         }
         cx.notify();
     }
@@ -513,9 +438,7 @@ impl Cam4uApp {
         if let Some(session) = self.sessions.get(device)
             && let Err(error) = session.set_format(format)
         {
-            let issue = error.issue();
-            issue.log();
-            self.show_issue(issue);
+            self.report_issue(error.issue());
         }
         cx.notify();
     }
@@ -530,9 +453,7 @@ impl Cam4uApp {
         if let Some(session) = self.sessions.get(device)
             && let Err(error) = session.set_control(id, value)
         {
-            let issue = error.issue();
-            issue.log_at(Severity::Warning);
-            self.show_issue(issue);
+            self.report_issue_at(error.issue(), Severity::Warning);
         }
         cx.notify();
     }
@@ -541,16 +462,13 @@ impl Cam4uApp {
         if let Some(session) = self.sessions.get(device)
             && let Err(error) = session.reset_controls()
         {
-            let issue = error.issue();
-            issue.log_at(Severity::Warning);
-            self.show_issue(issue);
+            self.report_issue_at(error.issue(), Severity::Warning);
         }
         cx.notify();
     }
 
     pub(crate) fn settings_tile(&self) -> Option<&CameraTile> {
-        let device = self.settings.as_ref()?;
-        self.cameras.iter().find(|tile| &tile.info.id == device)
+        self.settings.as_ref().and_then(|device| self.tile(device))
     }
 
     /// 定时热插拔检查：设备集合或设备元信息变化时重建。
@@ -565,13 +483,15 @@ impl Cam4uApp {
             }
             Err(error) => {
                 let issue = error.issue();
-                log::warn!("{}; keeping current state", issue.log_text());
-                // 扫描每 2 秒一次；只在“正常 → 失败”时提示一次，避免重复弹窗。
-                if !self.enumeration_failed {
+                // 扫描每 2 秒一次；只在“正常 → 失败”时提示一次，后续降为 debug，
+                // 避免重复弹窗和周期性 warning 刷日志。
+                if self.enumeration_failed {
+                    log::debug!("{}; keeping current state", issue.log_text());
+                } else {
                     self.enumeration_failed = true;
-                    self.show_issue(issue);
+                    self.report_issue_at(issue, Severity::Warning);
+                    cx.notify();
                 }
-                cx.notify();
                 return;
             }
         };
@@ -626,7 +546,7 @@ impl Cam4uApp {
             let Some(info) = self.registry.discovered().get(id).cloned() else {
                 continue;
             };
-            if let Some(tile) = self.cameras.iter_mut().find(|tile| &tile.info.id == id) {
+            if let Some(tile) = self.tile_mut(id) {
                 tile.info = info;
             }
         }

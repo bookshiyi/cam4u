@@ -25,9 +25,9 @@ use super::session::FramePublisher;
 use crate::domain::camera::{CameraInfo, CameraStatus, PixelFormat, StreamInfo};
 use crate::domain::detection::ScanFormats;
 use crate::domain::error::{CaptureError, Issue};
-use crate::domain::frame::{Frame, swap_red_blue};
+use crate::domain::frame::Frame;
 use crate::domain::recording::RecordingState;
-use crate::platform::metrics::CameraMetrics;
+use crate::platform::CameraMetrics;
 use crate::util::{env_flag, format_bytes, panic_message};
 use crate::vision::VisionWorker;
 
@@ -396,7 +396,7 @@ fn capture_loop(
         // MJPEG 的 buffer 可能带尾部填充：只截断一次，解码和录像复用同一段数据。
         let mjpeg_payload =
             (frame_format == FrameFormat::MJPEG).then(|| decode::mjpeg_payload(buffer.buffer()));
-        let mut decoded = match frame_format {
+        let decoded = match frame_format {
             FrameFormat::MJPEG => {
                 decode::decode_mjpeg(mjpeg_payload.expect("MJPEG payload is present"))?
             }
@@ -420,14 +420,20 @@ fn capture_loop(
                 }
             }
         };
-        // 解码器输出 RGBA；`Frame` 与 GPUI `RenderImage` 统一使用 BGRA。
-        swap_red_blue(&mut decoded.pixels);
         let decode_elapsed = decode_started.elapsed();
+        // 解码器输出 RGBA；`Frame::from_rgba` 统一转换为 GPUI/录像使用的 BGRA。
+        let mut frame = Frame::from_rgba(
+            decoded.width,
+            decoded.height,
+            decoded.pixels,
+            fps_meter.tick(),
+        );
+        frame_count += 1;
 
         if let Some(active) = recorder.as_mut()
             && let Err(error) = active.push_frame(
                 mjpeg_payload.unwrap_or_else(|| buffer.buffer()),
-                &decoded.pixels,
+                &frame.pixels,
             )
         {
             report(
@@ -441,15 +447,6 @@ fn capture_loop(
             publisher.set_recording(RecordingState::Error);
             recorder = None;
         }
-
-        frame_count += 1;
-        let mut frame = Frame {
-            width: decoded.width,
-            height: decoded.height,
-            pixels: decoded.pixels,
-            capture_fps: fps_meter.tick(),
-            detections: Frame::empty_detections(),
-        };
 
         // 分析走独立线程，队列容量为 1；每帧都提交，工作线程忙时自然丢弃旧请求，
         // 保证尽量用最新画面识别，同时不拖慢取帧。

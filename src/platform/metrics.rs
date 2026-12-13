@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 #[cfg(target_os = "linux")]
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicI32;
 use std::time::{Duration, Instant};
@@ -204,8 +204,8 @@ fn clock_ticks_per_second() -> f32 {
         if ticks > 0 { ticks as f32 } else { 100.0 }
     }
 
-    static TICKS: OnceLock<f32> = OnceLock::new();
-    *TICKS.get_or_init(sysconf_ticks)
+    static TICKS: LazyLock<f32> = LazyLock::new(sysconf_ticks);
+    *TICKS
 }
 
 #[cfg(target_os = "linux")]
