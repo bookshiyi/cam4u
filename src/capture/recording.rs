@@ -16,6 +16,45 @@ use std::time::Instant;
 
 use crate::domain::recording::RecordingSummary;
 
+/// 保证 ffmpeg 子进程在 create 失败、写线程 panic 或提前返回时也被回收。
+struct ChildProcess(Option<Child>);
+
+impl ChildProcess {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn stdin(&mut self) -> io::Result<ChildStdin> {
+        self.0
+            .as_mut()
+            .and_then(|child| child.stdin.take())
+            .ok_or_else(|| io::Error::other("ffmpeg stdin is unavailable"))
+    }
+
+    fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        let child = self
+            .0
+            .as_mut()
+            .ok_or_else(|| io::Error::other("ffmpeg process is unavailable"))?;
+        let status = child.wait()?;
+        self.0 = None;
+        Ok(status)
+    }
+
+    fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildProcess {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
 /// 一个正在运行的 ffmpeg 录像进程。
 pub struct FfmpegRecorder {
     tx: Option<SyncSender<Vec<u8>>>,
@@ -54,11 +93,8 @@ impl FfmpegRecorder {
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
 
-        let mut child = command.spawn()?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| io::Error::other("ffmpeg stdin is unavailable"))?;
+        let mut child = ChildProcess::new(command.spawn()?);
+        let stdin = child.stdin()?;
 
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(4);
         let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(2);
@@ -164,7 +200,7 @@ impl FfmpegRecorder {
 
 fn write_frames(
     mut stdin: ChildStdin,
-    mut child: Child,
+    mut child: ChildProcess,
     rx: mpsc::Receiver<Vec<u8>>,
     free: mpsc::SyncSender<Vec<u8>>,
     error: Arc<Mutex<Option<String>>>,
@@ -175,6 +211,9 @@ fn write_frames(
             if let Ok(mut error) = error.lock() {
                 *error = Some(message);
             }
+            // ffmpeg 可能已经退出，也可能还在等待输入；统一回收子进程，
+            // 避免留下僵尸进程或让写线程卡住。
+            child.kill_and_wait();
             return Err(write_error);
         }
         // 写完后把缓冲还给采集线程；池已满或接收端销毁时直接丢弃。

@@ -7,7 +7,7 @@
 
 use zxingcpp::{BarcodeFormat, Binarizer, EanAddOnSymbol, ImageFormat, ImageView, PointI, read};
 
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use super::prepare::Prepared;
 use crate::domain::detection::{
@@ -17,8 +17,9 @@ use crate::domain::detection::{
 
 /// 调试开关只读取一次环境变量，避免每个检测结果都访问环境。
 fn debug_detections() -> bool {
-    static DEBUG: OnceLock<bool> = OnceLock::new();
-    *DEBUG.get_or_init(|| crate::util::env_flag("CAM4U_DEBUG_DETECTIONS"))
+    static DEBUG: LazyLock<bool> =
+        LazyLock::new(|| crate::util::env_flag("CAM4U_DEBUG_DETECTIONS"));
+    *DEBUG
 }
 
 /// 单帧最多返回的候选数。
@@ -213,7 +214,8 @@ fn scan(
                 normalize_point(position.bottom_left, width, height),
             );
             // 二维码直接使用上游四角，不再拟合成矩形，避免透视/旋转时框偏移。
-            let quad = if is_qr(barcode.format()) {
+            let is_qr = is_qr(barcode.format());
+            let quad = if is_qr {
                 NormalizedQuad {
                     top_left: corners.0,
                     top_right: corners.1,
@@ -223,7 +225,7 @@ fn scan(
             } else {
                 NormalizedQuad::from_corners(corners.0, corners.1, corners.2, corners.3)?
             };
-            let quad = if is_qr(barcode.format()) {
+            let quad = if is_qr {
                 quad
             } else {
                 super::refine::expand_to_barcode_height(prepared, quad).unwrap_or(quad)
@@ -259,7 +261,7 @@ fn scan(
                 );
             }
             let kind = if payload.is_some() {
-                if is_qr(barcode.format()) {
+                if is_qr {
                     DetectionKind::QrCode
                 } else {
                     DetectionKind::Barcode

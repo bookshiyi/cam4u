@@ -8,9 +8,7 @@ use nokhwa::utils::{
     ApiBackend, CameraControl, CameraFormat, CameraIndex, ControlValueDescription,
     ControlValueSetter, FrameFormat, KnownCameraControl, KnownCameraControlFlag, Resolution,
 };
-use nokhwa::{
-    Camera, pixel_format::RgbAFormat, utils::RequestedFormat, utils::RequestedFormatType,
-};
+use nokhwa::{Camera, utils::RequestedFormat, utils::RequestedFormatType};
 
 use crate::capture::capabilities::{normalize_formats, rank_formats};
 use crate::domain::camera::{CameraCapabilities, CameraId, CameraInfo, PixelFormat, StreamFormat};
@@ -156,84 +154,123 @@ fn is_capture_device(_camera: &CameraInfo) -> bool {
 /// `Exact`，这样旧版手搓 V4L2 能打开的相机也能打开。
 pub(super) fn open_camera(info: &CameraInfo) -> CaptureResult<(Camera, StreamFormat)> {
     let index = decode_backend_id(&info.backend_id)?;
-    let candidates = match supported_formats(&index) {
-        Ok(formats) => rank_formats(formats),
+    let mut camera = Camera::new(index.clone(), any_request()).map_err(|error| {
+        CaptureError::camera(info.name.clone(), format!("open camera: {error}"))
+    })?;
+
+    // 第一个候选复用枚举用的 Camera；如果打开失败，后续候选重新创建，
+    // 避免某些 UVC 驱动在失败的流上残留 “Device or resource busy” 状态。
+    let mut errors = Vec::new();
+    let (candidates, enumeration_failed) = match camera.compatible_camera_formats() {
+        Ok(formats) => (
+            rank_formats(formats.into_iter().map(from_camera_format)),
+            false,
+        ),
         Err(error) => {
             log::debug!("camera {}: format enumeration failed: {error}", info.name);
-            Vec::new()
+            errors.push(format!("format enumeration failed: {error}"));
+            (Vec::new(), true)
         }
     };
-
-    let mut errors = Vec::new();
+    // 枚举失败时设备状态可能已经异常，fallback 重新创建设备。
+    let mut camera = (!enumeration_failed).then_some(camera);
     for candidate in candidates.into_iter().take(24) {
         let requested = exact_request(to_camera_format(&candidate));
-
-        match Camera::new(index.clone(), requested) {
-            Ok(mut camera) => match camera.open_stream() {
-                Ok(()) => {
-                    let actual = from_camera_format(camera.camera_format());
-                    log::info!(
-                        "camera {}: opened {}x{} {} @ {} fps",
-                        info.name,
-                        actual.width,
-                        actual.height,
-                        actual.pixel_format,
-                        actual.frame_rate
-                    );
-                    return Ok((camera, actual));
+        let mut camera = match camera.take() {
+            Some(mut current) => match current.set_camera_requset(requested) {
+                Ok(_) => current,
+                Err(error) => {
+                    errors.push(format!("{candidate}: {error}"));
+                    continue;
                 }
-                Err(error) => errors.push(format!("{candidate}: open stream: {error}")),
             },
-            Err(error) => errors.push(format!("{candidate}: {error}")),
-        }
-    }
+            None => match Camera::new(index.clone(), requested) {
+                Ok(camera) => camera,
+                Err(error) => {
+                    errors.push(format!("{candidate}: {error}"));
+                    continue;
+                }
+            },
+        };
 
-    // 枚举失败或所有候选都失败时，退回最宽松的请求再试一次。
-    let requested = RequestedFormat::new::<RgbAFormat>(RequestedFormatType::None);
-    match Camera::new(index, requested) {
-        Ok(mut camera) => match camera.open_stream() {
+        match camera.open_stream() {
             Ok(()) => {
                 let actual = from_camera_format(camera.camera_format());
-                log::warn!(
-                    "camera {}: fell back to {}x{} {} @ {} fps",
+                log::info!(
+                    "camera {}: opened {}x{} {} @ {} fps",
                     info.name,
                     actual.width,
                     actual.height,
                     actual.pixel_format,
                     actual.frame_rate
                 );
-                Ok((camera, actual))
+                return Ok((camera, actual));
             }
-            Err(error) => Err(CaptureError::camera(
-                info.name.clone(),
-                format!("open camera stream after fallback: {error}"),
-            )),
-        },
-        Err(error) => {
-            let details = if errors.is_empty() {
-                error.to_string()
-            } else {
-                format!("{error}; tried: {}", errors.join("; "))
-            };
-            Err(CaptureError::camera(
-                info.name.clone(),
-                format!("no supported camera format: {details}"),
-            ))
+            Err(error) => {
+                errors.push(format!("{candidate}: open stream: {error}"));
+                // 失败后复位流状态；下一轮会重新打开设备。
+                let _ = camera.stop_stream();
+            }
         }
     }
-}
 
-fn supported_formats(index: &CameraIndex) -> CaptureResult<Vec<StreamFormat>> {
-    let mut camera = Camera::new(
-        index.clone(),
-        RequestedFormat::new::<RgbAFormat>(RequestedFormatType::None),
-    )
-    .map_err(|error| CaptureError::camera("unknown", format!("enumerate formats: {error}")))?;
-
-    let formats = camera
-        .compatible_camera_formats()
-        .map_err(|error| CaptureError::camera("unknown", format!("list formats: {error}")))?;
-    Ok(formats.into_iter().map(from_camera_format).collect())
+    // 枚举失败或所有候选都失败时，退回最宽松的请求再试一次。
+    // 注意不要让 fallback 再走 `set_camera_requset`：某些后端枚举格式失败，
+    // 但默认格式仍然可以出流；这里直接 open_stream。
+    const MAX_TRIED_ERRORS: usize = 5;
+    let describe_failure = |error: String| {
+        if errors.is_empty() {
+            return error;
+        }
+        let tried = errors
+            .iter()
+            .take(MAX_TRIED_ERRORS)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("; ");
+        if errors.len() <= MAX_TRIED_ERRORS {
+            format!("{error}; tried: {tried}")
+        } else {
+            format!(
+                "{error}; tried: {tried}; … ({} more)",
+                errors.len() - MAX_TRIED_ERRORS
+            )
+        }
+    };
+    let mut camera = match camera.take() {
+        Some(camera) => camera,
+        None => Camera::new(index, any_request()).map_err(|error| {
+            CaptureError::camera(
+                info.name.clone(),
+                format!(
+                    "no supported camera format: {}",
+                    describe_failure(error.to_string())
+                ),
+            )
+        })?,
+    };
+    let fallback_result = camera.open_stream();
+    match fallback_result {
+        Ok(()) => {
+            let actual = from_camera_format(camera.camera_format());
+            log::warn!(
+                "camera {}: fell back to {}x{} {} @ {} fps",
+                info.name,
+                actual.width,
+                actual.height,
+                actual.pixel_format,
+                actual.frame_rate
+            );
+            Ok((camera, actual))
+        }
+        Err(error) => Err(CaptureError::camera(
+            info.name.clone(),
+            format!(
+                "no supported camera format: {}",
+                describe_failure(error.to_string())
+            ),
+        )),
+    }
 }
 
 pub(super) fn to_camera_format(format: &StreamFormat) -> CameraFormat {
@@ -257,6 +294,11 @@ static DECODABLE_FORMATS: [FrameFormat; 6] = [
 /// 构造精确格式请求；打开相机和切换格式共用，避免两处各自拼装。
 pub(super) fn exact_request(format: CameraFormat) -> RequestedFormat<'static> {
     RequestedFormat::with_formats(RequestedFormatType::Exact(format), &DECODABLE_FORMATS)
+}
+
+/// 不限制具体格式，只允许能解码的格式；让驱动选择默认组合。
+fn any_request() -> RequestedFormat<'static> {
+    RequestedFormat::with_formats(RequestedFormatType::None, &DECODABLE_FORMATS)
 }
 
 pub(super) fn from_camera_format(format: CameraFormat) -> StreamFormat {

@@ -76,7 +76,10 @@ impl CameraInfo {
     }
 
     pub fn short_name(&self) -> &str {
-        self.name.split(':').next().unwrap_or(&self.name).trim()
+        self.name
+            .split_once(':')
+            .map_or(self.name.as_str(), |(name, _)| name)
+            .trim()
     }
 
     pub fn detail(&self) -> &str {
@@ -179,6 +182,13 @@ pub struct CameraCapabilities {
 }
 
 impl CameraCapabilities {
+    /// 指定分辨率下的全部格式组合。
+    fn formats_at(&self, width: u32, height: u32) -> impl Iterator<Item = &StreamFormat> {
+        self.formats
+            .iter()
+            .filter(move |format| format.width == width && format.height == height)
+    }
+
     /// 去重后的分辨率，按面积从小到大排列。
     pub fn resolutions(&self) -> Vec<(u32, u32)> {
         let mut values: Vec<(u64, u32, u32)> = self
@@ -203,9 +213,7 @@ impl CameraCapabilities {
     /// 指定分辨率下可用的像素格式。
     pub fn pixel_formats_for(&self, (width, height): (u32, u32)) -> Vec<PixelFormat> {
         let mut values: Vec<PixelFormat> = self
-            .formats
-            .iter()
-            .filter(|format| format.width == width && format.height == height)
+            .formats_at(width, height)
             .map(|format| format.pixel_format)
             .collect();
         values.sort();
@@ -220,13 +228,8 @@ impl CameraCapabilities {
         pixel_format: &PixelFormat,
     ) -> Vec<u32> {
         let mut values: Vec<u32> = self
-            .formats
-            .iter()
-            .filter(|format| {
-                format.width == width
-                    && format.height == height
-                    && &format.pixel_format == pixel_format
-            })
+            .formats_at(width, height)
+            .filter(|format| &format.pixel_format == pixel_format)
             .map(|format| format.frame_rate)
             .collect();
         values.sort_unstable_by(|left, right| right.cmp(left));
@@ -245,11 +248,7 @@ impl CameraCapabilities {
         preferred_pixel_format: &PixelFormat,
         preferred_frame_rate: u32,
     ) -> Option<StreamFormat> {
-        let at_resolution: Vec<&StreamFormat> = self
-            .formats
-            .iter()
-            .filter(|format| format.width == width && format.height == height)
-            .collect();
+        let at_resolution: Vec<&StreamFormat> = self.formats_at(width, height).collect();
         if at_resolution.is_empty() {
             return None;
         }

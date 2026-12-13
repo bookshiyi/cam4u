@@ -3,19 +3,12 @@
 //! 测试图片由 zint 生成：`zint -b 20 -d 'CAM4U-123456' ...`。
 
 use cam4u::domain::detection::{DetectionKind, ScanFormats};
-use cam4u::domain::frame::{Frame, swap_red_blue};
+use cam4u::domain::frame::Frame;
 use cam4u::vision::{analyze, analyze_with_formats};
 
-/// 测试图片是 RGBA；`Frame` 使用 BGRA，先交换通道再构造。
-fn frame_from_rgba(width: u32, height: u32, mut pixels: Vec<u8>) -> Frame {
-    swap_red_blue(&mut pixels);
-    Frame {
-        width,
-        height,
-        pixels,
-        capture_fps: 30.0,
-        detections: Default::default(),
-    }
+/// 测试图片是 RGBA；`Frame::from_rgba` 负责转换成 BGRA。
+fn frame_from_rgba(width: u32, height: u32, pixels: Vec<u8>) -> Frame {
+    Frame::from_rgba(width, height, pixels, 30.0)
 }
 
 #[test]

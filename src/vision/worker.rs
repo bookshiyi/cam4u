@@ -5,7 +5,6 @@
 
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -30,11 +29,18 @@ struct Job {
 /// 完全没看到码”的极端情况。按 30fps 估算约 2 秒一次。
 const DEEP_SCAN_INTERVAL: u64 = 60;
 
+/// 最近结果与代次放在同一把锁里，保证 `clear` 之后不会写回旧结果。
+struct Latest {
+    epoch: u64,
+    detections: Arc<Vec<Detection>>,
+}
+
 pub struct VisionWorker {
     job: Arc<Mutex<Option<Job>>>,
     wake: Option<SyncSender<()>>,
-    latest: Arc<Mutex<Arc<Vec<Detection>>>>,
-    epoch: Arc<AtomicU64>,
+    latest: Arc<Mutex<Latest>>,
+    /// 分析线程归还的 luma 缓冲；只复用于没有发生缩放的分辨率。
+    recycled: Arc<Mutex<Option<Vec<u8>>>>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -43,11 +49,14 @@ impl VisionWorker {
     pub fn new(label: impl Into<String>) -> io::Result<Self> {
         let (wake_tx, wake_rx) = mpsc::sync_channel::<()>(1);
         let job = Arc::new(Mutex::new(None::<Job>));
-        let latest = Arc::new(Mutex::new(Frame::empty_detections()));
-        let epoch = Arc::new(AtomicU64::new(0));
+        let latest = Arc::new(Mutex::new(Latest {
+            epoch: 0,
+            detections: Frame::empty_detections(),
+        }));
+        let recycled = Arc::new(Mutex::new(None::<Vec<u8>>));
         let thread_job = Arc::clone(&job);
         let thread_latest = Arc::clone(&latest);
-        let thread_epoch = Arc::clone(&epoch);
+        let thread_recycled = Arc::clone(&recycled);
         let label = label.into();
 
         let thread_label = label.clone();
@@ -62,7 +71,11 @@ impl VisionWorker {
                 let mut panics = 0u64;
 
                 while wake_rx.recv().is_ok() {
-                    let Some(job) = thread_job
+                    let Some(Job {
+                        prepared,
+                        formats,
+                        epoch,
+                    }) = thread_job
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .take()
@@ -73,7 +86,7 @@ impl VisionWorker {
                     let exhaustive = sequence.is_multiple_of(DEEP_SCAN_INTERVAL);
                     sequence = sequence.wrapping_add(1);
                     let detections = match catch_unwind(AssertUnwindSafe(|| {
-                        super::analyze_prepared(&job.prepared, job.formats, exhaustive)
+                        super::analyze_prepared(&prepared, formats, exhaustive)
                     })) {
                         Ok(detections) => detections,
                         Err(payload) => {
@@ -89,6 +102,12 @@ impl VisionWorker {
                             Vec::new()
                         }
                     };
+
+                    if prepared.is_reusable() {
+                        *thread_recycled
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = Some(prepared.into_luma());
+                    }
 
                     if profile {
                         analyses += 1;
@@ -106,13 +125,13 @@ impl VisionWorker {
                     }
 
                     // 期间如果切换了码制（clear 提升代次），丢弃旧选择的结果。
-                    if thread_epoch.load(Ordering::Relaxed) == job.epoch {
-                        *thread_latest.lock().unwrap_or_else(PoisonError::into_inner) =
-                            if detections.is_empty() {
-                                Frame::empty_detections()
-                            } else {
-                                Arc::new(detections)
-                            };
+                    let mut latest = thread_latest.lock().unwrap_or_else(PoisonError::into_inner);
+                    if latest.epoch == epoch {
+                        latest.detections = if detections.is_empty() {
+                            Frame::empty_detections()
+                        } else {
+                            Arc::new(detections)
+                        };
                     }
                 }
             })?;
@@ -121,7 +140,7 @@ impl VisionWorker {
             job,
             wake: Some(wake_tx),
             latest,
-            epoch,
+            recycled,
             join: Some(join),
         })
     }
@@ -138,10 +157,22 @@ impl VisionWorker {
             self.clear();
             return;
         }
-        let Some(prepared) = Prepared::from_frame(frame) else {
+        let recycled = self
+            .recycled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some(prepared) = Prepared::from_frame_with(frame, recycled) else {
+            // 当前帧无法准备分析（例如像素长度异常）时清掉旧结果，
+            // 避免上一帧的框继续套在新画面上。
+            self.clear();
             return;
         };
-        let epoch = self.epoch.load(Ordering::Relaxed);
+        let epoch = self
+            .latest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .epoch;
         *self.job.lock().unwrap_or_else(PoisonError::into_inner) = Some(Job {
             prepared,
             formats,
@@ -152,9 +183,10 @@ impl VisionWorker {
 
     /// 清空待分析任务和最近结果；切换扫码类型时立即生效。
     pub fn clear(&self) {
-        self.epoch.fetch_add(1, Ordering::Relaxed);
+        let mut latest = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
+        latest.epoch = latest.epoch.wrapping_add(1);
+        latest.detections = Frame::empty_detections();
         *self.job.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        *self.latest.lock().unwrap_or_else(PoisonError::into_inner) = Frame::empty_detections();
     }
 
     /// 最近一次分析结果。坐标已归一化，可直接用于当前帧。
@@ -162,6 +194,7 @@ impl VisionWorker {
         self.latest
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .detections
             .clone()
     }
 }
@@ -179,7 +212,6 @@ impl Drop for VisionWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::frame::swap_red_blue;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -188,15 +220,7 @@ mod tests {
             .expect("barcode fixture")
             .to_rgba8();
         let (width, height) = image.dimensions();
-        let mut pixels = image.into_raw();
-        swap_red_blue(&mut pixels);
-        let frame = Frame {
-            width,
-            height,
-            pixels,
-            capture_fps: 30.0,
-            detections: Default::default(),
-        };
+        let frame = Frame::from_rgba(width, height, image.into_raw(), 30.0);
 
         let worker = VisionWorker::new("test").expect("vision worker thread");
         worker.submit(&frame, ScanFormats::ALL);

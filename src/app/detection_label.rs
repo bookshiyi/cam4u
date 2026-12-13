@@ -3,12 +3,14 @@
 //! 标签沿条码的读取方向（四角框的本地宽度边）旋转，优先放在框外上方，
 //! 空间不足时换到另一侧；旋转后的包围盒会夹在预览画面内。
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI};
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
 use gpui_kit::{
-    App, Bounds, IndentAdjustment, LineFragment, PathBuilder, Pixels, Radians, SharedString,
-    TextAlign, TextRun, TransformationMatrix, Window, font as text_font, point, px,
+    App, Bounds, Font, IndentAdjustment, LineFragment, PathBuilder, Pixels, Radians, ShapedLine,
+    SharedString, TextAlign, TextRun, TransformationMatrix, Window, font as text_font, point, px,
 };
 
 use crate::domain::detection::NormalizedQuad;
@@ -20,6 +22,151 @@ struct LabelPlacement {
     center: gpui_kit::Point<Pixels>,
     /// 与条码长边（读取方向）一致的角度，弧度。
     angle: f32,
+}
+
+const MAX_LABEL_LINES: usize = 6;
+/// 避免不同条码文本/画面宽度的组合无限增长。
+const MAX_CACHED_LAYOUTS: usize = 128;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct LabelKey {
+    text: String,
+    /// 使用原始 f32 位模式，保证 key 相同则排版输入完全相同。
+    wrap_width_bits: u32,
+    font_size_bits: u32,
+    color: [u32; 4],
+    scale: u32,
+    /// 字体真正解析后的 id；字体回退/主题解析完成后缓存自动失效。
+    font_id: usize,
+}
+
+struct LabelLayout {
+    lines: Vec<ShapedLine>,
+    text_width: Pixels,
+    line_height: Pixels,
+}
+
+struct LabelStyle {
+    font: Font,
+    font_size: Pixels,
+    text_color: gpui_kit::Hsla,
+}
+
+thread_local! {
+    // 当前没有运行期 add_fonts/主题切换；若未来支持，需要在这些入口清空缓存。
+    static LABEL_CACHE: RefCell<HashMap<LabelKey, Arc<LabelLayout>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// 按文本、可用宽度、字号、颜色、DPI 和解析后的字体缓存换行 + 字形整形结果。
+fn label_layout(
+    window: &mut Window,
+    cx: &mut App,
+    text: &str,
+    wrap_width: Pixels,
+    style: &LabelStyle,
+    scale: u32,
+) -> Arc<LabelLayout> {
+    let key = LabelKey {
+        text: text.to_string(),
+        wrap_width_bits: wrap_width.as_f32().to_bits(),
+        font_size_bits: style.font_size.as_f32().to_bits(),
+        color: [
+            style.text_color.h.to_bits(),
+            style.text_color.s.to_bits(),
+            style.text_color.l.to_bits(),
+            style.text_color.a.to_bits(),
+        ],
+        scale,
+        font_id: window.text_system().resolve_font(&style.font).0,
+    };
+    if let Some(layout) = LABEL_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return layout;
+    }
+
+    let layout = Arc::new(build_label_layout(window, cx, text, wrap_width, style));
+    LABEL_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= MAX_CACHED_LAYOUTS {
+            cache.clear();
+        }
+        cache.insert(key, Arc::clone(&layout));
+    });
+    layout
+}
+
+fn build_label_layout(
+    window: &mut Window,
+    cx: &mut App,
+    text: &str,
+    wrap_width: Pixels,
+    style: &LabelStyle,
+) -> LabelLayout {
+    let lines = {
+        let mut wrapper = cx
+            .text_system()
+            .line_wrapper(style.font.clone(), style.font_size);
+        let fragments = [LineFragment::text(text)];
+        let mut lines = Vec::new();
+        let mut start = 0;
+        for boundary in wrapper.wrap_line(&fragments, wrap_width, IndentAdjustment::NoIndent) {
+            let end = boundary.ix.min(text.len());
+            if end > start {
+                let line = text[start..end].trim_end();
+                if !line.is_empty() {
+                    lines.push(line.to_string());
+                }
+                start = end;
+            }
+        }
+        if start < text.len() {
+            let line = text[start..].trim_end();
+            if !line.is_empty() {
+                lines.push(line.to_string());
+            }
+        }
+        if lines.is_empty() {
+            lines.push(text.to_string());
+        }
+        if lines.len() > MAX_LABEL_LINES {
+            lines.truncate(MAX_LABEL_LINES);
+            if let Some(last) = lines.last_mut() {
+                last.push('…');
+            }
+        }
+        lines
+    };
+
+    let lines: Vec<_> = lines
+        .iter()
+        .map(|line| {
+            let text = SharedString::from(line.as_str());
+            window.text_system().shape_line(
+                text.clone(),
+                style.font_size,
+                &[TextRun {
+                    len: text.len(),
+                    font: style.font.clone(),
+                    color: style.text_color,
+                    ..TextRun::default()
+                }],
+                None,
+            )
+        })
+        .collect();
+    let line_height = lines
+        .first()
+        .map_or(px(0.0), |line| line.ascent + line.descent);
+    let text_width = lines
+        .iter()
+        .map(|line| line.width())
+        .fold(px(0.0), |max, width| max.max(width));
+
+    LabelLayout {
+        lines,
+        text_width,
+        line_height,
+    }
 }
 
 /// 在条码绿框的长边上方或下方绘制识别内容。
@@ -35,11 +182,13 @@ pub(super) fn paint(
     other_quads: &[[(f32, f32); 4]],
     payload: &str,
 ) {
-    let font_size = px(12.0);
     let padding = px(4.0);
     let gap = px(4.0);
-    let font = text_font(".SystemUIFont");
-    let text_color: gpui_kit::Hsla = theme::text().into();
+    let style = LabelStyle {
+        font: text_font(".SystemUIFont"),
+        font_size: px(12.0),
+        text_color: theme::text().into(),
+    };
 
     // 只在文字会超出当前画面可用宽度时换行；短文本保持单行、贴着绿框。
     // 标签会随条码旋转，所以同时考虑角度投影后的横/纵可用空间。
@@ -49,7 +198,7 @@ pub(super) fn paint(
     let frame_width = frame.size.width.as_f32();
     let frame_height = frame.size.height.as_f32();
     let margin = 8.0;
-    let estimated_label_height = font_size.as_f32() * 2.0 + padding.as_f32() * 2.0;
+    let estimated_label_height = style.font_size.as_f32() * 2.0 + padding.as_f32() * 2.0;
     let available_width = if abs_cos > 1e-3 {
         ((frame_width - margin * 2.0) - estimated_label_height * abs_sin) / abs_cos
     } else {
@@ -62,75 +211,18 @@ pub(super) fn paint(
     };
     let max_content_width = available_width
         .min(available_height)
-        .max(font_size.as_f32() * 2.0);
+        .max(style.font_size.as_f32() * 2.0);
     let wrap_width = px(max_content_width);
     let sanitized = payload.replace(['\n', '\r'], " ");
     if sanitized.trim().is_empty() {
         return;
     }
 
-    let lines = {
-        let mut wrapper = cx.text_system().line_wrapper(font.clone(), font_size);
-        let fragments = [LineFragment::text(&sanitized)];
-        let mut lines = Vec::new();
-        let mut start = 0;
-        for boundary in wrapper.wrap_line(&fragments, wrap_width, IndentAdjustment::NoIndent) {
-            let end = boundary.ix.min(sanitized.len());
-            if end > start {
-                let line = sanitized[start..end].trim_end();
-                if !line.is_empty() {
-                    lines.push(line.to_string());
-                }
-                start = end;
-            }
-        }
-        if start < sanitized.len() {
-            let line = sanitized[start..].trim_end();
-            if !line.is_empty() {
-                lines.push(line.to_string());
-            }
-        }
-        if lines.is_empty() {
-            lines.push(sanitized);
-        }
-        const MAX_LABEL_LINES: usize = 6;
-        if lines.len() > MAX_LABEL_LINES {
-            lines.truncate(MAX_LABEL_LINES);
-            if let Some(last) = lines.last_mut() {
-                last.push('…');
-            }
-        }
-        lines
-    };
-
-    let shaped: Vec<_> = lines
-        .iter()
-        .map(|line| {
-            let text = SharedString::from(line.as_str());
-            window.text_system().shape_line(
-                text.clone(),
-                font_size,
-                &[TextRun {
-                    len: text.len(),
-                    font: font.clone(),
-                    color: text_color,
-                    ..TextRun::default()
-                }],
-                None,
-            )
-        })
-        .collect();
-    let Some(first_line) = shaped.first() else {
-        return;
-    };
-
-    let line_height = first_line.ascent + first_line.descent;
-    let text_width = shaped
-        .iter()
-        .map(|line| line.width())
-        .fold(px(0.0), |max, width| max.max(width));
-    let label_width = text_width + padding * 2.0;
-    let label_height = line_height * shaped.len() as f32 + padding * 2.0;
+    let scale = (window.scale_factor() * 100.0).round() as u32;
+    let layout = label_layout(window, cx, &sanitized, wrap_width, &style, scale);
+    let line_height = layout.line_height;
+    let label_width = layout.text_width + padding * 2.0;
+    let label_height = line_height * layout.lines.len() as f32 + padding * 2.0;
 
     let Some(placement) = (match quad {
         Some(quad) => {
@@ -156,7 +248,7 @@ pub(super) fn paint(
         placement.center.y - label_height / 2.0,
     );
     let transformation = rotation_about(placement.center, placement.angle, window.scale_factor());
-    for (index, line) in shaped.iter().enumerate() {
+    for (index, line) in layout.lines.iter().enumerate() {
         let origin = point(
             top_left.x,
             top_left.y + padding + line_height * index as f32,
