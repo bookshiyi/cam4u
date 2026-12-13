@@ -9,6 +9,7 @@ mod camera_layout;
 pub mod camera_settings;
 pub mod camera_tile;
 mod format_select;
+mod notices;
 pub mod registry;
 mod update;
 mod view;
@@ -26,6 +27,7 @@ use self::registry::CameraRegistry;
 use crate::capture::{CameraSnapshot, CaptureSession, SessionReaper, list_cameras};
 use crate::domain::camera::{CameraId, CameraInfo, StreamFormat};
 use crate::domain::control::{ControlId, ControlKind, ControlValue};
+use crate::domain::error::Issue;
 use crate::platform::app_metrics::AppMetrics;
 use crate::ui::metrics::MetricsPoint;
 
@@ -72,6 +74,10 @@ pub struct Cam4uApp {
     control_sliders: BTreeMap<(CameraId, ControlId), ControlSlider>,
     /// 启动检查、下载进度、更新对话框状态。
     pub(crate) update: update::UpdateModel,
+    /// 等待在渲染时交给 GPUI Kit 通知系统的后台错误。
+    pub(crate) pending_notices: VecDeque<Issue>,
+    /// 上一次设备枚举是否失败；只在状态变化时提示，避免每 2 秒重复弹出。
+    enumeration_failed: bool,
 }
 
 impl Cam4uApp {
@@ -90,19 +96,21 @@ impl Cam4uApp {
             summary_history: VecDeque::with_capacity(SUMMARY_HISTORY_LEN),
             control_sliders: BTreeMap::new(),
             update: update::UpdateModel::default(),
+            pending_notices: VecDeque::new(),
+            enumeration_failed: false,
         };
 
-        app.apply_scan(
-            match list_cameras() {
-                Ok(infos) => infos,
-                Err(error) => {
-                    log::warn!("camera enumeration failed: {error}");
-                    Vec::new()
-                }
-            },
-            true,
-            cx,
-        );
+        let infos = match list_cameras() {
+            Ok(infos) => infos,
+            Err(error) => {
+                let issue = error.issue();
+                log::warn!("{}", issue.log_text());
+                app.enumeration_failed = true;
+                app.show_issue(issue);
+                Vec::new()
+            }
+        };
+        app.apply_scan(infos, true, cx);
 
         // 定时检查热插拔/异常相机；只有设备集合或状态变化时才重建。
         cx.spawn(async move |this, cx| {
@@ -157,19 +165,32 @@ impl Cam4uApp {
                 .detach();
             }
             Err(error) => {
-                log::error!("failed to start capture thread for {}: {error}", info.id);
-                self.cameras
-                    .push(CameraTile::failed(info, error.to_string()));
+                let issue = error.issue();
+                log::error!("{}", issue.log_text());
+                self.show_issue(issue.clone());
+                self.cameras.push(CameraTile::failed(info, issue));
             }
         }
     }
 
-    fn apply_snapshot(&mut self, id: &CameraId, snapshot: CameraSnapshot, cx: &mut Context<Self>) {
+    fn apply_snapshot(
+        &mut self,
+        id: &CameraId,
+        mut snapshot: CameraSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(issue) = snapshot.issue.take() {
+            self.show_issue(issue);
+        }
+
         let Some(tile) = self.cameras.iter_mut().find(|tile| &tile.info.id == id) else {
             return;
         };
 
-        tile.apply(snapshot, cx);
+        if let Some(issue) = tile.apply(snapshot, cx) {
+            log::warn!("{}", issue.log_text());
+            self.show_issue(issue);
+        }
         self.sync_control_sliders(id, cx);
         cx.notify();
     }
@@ -440,8 +461,12 @@ impl Cam4uApp {
         format: StreamFormat,
         cx: &mut Context<Self>,
     ) {
-        if let Some(session) = self.sessions.get(device) {
-            session.set_format(format);
+        if let Some(session) = self.sessions.get(device)
+            && let Err(error) = session.set_format(format.clone())
+        {
+            let issue = error.issue();
+            log::error!("{}", issue.log_text());
+            self.show_issue(issue);
         }
         cx.notify();
     }
@@ -453,15 +478,23 @@ impl Cam4uApp {
         value: ControlValue,
         cx: &mut Context<Self>,
     ) {
-        if let Some(session) = self.sessions.get(device) {
-            session.set_control(id, value);
+        if let Some(session) = self.sessions.get(device)
+            && let Err(error) = session.set_control(id, value)
+        {
+            let issue = error.issue();
+            log::warn!("{}", issue.log_text());
+            self.show_issue(issue);
         }
         cx.notify();
     }
 
     pub(crate) fn reset_camera_controls(&mut self, device: &CameraId, cx: &mut Context<Self>) {
-        if let Some(session) = self.sessions.get(device) {
-            session.reset_controls();
+        if let Some(session) = self.sessions.get(device)
+            && let Err(error) = session.reset_controls()
+        {
+            let issue = error.issue();
+            log::warn!("{}", issue.log_text());
+            self.show_issue(issue);
         }
         cx.notify();
     }
@@ -477,9 +510,19 @@ impl Cam4uApp {
     /// 相机真正掉线后采集线程会进入 Error，下一轮扫描再清理。
     fn auto_refresh(&mut self, cx: &mut Context<Self>) {
         let infos = match list_cameras() {
-            Ok(infos) => infos,
+            Ok(infos) => {
+                self.enumeration_failed = false;
+                infos
+            }
             Err(error) => {
-                log::warn!("camera enumeration failed; keeping current state: {error}");
+                let issue = error.issue();
+                log::warn!("{}; keeping current state", issue.log_text());
+                // 扫描每 2 秒一次；只在“正常 → 失败”时提示一次，避免重复弹窗。
+                if !self.enumeration_failed {
+                    self.enumeration_failed = true;
+                    self.show_issue(issue);
+                }
+                cx.notify();
                 return;
             }
         };

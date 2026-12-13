@@ -56,7 +56,10 @@ macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app
 - `gpui-fps` HUD 固定在整个窗口右上角，始终显示；HUD 自身支持展开/最小化，不再提供单独的显示/隐藏按钮
 - 设备自动检测：每 2 秒检查插拔；左侧栏上方的相机列表复选框选择启用哪些相机，未启用的相机不采集、不显示
 - 左侧栏：上方相机列表、中间截图/录像/Grid 操作、下方 Application 资源图表
-- 单相机异常可在磁贴内 `Retry`，禁用其他相机释放带宽后会自动重试失败相机
+- 单相机异常可在磁贴内点击“重试”，禁用其他相机释放带宽后会自动重试失败相机
+- 统一的错误处理：采集、录像、截图、格式切换、相机控制和更新错误都会生成同一条 `Issue`
+  （摘要 + 技术原因 + 处理建议），界面和日志使用同一份文案；致命相机错误显示在磁贴内，
+  非致命错误交给 GPUI Kit 通知，逐帧渲染错误会限流，避免刷屏
 - 通过信息条上的设置按钮打开右侧设置面板，调节 nokhwa 提供的相机控制（亮度、对比度、曝光等）；数字项使用滑动条，开关项使用 Switch
   - 设置面板的 `Reset` 按钮会把相机控制恢复为驱动报告的默认值（不影响分辨率/格式/FPS）
   - 预览页信息条的分辨率 / 格式 / FPS 下拉框共享相机真实 capabilities；切换分辨率/格式时自动选择合法 FPS，不会产生相机不支持的组合
@@ -194,14 +197,14 @@ macOS 首次运行请先把 `cam4u.app` 放进 `/Applications` 等可写目录�
 ```
 src/
 ├── lib.rs                  # 库入口：模块分层 + 全局 allocator
-├── main.rs                 # 应用入口：gpui-kit 初始化、主题、窗口
+├── main.rs                 # 应用入口：gpui-kit 初始化、主题、窗口、panic 日志
 ├── domain/                 # 纯领域模型，不依赖 nokhwa / GPUI / ffmpeg
 │   ├── camera.rs           # CameraId / CameraInfo / StreamFormat / CameraStatus
 │   ├── control.rs          # ControlId / ControlValue / ControlInfo
 │   ├── detection.rs        # Detection / NormalizedRect / NormalizedQuad
 │   ├── frame.rs            # Frame 与 BGRA 校验
 │   ├── recording.rs        # 录像状态与统计
-│   └── error.rs            # CaptureError
+│   └── error.rs            # CaptureError / Issue（统一摘要、细节、建议）
 ├── capture/                # 采集适配器：nokhwa / ffmpeg / 平台设备
 │   ├── nokhwa.rs           # 枚举、格式协商/打开、后端类型转换
 │   ├── pipeline.rs         # 采集线程主循环 + vision worker 提交
@@ -226,6 +229,7 @@ src/
 │   ├── camera_tile.rs      # 相机磁贴、图像绘制、ROI/识别文字
 │   ├── format_select.rs    # 预览页格式下拉框 + 约束逻辑
 │   ├── camera_settings.rs  # 相机控制面板（滑动条 / Switch / Reset）
+│   ├── notices.rs          # 后台错误 → GPUI Kit 通知（复用上游 toast）
 │   └── update.rs           # 更新状态、左下角入口、详情对话框
 ├── ui/                     # 可复用展示组件，不反向依赖 app
 │   ├── metrics.rs          # 指标卡片、图表格式化

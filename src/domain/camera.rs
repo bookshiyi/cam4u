@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::domain::control::ControlInfo;
+use crate::domain::error::Issue;
 
 /// 应用内部稳定的相机标识。
 ///
@@ -313,7 +314,8 @@ impl CameraCapabilities {
 pub enum CameraStatus {
     Connecting,
     Streaming(StreamInfo),
-    Error(String),
+    /// 致命错误：采集线程已停止，需要重试才能恢复。
+    Error(Issue),
 }
 
 impl CameraStatus {
@@ -387,7 +389,7 @@ mod tests {
             })
             .is_live()
         );
-        assert!(CameraStatus::Error("boom".to_string()).is_error());
+        assert!(CameraStatus::Error(Issue::error("camera unavailable", "boom")).is_error());
     }
 }
 

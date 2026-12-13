@@ -50,8 +50,11 @@ pub struct AppMetrics {
 impl AppMetrics {
     pub fn new() -> Self {
         let pid = Pid::from_u32(std::process::id());
+        let system = System::new().map_err(|error| {
+            log::warn!("app metrics: failed to initialize system sampler: {error}");
+        });
         let mut metrics = Self {
-            system: System::new().ok(),
+            system: system.ok(),
             pid,
             tree: Vec::new(),
             frames: 0,

@@ -48,6 +48,32 @@ fn describe_error(error: &self_update::Error) -> String {
             "无法写入安装目录 {}。请把 cam4u 放到用户可写目录，或手动下载新版本。",
             path.display()
         ),
+        self_update::Error::NotFound { url, .. } => {
+            format!("更新服务器返回 404（{url}）。请稍后重试，或打开 Release 页面手动下载。")
+        }
+        self_update::Error::Unauthorized { status, url, .. } => {
+            format!("更新服务器拒绝了请求（HTTP {status}，{url}）。请检查网络或代理设置。")
+        }
+        self_update::Error::RateLimited { .. } => {
+            "更新检查被服务器限流。请稍后再试。".to_string()
+        }
+        self_update::Error::HttpStatus { status, url, .. } => {
+            format!("更新服务器返回 HTTP {status}（{url}）。请稍后重试。")
+        }
+        self_update::Error::NoReleaseFound { target, .. } => match target {
+            Some(target) => format!(
+                "没有找到适用于 {target} 的发布包。请打开 Release 页面手动下载。"
+            ),
+            None => "没有找到可用的发布包。请打开 Release 页面手动下载。".to_string(),
+        },
+        self_update::Error::Io(error) => {
+            let mut message = format!("更新文件读写失败：{error}");
+            if let Some(hint) = crate::domain::error::io_hint(error.kind()) {
+                message.push(' ');
+                message.push_str(hint);
+            }
+            message
+        }
         _ => error.to_string(),
     }
 }

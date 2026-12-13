@@ -2,8 +2,82 @@
 //!
 //! 采集适配器负责把第三方错误（nokhwa、ffmpeg、io）转换成这里的类型；
 //! 应用层只需要处理稳定的领域错误。
+//!
+//! 界面和日志共用 [`Issue`]：同一条错误只描述一次，UI 用 `summary` /
+//! `detail` / `hint` 展示，日志使用 [`Issue::log_text`] 输出同样的内容，
+//! 避免“日志里一个说法、界面上另一个说法”。
 
 use std::io;
+
+/// 诊断 / 通知级别。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    Info,
+    Warning,
+    Error,
+}
+
+/// 一条统一的诊断信息。
+///
+/// - `summary`：面向用户的短句，说明发生了什么；
+/// - `detail`：第三方库或系统返回的技术原因；
+/// - `hint`：用户可以尝试的处理方式（可选）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Issue {
+    pub severity: Severity,
+    pub summary: String,
+    pub detail: String,
+    pub hint: Option<String>,
+}
+
+impl Issue {
+    pub fn new(severity: Severity, summary: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            severity,
+            summary: summary.into(),
+            detail: detail.into(),
+            hint: None,
+        }
+    }
+
+    pub fn error(summary: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self::new(Severity::Error, summary, detail)
+    }
+
+    pub fn warning(summary: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self::new(Severity::Warning, summary, detail)
+    }
+
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    /// 日志与 UI 共用的完整描述。
+    pub fn log_text(&self) -> String {
+        if self.detail.is_empty() {
+            self.summary.clone()
+        } else {
+            format!("{}：{}", self.summary, self.detail)
+        }
+    }
+}
+
+/// 把常见的系统 IO 错误翻译成可执行建议。
+pub fn io_hint(kind: io::ErrorKind) -> Option<&'static str> {
+    match kind {
+        io::ErrorKind::PermissionDenied => Some("请检查当前用户是否有该设备或目录的访问权限。"),
+        io::ErrorKind::NotFound => Some("请检查设备是否已连接，或确认命令/目录是否存在。"),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
+            Some("磁盘空间不足，请清理空间后重试。")
+        }
+        io::ErrorKind::ReadOnlyFilesystem => Some("目标目录是只读的，请换到可写目录后重试。"),
+        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionAborted => {
+            Some("后台进程或设备连接已中断，请重试。")
+        }
+        _ => None,
+    }
+}
 
 /// 采集层可能返回的错误。
 #[derive(Debug, thiserror::Error)]
@@ -25,6 +99,61 @@ impl CaptureError {
             message: message.into(),
         }
     }
+
+    /// 转换成界面/日志共用的诊断信息。
+    pub fn issue(&self) -> Issue {
+        match self {
+            Self::Enumerate(message) => Issue::error("无法枚举相机设备", message.clone())
+                .with_hint("请确认相机已连接，并检查系统相机权限或驱动是否正常。"),
+            Self::Camera { camera, message } => {
+                Issue::error(format!("相机 {camera} 操作失败"), message.clone())
+            }
+            Self::Spawn(error) => {
+                let mut issue = Issue::error("无法启动相机采集线程", error.to_string());
+                if let Some(hint) = io_hint(error.kind()) {
+                    issue = issue.with_hint(hint);
+                }
+                issue
+            }
+        }
+    }
 }
 
 pub type CaptureResult<T> = Result<T, CaptureError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue_log_text_includes_summary_and_detail() {
+        let issue = Issue::error("相机不可用", "device busy");
+        assert_eq!(issue.log_text(), "相机不可用：device busy");
+        assert_eq!(issue.severity, Severity::Error);
+    }
+
+    #[test]
+    fn issue_log_text_omits_empty_detail() {
+        let issue = Issue::warning("部分控制项未生效", "");
+        assert_eq!(issue.log_text(), "部分控制项未生效");
+        assert_eq!(issue.severity, Severity::Warning);
+    }
+
+    #[test]
+    fn common_io_errors_have_actionable_hints() {
+        assert!(io_hint(io::ErrorKind::PermissionDenied).is_some());
+        assert!(io_hint(io::ErrorKind::NotFound).is_some());
+        assert!(io_hint(io::ErrorKind::StorageFull).is_some());
+        assert!(io_hint(io::ErrorKind::Other).is_none());
+    }
+
+    #[test]
+    fn capture_errors_convert_to_localized_issues() {
+        let issue = CaptureError::camera("HIK", "open failed").issue();
+        assert!(issue.summary.contains("HIK"));
+        assert_eq!(issue.detail, "open failed");
+
+        let issue = CaptureError::Enumerate("backend missing".to_string()).issue();
+        assert!(issue.hint.is_some());
+    }
+}

@@ -1,13 +1,21 @@
 //! 截图 / 录像的输出路径。
 
 use std::path::PathBuf;
+use std::sync::Once;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// `~/Pictures/cam4u`（Windows 使用系统图片目录），无法读取时退回当前目录。
 fn media_dir() -> PathBuf {
-    dirs::picture_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("cam4u")
+    match dirs::picture_dir() {
+        Some(directory) => directory.join("cam4u"),
+        None => {
+            static WARNED: Once = Once::new();
+            WARNED.call_once(|| {
+                log::warn!("system picture directory is unavailable; saving to ./cam4u");
+            });
+            PathBuf::from(".").join("cam4u")
+        }
+    }
 }
 
 pub fn snapshot_path(camera_index: u32) -> PathBuf {

@@ -8,6 +8,14 @@ use gpui_kit::{App, AppContext, Bounds, TaskExt, WindowBounds, WindowOptions, px
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
+    // 未捕获的 panic 也进入日志，方便用户按同一套日志反馈问题。
+    // 默认 hook 仍然保留，终端里依旧能看到原始 panic 输出。
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log::error!("panic: {info}");
+        default_hook(info);
+    }));
+
     // 必须在启动相机之前安装分配跟踪器。
     metrics::init();
     // macOS 首次运行会请求相机权限；其他平台为空操作。

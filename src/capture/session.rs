@@ -9,8 +9,9 @@ use async_channel::{Receiver, Sender};
 
 use super::CameraCommand;
 use super::pipeline;
-use crate::domain::camera::{CameraCapabilities, CameraInfo, CameraStatus};
-use crate::domain::error::CaptureResult;
+use crate::domain::camera::{CameraCapabilities, CameraInfo, CameraStatus, StreamFormat};
+use crate::domain::control::{ControlId, ControlValue};
+use crate::domain::error::{CaptureError, CaptureResult, Issue};
 use crate::domain::frame::Frame;
 use crate::domain::recording::RecordingState;
 use crate::platform::metrics::CameraMetrics;
@@ -24,6 +25,8 @@ pub struct CameraSnapshot {
     pub frame: Option<Frame>,
     pub recording: RecordingState,
     pub capabilities: Option<Arc<CameraCapabilities>>,
+    /// 采集线程产生的非致命错误；UI 消费一次后清空。
+    pub issue: Option<Issue>,
 }
 
 /// 只保留「最新一帧」的邮箱。
@@ -39,6 +42,7 @@ struct MailboxState {
     frame: Option<Frame>,
     recording: RecordingState,
     capabilities: Option<Arc<CameraCapabilities>>,
+    issue: Option<Issue>,
 }
 
 impl CameraMailbox {
@@ -49,6 +53,7 @@ impl CameraMailbox {
                 frame: None,
                 recording: RecordingState::Idle,
                 capabilities: None,
+                issue: None,
             }),
         }
     }
@@ -60,6 +65,7 @@ impl CameraMailbox {
             frame: state.frame.take(),
             recording: state.recording.clone(),
             capabilities: state.capabilities.clone(),
+            issue: state.issue.take(),
         }
     }
 
@@ -84,6 +90,10 @@ impl CameraMailbox {
 
     fn store_capabilities(&self, capabilities: Arc<CameraCapabilities>, wake: &Sender<()>) {
         self.update(wake, |state| state.capabilities = Some(capabilities));
+    }
+
+    fn store_issue(&self, issue: Issue, wake: &Sender<()>) {
+        self.update(wake, |state| state.issue = Some(issue));
     }
 }
 
@@ -115,9 +125,17 @@ impl FramePublisher {
     pub(super) fn set_capabilities(&self, capabilities: Arc<CameraCapabilities>) {
         self.mailbox.store_capabilities(capabilities, &self.wake);
     }
+
+    /// 报告一条需要 UI 展示的非致命错误。
+    pub(super) fn report_issue(&self, issue: Issue) {
+        self.mailbox.store_issue(issue, &self.wake);
+    }
 }
 
 /// 在后台线程回收采集会话，避免 `join` 阻塞 GPUI 主线程。
+///
+/// 线程创建失败属于启动期的不可恢复错误；这里直接失败，而不是退回到
+/// 在 UI 线程同步回收相机（那会违反本类型存在的目的）。
 pub struct SessionReaper {
     tx: CommandSender<CaptureSession>,
 }
@@ -137,6 +155,8 @@ impl SessionReaper {
     }
 
     pub fn reap(&self, session: CaptureSession) {
+        // reaper 线程只在应用退出时结束；发送失败说明进程正在销毁，
+        // 此时直接丢弃会话即可，不再引入同步 join 兜底。
         let _ = self.tx.send(session);
     }
 }
@@ -157,6 +177,7 @@ pub struct CaptureSession {
     join: Option<JoinHandle<()>>,
     command_tx: CommandSender<CameraCommand>,
     metrics: Arc<CameraMetrics>,
+    camera: String,
 }
 
 impl CaptureSession {
@@ -194,6 +215,7 @@ impl CaptureSession {
                 join: Some(join),
                 command_tx,
                 metrics,
+                camera: info.short_name().to_string(),
             },
             wake_rx,
         ))
@@ -207,30 +229,34 @@ impl CaptureSession {
         &self.metrics
     }
 
-    pub fn start_recording(&self, path: std::path::PathBuf) {
-        let _ = self.command_tx.send(CameraCommand::StartRecording(path));
+    /// 向采集线程发送命令；线程已退出时返回可展示的错误。
+    fn send(&self, command: CameraCommand) -> CaptureResult<()> {
+        self.command_tx.send(command).map_err(|_| {
+            CaptureError::camera(
+                self.camera.clone(),
+                "采集线程已经退出，命令未执行。请点击画面上的“重试”重新连接相机。",
+            )
+        })
     }
 
-    pub fn stop_recording(&self) {
-        let _ = self.command_tx.send(CameraCommand::StopRecording);
+    pub fn start_recording(&self, path: std::path::PathBuf) -> CaptureResult<()> {
+        self.send(CameraCommand::StartRecording(path))
     }
 
-    pub fn set_format(&self, format: crate::domain::camera::StreamFormat) {
-        let _ = self.command_tx.send(CameraCommand::SetFormat(format));
+    pub fn stop_recording(&self) -> CaptureResult<()> {
+        self.send(CameraCommand::StopRecording)
     }
 
-    pub fn set_control(
-        &self,
-        id: crate::domain::control::ControlId,
-        value: crate::domain::control::ControlValue,
-    ) {
-        let _ = self
-            .command_tx
-            .send(CameraCommand::SetControl { id, value });
+    pub fn set_format(&self, format: StreamFormat) -> CaptureResult<()> {
+        self.send(CameraCommand::SetFormat(format))
     }
 
-    pub fn reset_controls(&self) {
-        let _ = self.command_tx.send(CameraCommand::ResetControls);
+    pub fn set_control(&self, id: ControlId, value: ControlValue) -> CaptureResult<()> {
+        self.send(CameraCommand::SetControl { id, value })
+    }
+
+    pub fn reset_controls(&self) -> CaptureResult<()> {
+        self.send(CameraCommand::ResetControls)
     }
 }
 
@@ -282,6 +308,19 @@ mod tests {
 
         assert!(mailbox.take().frame.is_some());
         assert!(mailbox.take().frame.is_none());
+    }
+
+    #[test]
+    fn issues_are_delivered_once() {
+        let mailbox = CameraMailbox::new();
+        let (wake, rx) = async_channel::bounded(1);
+
+        mailbox.store_issue(Issue::error("录制失败", "disk full"), &wake);
+
+        assert!(rx.try_recv().is_ok());
+        let issue = mailbox.take().issue.expect("issue is delivered");
+        assert_eq!(issue.summary, "录制失败");
+        assert!(mailbox.take().issue.is_none());
     }
 
     #[test]

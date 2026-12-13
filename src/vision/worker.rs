@@ -3,6 +3,8 @@
 //! 采集线程只做「缩放 + 提交」，真正的 zxing-cpp 检测在工作线程里完成。
 //! 队列容量为 1：分析跟不上时直接丢弃旧请求，始终处理最新画面。
 
+use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -20,7 +22,8 @@ pub struct VisionWorker {
 }
 
 impl VisionWorker {
-    pub fn new(label: impl Into<String>) -> Self {
+    /// 创建分析线程。线程创建失败会返回错误，由调用方决定是否禁用识别。
+    pub fn new(label: impl Into<String>) -> io::Result<Self> {
         let (wake_tx, wake_rx) = mpsc::sync_channel::<()>(1);
         let job = Arc::new(Mutex::new(None));
         let latest = Arc::new(Mutex::new(Vec::new()));
@@ -28,6 +31,7 @@ impl VisionWorker {
         let thread_latest = Arc::clone(&latest);
         let label = label.into();
 
+        let thread_label = label.clone();
         let join = thread::Builder::new()
             .name(format!("vision-{label}"))
             .spawn(move || {
@@ -35,6 +39,7 @@ impl VisionWorker {
                 let mut analyses = 0u64;
                 let mut analysis_total = Duration::ZERO;
                 let mut report_started = Instant::now();
+                let mut panics = 0u64;
 
                 while wake_rx.recv().is_ok() {
                     let Some(prepared) = thread_job
@@ -45,14 +50,34 @@ impl VisionWorker {
                         continue;
                     };
                     let started = Instant::now();
-                    let detections = super::analyze_prepared(&prepared);
+                    let detections = match catch_unwind(AssertUnwindSafe(|| {
+                        super::analyze_prepared(&prepared)
+                    })) {
+                        Ok(detections) => detections,
+                        Err(payload) => {
+                            panics += 1;
+                            // 上游 C++ 检测器异常时只影响识别，不能让分析线程静默退出。
+                            // 同一条错误只打印前几次，避免异常帧持续刷日志。
+                            if panics <= 3 {
+                                let message = payload
+                                    .downcast_ref::<&str>()
+                                    .map(|message| (*message).to_string())
+                                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                                    .unwrap_or_else(|| "unknown panic".to_string());
+                                log::error!(
+                                    "vision worker [{thread_label}]: analysis panicked: {message}"
+                                );
+                            }
+                            Vec::new()
+                        }
+                    };
 
                     if profile {
                         analyses += 1;
                         analysis_total += started.elapsed();
                         if report_started.elapsed() >= Duration::from_secs(2) {
                             log::info!(
-                                "vision profile [{label}]: analyses={} avg {:.1} ms",
+                                "vision profile [{thread_label}]: analyses={} avg {:.1} ms",
                                 analyses,
                                 analysis_total.as_secs_f64() * 1000.0 / analyses as f64,
                             );
@@ -64,15 +89,14 @@ impl VisionWorker {
 
                     *thread_latest.lock().unwrap_or_else(PoisonError::into_inner) = detections;
                 }
-            })
-            .ok();
+            })?;
 
-        Self {
+        Ok(Self {
             job,
             wake: Some(wake_tx),
             latest,
-            join,
-        }
+            join: Some(join),
+        })
     }
 
     /// 提交一帧；工作线程忙或队列已满时静默丢帧。
@@ -128,7 +152,7 @@ mod tests {
             detections: Vec::new(),
         };
 
-        let worker = VisionWorker::new("test");
+        let worker = VisionWorker::new("test").expect("vision worker thread");
         worker.submit(&frame);
 
         let deadline = Instant::now() + Duration::from_secs(3);

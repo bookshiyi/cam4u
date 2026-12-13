@@ -65,9 +65,9 @@ impl Cam4uApp {
         // 默认不让 debug 构建覆盖自己；需要联调时设置 CAM4U_UPDATE_DEV=1。
         if cfg!(debug_assertions) && std::env::var_os("CAM4U_UPDATE_DEV").is_none() {
             if manual {
-                self.update.status = UpdateStatus::CheckFailed(
-                    "开发构建不检查更新。设置 CAM4U_UPDATE_DEV=1 后可联调。".to_string(),
-                );
+                let message = "开发构建不检查更新。设置 CAM4U_UPDATE_DEV=1 后可联调。";
+                log::warn!("update check skipped: {message}");
+                self.update.status = UpdateStatus::CheckFailed(message.to_string());
                 self.update.dialog_open = true;
                 cx.notify();
             }
@@ -123,12 +123,13 @@ impl Cam4uApp {
                 self.update.manual_check = false;
             }
             UpdateEvent::CheckFailed(error) => {
+                // 手动检查也要进日志，用户反馈问题时能看到完整原因。
+                log::warn!("update check failed: {error}");
                 if self.update.manual_check {
                     self.update.status = UpdateStatus::CheckFailed(error);
                     self.update.dialog_open = true;
                 } else {
                     // 自动检查失败不打扰用户，下次启动再试。
-                    log::warn!("update check failed: {error}");
                     self.update.status = UpdateStatus::Idle;
                 }
                 self.update.manual_check = false;

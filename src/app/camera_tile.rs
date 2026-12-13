@@ -1,7 +1,7 @@
 //! 单个相机磁贴：图像绘制、状态与检测叠加框。
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable;
@@ -19,6 +19,7 @@ use super::format_select::{dropdown, options_for};
 use crate::capture::CameraSnapshot;
 use crate::domain::camera::{CameraCapabilities, CameraId, CameraInfo, CameraStatus, StreamInfo};
 use crate::domain::detection::{Detection, NormalizedPoint, NormalizedRect};
+use crate::domain::error::Issue;
 use crate::domain::frame::Frame;
 use crate::domain::recording::RecordingState;
 use crate::platform::metrics::CameraMetrics;
@@ -46,6 +47,8 @@ pub struct CameraTile {
     gpu_percent: f32,
     gpu_available: bool,
     memory_bytes: u64,
+    /// 无效帧只提示一次，避免逐帧错误刷爆通知面板。
+    invalid_frame_reported: bool,
 }
 
 impl CameraTile {
@@ -64,13 +67,14 @@ impl CameraTile {
             gpu_percent: 0.0,
             gpu_available: false,
             memory_bytes: 0,
+            invalid_frame_reported: false,
         }
     }
 
     /// 采集线程启动失败（例如线程创建失败）时使用的占位磁贴。
-    pub fn failed(info: CameraInfo, message: String) -> Self {
+    pub fn failed(info: CameraInfo, issue: Issue) -> Self {
         Self {
-            status: CameraStatus::Error(message),
+            status: CameraStatus::Error(issue),
             ..Self::new(info, None)
         }
     }
@@ -144,27 +148,44 @@ impl CameraTile {
     /// 应用采集线程发来的快照。
     ///
     /// 旧贴图会从 GPUI 的 sprite atlas 中移除，避免逐帧预览时显存持续增长。
-    pub fn apply(&mut self, snapshot: CameraSnapshot, cx: &mut App) {
+    /// 帧数据异常时返回一条诊断信息，由应用层统一展示。
+    pub fn apply(&mut self, snapshot: CameraSnapshot, cx: &mut App) -> Option<Issue> {
         self.status = snapshot.status;
         self.recording = snapshot.recording;
         self.capabilities = snapshot.capabilities;
 
-        let Some(frame) = snapshot.frame else {
-            return;
-        };
+        let frame = snapshot.frame?;
 
         if !frame.has_valid_pixels() {
-            log::warn!(
-                "camera {}: invalid frame size {} (expected {:?})",
-                self.info.id,
-                frame.pixels.len(),
-                Frame::expected_pixel_len(frame.width, frame.height)
-            );
-            return;
+            if !self.invalid_frame_reported {
+                self.invalid_frame_reported = true;
+                let expected = Frame::expected_pixel_len(frame.width, frame.height)
+                    .map_or_else(|| "未知（尺寸溢出）".to_string(), |len| len.to_string());
+                return Some(
+                    Issue::warning(
+                        format!("相机 {} 返回了无效画面", self.info.short_name()),
+                        format!(
+                            "{}x{} 像素缓冲区为 {} 字节，期望 {expected} 字节。",
+                            frame.width,
+                            frame.height,
+                            frame.pixels.len(),
+                        ),
+                    )
+                    .with_hint("已跳过该帧；如果画面一直不显示，请尝试切换格式或点击“重试”。"),
+                );
+            }
+            return None;
         }
+        self.invalid_frame_reported = false;
 
         let Some(buffer) = RgbaImage::from_raw(frame.width, frame.height, frame.pixels) else {
-            return;
+            return Some(
+                Issue::error(
+                    format!("相机 {} 的画面无法显示", self.info.short_name()),
+                    "解码后的帧数据与图像尺寸不匹配。".to_string(),
+                )
+                .with_hint("请尝试切换格式或点击“重试”重新连接相机。"),
+            );
         };
         // 采集解码已输出 BGRA，正好是 GPUI `RenderImage` 的内部字节序。
         if let Some(previous) = self
@@ -183,6 +204,7 @@ impl CameraTile {
             frame.height,
             frame.capture_fps
         );
+        None
     }
 
     /// 释放贴图资源（移除相机或重试相机时调用）。
@@ -349,7 +371,10 @@ impl CameraTile {
                     0,
                     false,
                 ) {
-                    log::error!("failed to paint camera frame: {error:#}");
+                    static PAINT_ERROR: Once = Once::new();
+                    PAINT_ERROR.call_once(|| {
+                        log::error!("failed to paint camera frame: {error:#}");
+                    });
                 }
 
                 for detection in &detections {
@@ -391,14 +416,14 @@ impl CameraTile {
             CameraStatus::Connecting => Some(
                 Tag::warning()
                     .rounded_full()
-                    .child("CONNECTING")
+                    .child("连接中")
                     .into_any_element(),
             ),
             CameraStatus::Streaming(_) => None,
             CameraStatus::Error(_) => Some(
                 Tag::danger()
                     .rounded_full()
-                    .child("ERROR")
+                    .child("错误")
                     .into_any_element(),
             ),
         };
@@ -412,7 +437,7 @@ impl CameraTile {
                     elapsed % 60
                 )))
             }
-            RecordingState::Error(_) => Some(Tag::danger().rounded_full().child("REC ERR")),
+            RecordingState::Error(_) => Some(Tag::danger().rounded_full().child("录像错误")),
             RecordingState::Idle => None,
         };
 
@@ -430,10 +455,18 @@ impl CameraTile {
 
     fn render_overlay(&self, cx: &mut Context<Cam4uApp>) -> AnyElement {
         let is_error = self.status.is_error();
-        let (title, detail) = match &self.status {
-            CameraStatus::Connecting => ("Connecting", "Waiting for the first frame…".to_string()),
-            CameraStatus::Error(message) => ("Camera unavailable", message.clone()),
-            CameraStatus::Streaming(_) => ("", String::new()),
+        let (title, detail, hint) = match &self.status {
+            CameraStatus::Connecting => (
+                "正在连接相机".to_string(),
+                "等待第一帧画面…".to_string(),
+                None,
+            ),
+            CameraStatus::Error(issue) => (
+                issue.summary.clone(),
+                issue.detail.clone(),
+                issue.hint.clone(),
+            ),
+            CameraStatus::Streaming(_) => (String::new(), String::new(), None),
         };
 
         let device = self.info.id.clone();
@@ -452,6 +485,7 @@ impl CameraTile {
             .when(is_error, |element| element.bg(gpui_kit::rgba(0x0b0f14d9)))
             .child(
                 div()
+                    .max_w(px(460.0))
                     .text_sm()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(if is_error {
@@ -461,20 +495,31 @@ impl CameraTile {
                     })
                     .child(SharedString::from(title)),
             )
-            .child(
-                div()
-                    .max_w(px(460.0))
-                    .text_xs()
-                    .text_color(theme::muted())
-                    .text_ellipsis()
-                    .child(SharedString::from(detail)),
-            )
+            .when(!detail.is_empty(), |element| {
+                element.child(
+                    div()
+                        .max_w(px(460.0))
+                        .text_xs()
+                        .text_color(theme::muted())
+                        .child(SharedString::from(detail)),
+                )
+            })
+            .when_some(hint, |element, hint| {
+                element.child(
+                    div()
+                        .max_w(px(460.0))
+                        .text_xs()
+                        .text_color(theme::text())
+                        .child(SharedString::from(hint)),
+                )
+            })
             .when(is_error, |element| {
                 element.child(
                     Button::new(format!("retry-{}", self.info.id))
                         .primary()
                         .small()
-                        .label("Retry")
+                        .label("重试")
+                        .accessibility_label("重试连接相机")
                         .on_click(cx.listener(move |app, _, _, cx| {
                             app.retry_camera(&device, cx);
                         })),
@@ -672,6 +717,9 @@ fn paint_detection_label(
 
     let origin = point(x + padding, y + padding + line.ascent);
     if let Err(error) = line.paint(origin, label_height, TextAlign::Left, None, window, cx) {
-        log::warn!("failed to paint detection label: {error:#}");
+        static PAINT_ERROR: Once = Once::new();
+        PAINT_ERROR.call_once(|| {
+            log::warn!("failed to paint detection label: {error:#}");
+        });
     }
 }

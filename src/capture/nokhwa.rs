@@ -19,7 +19,15 @@ use crate::domain::error::{CaptureError, CaptureResult};
 
 /// 初始化平台相机后端（macOS 首次运行会请求权限）。
 pub fn initialize() {
-    nokhwa::nokhwa_initialize(|granted| log::info!("camera permission granted: {granted}"));
+    nokhwa::nokhwa_initialize(|granted| {
+        if granted {
+            log::info!("camera permission granted");
+        } else {
+            log::warn!(
+                "camera permission denied; enable camera access in system settings and restart cam4u"
+            );
+        }
+    });
 }
 
 /// 枚举相机并转换成领域模型。
@@ -274,25 +282,36 @@ pub(super) fn from_frame_format(format: FrameFormat) -> PixelFormat {
     }
 }
 
-pub(super) fn read_capabilities(camera: &mut Camera) -> CameraCapabilities {
+pub(super) fn read_capabilities(camera: &mut Camera, camera_name: &str) -> CameraCapabilities {
     let current = from_camera_format(camera.camera_format());
 
-    let formats: Vec<StreamFormat> = camera
-        .compatible_camera_formats()
-        .unwrap_or_default()
-        .into_iter()
-        .map(from_camera_format)
-        .collect();
+    let formats: Vec<StreamFormat> = match camera.compatible_camera_formats() {
+        Ok(formats) => formats.into_iter().map(from_camera_format).collect(),
+        Err(error) => {
+            log::warn!("camera {camera_name}: failed to read supported formats: {error}");
+            Vec::new()
+        }
+    };
     let formats = normalize_formats(formats);
 
     let mut controls = Vec::new();
-    if let Ok(ids) = camera.supported_camera_controls() {
-        for id in ids {
-            if let Ok(control) = camera.camera_control(id)
-                && let Some(info) = from_camera_control(&control)
-            {
-                controls.push(info);
+    match camera.supported_camera_controls() {
+        Ok(ids) => {
+            for id in ids {
+                match camera.camera_control(id) {
+                    Ok(control) => {
+                        if let Some(info) = from_camera_control(&control) {
+                            controls.push(info);
+                        }
+                    }
+                    Err(error) => {
+                        log::debug!("camera {camera_name}: failed to read control {id:?}: {error}");
+                    }
+                }
             }
+        }
+        Err(error) => {
+            log::warn!("camera {camera_name}: failed to read camera controls: {error}");
         }
     }
 
