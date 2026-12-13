@@ -283,6 +283,10 @@ fn capture_loop(
                                 ));
                                 capabilities = Arc::new(read_capabilities(&mut camera, &info.name));
                                 publisher.set_capabilities(Arc::clone(&capabilities));
+                                // 旧分辨率的检测结果不能套到新画面上。
+                                if let Some(vision) = &vision {
+                                    vision.clear();
+                                }
                             }
                             Err(error) => {
                                 return Err(anyhow!("reopen stream after format change: {error}"));

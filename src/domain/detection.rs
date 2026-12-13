@@ -141,6 +141,36 @@ impl NormalizedQuad {
         ]
     }
 
+    /// 四角框中心。
+    pub fn center(self) -> NormalizedPoint {
+        let points = self.points();
+        NormalizedPoint::unclamped(
+            (points[0].x + points[1].x + points[2].x + points[3].x) / 4.0,
+            (points[0].y + points[1].y + points[2].y + points[3].y) / 4.0,
+        )
+    }
+
+    /// 点是否落在凸四角框内（含边界）。
+    pub fn contains(self, point: NormalizedPoint) -> bool {
+        let points = self.points();
+        let mut positive = false;
+        let mut negative = false;
+        for index in 0..4 {
+            let a = points[index];
+            let b = points[(index + 1) % 4];
+            let cross = (b.x - a.x) * (point.y - a.y) - (b.y - a.y) * (point.x - a.x);
+            if cross > 1e-5 {
+                positive = true;
+            } else if cross < -1e-5 {
+                negative = true;
+            }
+            if positive && negative {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn bounding_rect(self) -> NormalizedRect {
         let points = self.points();
         let min_x = points
@@ -444,6 +474,22 @@ mod tests {
         assert!((rect.y - 0.1).abs() < 1e-6);
         assert!((rect.width - 0.6).abs() < 1e-6);
         assert!((rect.height - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn quad_center_and_contains_work_for_rotated_rectangles() {
+        let quad = NormalizedQuad::from_corners(
+            NormalizedPoint::new(0.2, 0.2),
+            NormalizedPoint::new(0.8, 0.2),
+            NormalizedPoint::new(0.8, 0.4),
+            NormalizedPoint::new(0.2, 0.4),
+        )
+        .expect("rectangle");
+        let center = quad.center();
+        assert!((center.x - 0.5).abs() < 1e-6);
+        assert!((center.y - 0.3).abs() < 1e-6);
+        assert!(quad.contains(center));
+        assert!(!quad.contains(NormalizedPoint::new(0.9, 0.9)));
     }
 
     #[test]

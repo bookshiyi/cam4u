@@ -7,11 +7,19 @@
 
 use zxingcpp::{BarcodeFormat, Binarizer, EanAddOnSymbol, ImageFormat, ImageView, PointI, read};
 
+use std::sync::OnceLock;
+
 use super::prepare::Prepared;
 use crate::domain::detection::{
     Detection, DetectionKind, NormalizedPoint, NormalizedQuad, NormalizedRect, ScanFormat,
     ScanFormats,
 };
+
+/// 调试开关只读取一次环境变量，避免每个检测结果都访问环境。
+fn debug_detections() -> bool {
+    static DEBUG: OnceLock<bool> = OnceLock::new();
+    *DEBUG.get_or_init(|| crate::util::env_flag("CAM4U_DEBUG_DETECTIONS"))
+}
 
 /// 单帧最多返回的候选数。
 ///
@@ -109,14 +117,37 @@ fn merge_detections(mut detections: Vec<Detection>) -> Vec<Detection> {
 /// 只有四角框几乎重合时才合并（典型是 EAN-13 / UPC-A 重复解码）；
 /// 其余情况（候选框、同内容重复、普通重叠）沿用外接框重叠判断。
 fn should_merge(kept: &Detection, candidate: &Detection) -> bool {
-    if overlap_coefficient(kept.rect, candidate.rect) < 0.5 {
-        return false;
+    let aabb_overlap = overlap_coefficient(kept.rect, candidate.rect);
+    if aabb_overlap < 0.5 {
+        // 候选框可能比解码框大很多，外接框重叠率不高，但中心落在对方框内；
+        // 这种通常仍是同一个目标（例如同一二维码的虚假子码候选）。
+        return (kept.payload.is_some() != candidate.payload.is_some())
+            && centers_inside(kept, candidate);
     }
 
     match (&kept.payload, &candidate.payload) {
         (Some(left), Some(right)) if left != right => quads_are_close(kept.quad, candidate.quad),
         _ => true,
     }
+}
+
+fn centers_inside(left: &Detection, right: &Detection) -> bool {
+    let left_center = detection_center(left);
+    let right_center = detection_center(right);
+    left.quad.is_some_and(|quad| quad.contains(right_center))
+        || right.quad.is_some_and(|quad| quad.contains(left_center))
+}
+
+fn detection_center(detection: &Detection) -> NormalizedPoint {
+    detection
+        .quad
+        .map(NormalizedQuad::center)
+        .unwrap_or_else(|| {
+            NormalizedPoint::new(
+                detection.rect.x + detection.rect.width / 2.0,
+                detection.rect.y + detection.rect.height / 2.0,
+            )
+        })
 }
 
 fn quads_are_close(left: Option<NormalizedQuad>, right: Option<NormalizedQuad>) -> bool {
@@ -175,12 +206,23 @@ fn scan(
         .into_iter()
         .filter_map(|barcode| {
             let position = barcode.position();
-            let quad = NormalizedQuad::from_corners(
+            let corners = (
                 normalize_point(position.top_left, width, height),
                 normalize_point(position.top_right, width, height),
                 normalize_point(position.bottom_right, width, height),
                 normalize_point(position.bottom_left, width, height),
-            )?;
+            );
+            // 二维码直接使用上游四角，不再拟合成矩形，避免透视/旋转时框偏移。
+            let quad = if is_qr(barcode.format()) {
+                NormalizedQuad {
+                    top_left: corners.0,
+                    top_right: corners.1,
+                    bottom_right: corners.2,
+                    bottom_left: corners.3,
+                }
+            } else {
+                NormalizedQuad::from_corners(corners.0, corners.1, corners.2, corners.3)?
+            };
             let quad = if is_qr(barcode.format()) {
                 quad
             } else {
@@ -191,6 +233,31 @@ fn scan(
                 .is_valid()
                 .then(|| barcode.text())
                 .filter(|text| !text.trim().is_empty());
+            if debug_detections() {
+                log::info!(
+                    "detection {:?} payload={:?} prepared={}x{} raw=TL({}, {}) TR({}, {}) BR({}, {}) BL({}, {}) norm=TL({:.4}, {:.4}) TR({:.4}, {:.4}) BR({:.4}, {:.4}) BL({:.4}, {:.4})",
+                    barcode.format(),
+                    payload,
+                    width,
+                    height,
+                    position.top_left.x,
+                    position.top_left.y,
+                    position.top_right.x,
+                    position.top_right.y,
+                    position.bottom_right.x,
+                    position.bottom_right.y,
+                    position.bottom_left.x,
+                    position.bottom_left.y,
+                    corners.0.x,
+                    corners.0.y,
+                    corners.1.x,
+                    corners.1.y,
+                    corners.2.x,
+                    corners.2.y,
+                    corners.3.x,
+                    corners.3.y,
+                );
+            }
             let kind = if payload.is_some() {
                 if is_qr(barcode.format()) {
                     DetectionKind::QrCode

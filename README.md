@@ -129,6 +129,7 @@ just check    # fmt check + clippy + test
 just ci       # 本地跑一遍 CI 主要步骤
 just run      # 启动应用
 just probe    # 相机/格式诊断
+just detect   # 识别坐标诊断 + 叠加图
 just release  # release 构建
 ```
 
@@ -148,6 +149,16 @@ v4l2-ctl -d /dev/video0 --list-formats-ext
 ```bash
 cargo run --example probe
 ```
+
+抓一帧识别并输出坐标与叠加图：
+
+```bash
+CAM4U_CAMERA=USB2.0 CAM4U_DEBUG_DETECTIONS=1 RUST_LOG=cam4u=info \
+    cargo run --example detect
+# 叠加图：/tmp/cam4u_detect.png
+```
+
+应用运行时也可以用 `CAM4U_DEBUG_DETECTIONS=1` 打印底层四角坐标和映射后的屏幕坐标（每秒最多一次）。
 
 ## 发布
 

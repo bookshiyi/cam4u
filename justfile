@@ -45,6 +45,10 @@ run:
 probe:
     cargo run --example probe
 
+# 相机识别诊断：输出检测坐标并保存叠加图。
+detect:
+    cargo run --example detect
+
 # Release 构建。
 release:
     cargo build --release --locked

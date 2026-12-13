@@ -1,15 +1,16 @@
 //! 单个相机磁贴：图像绘制、状态与检测叠加框。
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::{
-    AnyElement, App, Bounds, ClickEvent, Context, Corners, Div, Hsla, ObjectFit, PathBuilder,
-    Pixels, RenderImage, SharedString, canvas, div, prelude::*, px, quad, size,
+    AnyElement, App, Bounds, ClickEvent, ContentMask, Context, Corners, Div, Hsla, ObjectFit,
+    PathBuilder, Pixels, RenderImage, SharedString, canvas, div, prelude::*, px, quad, size,
 };
 use image::{Frame as ImageFrame, RgbaImage};
 
@@ -50,6 +51,11 @@ pub struct CameraTile {
     /// 无效帧只提示一次，避免逐帧错误刷爆通知面板。
     invalid_frame_reported: bool,
 }
+
+/// 调试坐标日志的节流时间。
+static LAST_DETECTION_LOG: Mutex<Option<Instant>> = Mutex::new(None);
+/// 调试开关只读取一次环境变量，避免渲染热路径反复访问环境。
+static DEBUG_DETECTIONS: OnceLock<bool> = OnceLock::new();
 
 /// 一次快照应用后需要应用层处理的结果。
 pub struct AppliedSnapshot {
@@ -370,6 +376,7 @@ impl CameraTile {
 
                 // 画面按比例居中，叠加框使用同一组坐标，避免 letterbox 偏移。
                 let image_bounds = ObjectFit::Contain.get_bounds(bounds, image.size(0));
+                log_detection_coordinates(bounds, image_bounds, detections.as_slice());
                 if let Err(error) = window.paint_image(
                     bounds,
                     image_bounds,
@@ -384,46 +391,53 @@ impl CameraTile {
                     });
                 }
 
-                for detection in detections.iter() {
-                    // 已解码用绿色；只检测到候选但没解出内容时用黄色警告。
-                    let color: Hsla = if detection.payload.is_some() {
-                        theme::success().into()
-                    } else {
-                        theme::warning().into()
-                    };
-                    let rect = detection_bounds(detection.rect, image_bounds);
+                // 叠加框和文字只画在实际画面区域内，不越界到 letterbox。
+                let mask = ContentMask {
+                    bounds: image_bounds,
+                };
+                window.with_content_mask(Some(mask), |window| {
+                    for detection in detections.iter() {
+                        // 已解码用绿色；只检测到候选但没解出内容时用黄色警告。
+                        let color: Hsla = if detection.payload.is_some() {
+                            theme::success().into()
+                        } else {
+                            theme::warning().into()
+                        };
+                        let rect = detection_bounds(detection.rect, image_bounds);
 
-                    // 上游返回四角框时绘制旋转绿色框；没有角点时退回轴对齐框。
-                    if let Some(quad) = detection.quad {
-                        let points = quad.points().map(|point| image_point(point, image_bounds));
-                        let mut path = PathBuilder::stroke(px(2.0));
-                        path.add_polygon(&points, true);
-                        if let Ok(path) = path.build() {
-                            window.paint_path(path, color);
+                        // 上游返回四角框时绘制旋转框；没有角点时退回轴对齐框。
+                        if let Some(quad) = detection.quad {
+                            let points =
+                                quad.points().map(|point| image_point(point, image_bounds));
+                            let mut path = PathBuilder::stroke(px(2.0));
+                            path.add_polygon(&points, true);
+                            if let Ok(path) = path.build() {
+                                window.paint_path(path, color);
+                            }
+                        } else {
+                            window.paint_quad(quad(
+                                rect,
+                                px(2.0),
+                                color.opacity(0.12),
+                                px(2.0),
+                                color,
+                                Default::default(),
+                            ));
                         }
-                    } else {
-                        window.paint_quad(quad(
-                            rect,
-                            px(2.0),
-                            color.opacity(0.12),
-                            px(2.0),
-                            color,
-                            Default::default(),
-                        ));
-                    }
 
-                    // 识别内容贴着条码长边：优先放上方，空间不足时放下方。
-                    if let Some(payload) = detection.payload.as_deref() {
-                        detection_label::paint(
-                            window,
-                            cx,
-                            rect,
-                            detection.quad,
-                            image_bounds,
-                            payload,
-                        );
+                        // 识别内容贴着条码长边：优先放上方，空间不足时放下方。
+                        if let Some(payload) = detection.payload.as_deref() {
+                            detection_label::paint(
+                                window,
+                                cx,
+                                rect,
+                                detection.quad,
+                                image_bounds,
+                                payload,
+                            );
+                        }
                     }
-                }
+                });
             },
         )
         .size_full()
@@ -670,6 +684,41 @@ fn settings_button(device: &CameraId, cx: &mut Context<Cam4uApp>) -> Button {
         .on_click(cx.listener(move |app, _, _, cx| {
             app.open_settings(&device, cx);
         }))
+}
+
+/// `CAM4U_DEBUG_DETECTIONS=1` 时，每秒打印一次 canvas/image 尺寸和映射后的屏幕坐标。
+fn log_detection_coordinates(
+    canvas: Bounds<Pixels>,
+    image: Bounds<Pixels>,
+    detections: &[Detection],
+) {
+    if !*DEBUG_DETECTIONS.get_or_init(|| crate::util::env_flag("CAM4U_DEBUG_DETECTIONS")) {
+        return;
+    }
+    let Ok(mut last) = LAST_DETECTION_LOG.lock() else {
+        return;
+    };
+    let now = Instant::now();
+    if last.is_some_and(|at| now.duration_since(at) < Duration::from_secs(1)) {
+        return;
+    }
+    *last = Some(now);
+
+    let entries: Vec<_> = detections
+        .iter()
+        .map(|detection| {
+            let points = detection
+                .quad
+                .map(|quad| quad.points().map(|point| image_point(point, image)));
+            (
+                detection.kind,
+                detection.payload.as_deref(),
+                detection.rect,
+                points,
+            )
+        })
+        .collect();
+    log::info!("overlay debug: canvas={canvas:?} image={image:?} detections={entries:?}");
 }
 
 fn image_point(point: NormalizedPoint, frame: Bounds<Pixels>) -> gpui_kit::Point<Pixels> {
