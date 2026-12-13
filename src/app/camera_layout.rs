@@ -71,7 +71,7 @@ fn layout_rects(ids: &[&CameraId], focus: Option<&CameraId>, body: LayoutSize) -
         && count > 1
     {
         let secondary_count = count - 1;
-        let gap = theme::GAP;
+        let gap = theme::TILE_GAP;
         let available = (body.width - gap * (secondary_count as f32 - 1.0)).max(1.0);
         let tile_width = (available / secondary_count as f32).clamp(1.0, SECONDARY_TILE_MAX_WIDTH);
         let total_width =
@@ -139,7 +139,7 @@ pub(super) fn animated_camera_layout(
     let start_rects = layout_rects(&ids, start_focus, body);
     let target_rects = layout_rects(&ids, target_focus, body);
     let duration = Duration::from_millis(LAYOUT_ANIMATION_MS);
-    let padding = px(theme::GAP / 2.0);
+    let padding = px(theme::TILE_GAP / 2.0);
 
     div()
         .relative()
@@ -227,8 +227,8 @@ mod tests {
 
         let focus = rects(&ids, Some(&ids[1]), body);
         assert_rect(focus[1], 0.0, 0.0, 1_000.0, 540.0);
-        assert_rect(focus[0], 274.0, 540.0, 220.0, 160.0);
-        assert_rect(focus[2], 506.0, 540.0, 220.0, 160.0);
+        assert_rect(focus[0], 277.0, 540.0, 220.0, 160.0);
+        assert_rect(focus[2], 503.0, 540.0, 220.0, 160.0);
     }
 
     #[test]
@@ -237,8 +237,8 @@ mod tests {
         let rects = rects(&ids, Some(&ids[0]), body(200.0, 300.0));
 
         assert_rect(rects[0], 0.0, 0.0, 200.0, 140.0);
-        assert_rect(rects[1], 0.0, 140.0, 94.0, 160.0);
-        assert_rect(rects[2], 106.0, 140.0, 94.0, 160.0);
+        assert_rect(rects[1], 0.0, 140.0, 97.0, 160.0);
+        assert_rect(rects[2], 103.0, 140.0, 97.0, 160.0);
     }
 
     #[test]

@@ -277,7 +277,7 @@ fn text_width(window: &mut Window, text: &str, font_size: Pixels) -> f32 {
         .into()
 }
 
-/// 相机画布内容区尺寸；必须与根布局中的左右栏宽度和页面 GAP 保持一致。
+/// 相机画布内容区尺寸；必须与根布局中的左右栏宽度和 CAMERA_PADDING 保持一致。
 fn camera_canvas_size(
     viewport_width: f32,
     viewport_height: f32,
@@ -291,8 +291,9 @@ fn camera_canvas_size(
     };
 
     LayoutSize {
-        width: (viewport_width - sidebar_width - settings_width - theme::GAP * 2.0).max(1.0),
-        height: (viewport_height - theme::GAP * 2.0).max(1.0),
+        width: (viewport_width - sidebar_width - settings_width - theme::CAMERA_PADDING * 2.0)
+            .max(1.0),
+        height: (viewport_height - theme::CAMERA_PADDING * 2.0).max(1.0),
     }
 }
 
@@ -414,7 +415,7 @@ impl Render for Cam4uApp {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .p(px(theme::GAP))
+                    .p(px(theme::CAMERA_PADDING))
                     .child(body),
             )
             .when_some(settings_sidebar, |element, settings| {

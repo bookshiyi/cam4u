@@ -14,10 +14,6 @@ pub fn border() -> Rgba {
     rgb(0x243040)
 }
 
-pub fn border_live() -> Rgba {
-    rgb(0x2f5f4a)
-}
-
 pub fn text() -> Rgba {
     rgb(0xe6edf3)
 }
@@ -47,6 +43,9 @@ pub fn memory() -> Rgba {
 }
 
 pub const RADIUS: f32 = 10.0;
-pub const GAP: f32 = 12.0;
+/// 相机画布与窗口边缘/侧栏的间距，比侧栏内部间距更紧凑。
+pub const CAMERA_PADDING: f32 = 6.0;
+/// 相机磁贴之间的间距；半间距加在 cell 内侧，保证网格紧凑但仍可区分。
+pub const TILE_GAP: f32 = 6.0;
 /// 右侧相机设置栏宽度；布局计算和设置栏本身共用。
 pub const SETTINGS_WIDTH: f32 = 380.0;

@@ -292,11 +292,7 @@ impl CameraTile {
             .overflow_hidden()
             .bg(theme::surface())
             .border_1()
-            .border_color(if status_live {
-                theme::border_live()
-            } else {
-                theme::border()
-            })
+            .border_color(theme::border())
             .child(
                 div()
                     .id(SharedString::from(surface_id))
@@ -533,8 +529,6 @@ impl CameraTile {
             .gap_3()
             .px_3()
             .py_2()
-            .border_t_1()
-            .border_color(theme::border())
             .child(
                 div()
                     .flex()
