@@ -391,6 +391,16 @@ impl CameraTile {
                     });
                 }
 
+                // 标签放置需要避开所有检测框，先换算成绝对坐标。
+                let detection_quads: Vec<_> = detections
+                    .iter()
+                    .filter_map(|detection| {
+                        detection
+                            .quad
+                            .map(|quad| detection_label::quad_points(&quad, image_bounds))
+                    })
+                    .collect();
+
                 // 叠加框和文字只画在实际画面区域内，不越界到 letterbox。
                 let mask = ContentMask {
                     bounds: image_bounds,
@@ -433,6 +443,7 @@ impl CameraTile {
                                 rect,
                                 detection.quad,
                                 image_bounds,
+                                &detection_quads,
                                 payload,
                             );
                         }
