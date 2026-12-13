@@ -9,6 +9,8 @@
 
 use std::io;
 
+use rust_i18n::t;
+
 /// 诊断 / 通知级别。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
@@ -58,7 +60,7 @@ impl Issue {
         if self.detail.is_empty() {
             self.summary.clone()
         } else {
-            format!("{}：{}", self.summary, self.detail)
+            format!("{}: {}", self.summary, self.detail)
         }
     }
 
@@ -81,16 +83,16 @@ impl Issue {
 }
 
 /// 把常见的系统 IO 错误翻译成可执行建议。
-pub fn io_hint(kind: io::ErrorKind) -> Option<&'static str> {
+pub fn io_hint(kind: io::ErrorKind) -> Option<String> {
     match kind {
-        io::ErrorKind::PermissionDenied => Some("请检查当前用户是否有该设备或目录的访问权限。"),
-        io::ErrorKind::NotFound => Some("请检查设备是否已连接，或确认命令/目录是否存在。"),
+        io::ErrorKind::PermissionDenied => Some(t!("io_hint.permission").to_string()),
+        io::ErrorKind::NotFound => Some(t!("io_hint.not_found").to_string()),
         io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
-            Some("磁盘空间不足，请清理空间后重试。")
+            Some(t!("io_hint.storage_full").to_string())
         }
-        io::ErrorKind::ReadOnlyFilesystem => Some("目标目录是只读的，请换到可写目录后重试。"),
+        io::ErrorKind::ReadOnlyFilesystem => Some(t!("io_hint.read_only").to_string()),
         io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionAborted => {
-            Some("后台进程或设备连接已中断，请重试。")
+            Some(t!("io_hint.interrupted").to_string())
         }
         _ => None,
     }
@@ -120,13 +122,13 @@ impl CaptureError {
     /// 转换成界面/日志共用的诊断信息。
     pub fn issue(&self) -> Issue {
         match self {
-            Self::Enumerate(message) => Issue::error("无法枚举相机设备", message.clone())
-                .with_hint("请确认相机已连接，并检查系统相机权限或驱动是否正常。"),
+            Self::Enumerate(message) => Issue::error(t!("issue.enumerate"), message.clone())
+                .with_hint(t!("issue.enumerate_hint")),
             Self::Camera { camera, message } => {
-                Issue::error(format!("相机 {camera} 操作失败"), message.clone())
+                Issue::error(t!("issue.camera_failed", camera = camera), message.clone())
             }
             Self::Spawn(error) => {
-                let mut issue = Issue::error("无法启动相机采集线程", error.to_string());
+                let mut issue = Issue::error(t!("issue.spawn_failed"), error.to_string());
                 if let Some(hint) = io_hint(error.kind()) {
                     issue = issue.with_hint(hint);
                 }
@@ -145,7 +147,7 @@ mod tests {
     #[test]
     fn issue_log_text_includes_summary_and_detail() {
         let issue = Issue::error("相机不可用", "device busy");
-        assert_eq!(issue.log_text(), "相机不可用：device busy");
+        assert_eq!(issue.log_text(), "相机不可用: device busy");
         assert_eq!(issue.severity, Severity::Error);
     }
 

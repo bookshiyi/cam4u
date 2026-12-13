@@ -56,6 +56,7 @@ macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app
   - RAM：进程 RSS（Linux 含 ffmpeg 等子进程，其他平台目前只统计主进程）；GPU：进程 GPU，依赖驱动暴露 DRM fdinfo / GPU Engine 计数，不可用时显示 `N/A`
 - 指标实现尽量复用上游：GPU 在非 Linux 用 [sysinfo](https://crates.io/crates/sysinfo)（Windows GPU Engine / macOS IOAccelerator）、Linux 直接读 DRM fdinfo，堆内存用 [tracking-allocator](https://crates.io/crates/tracking-allocator)，图表用 gpui-kit 的 `LineChart`，性能 HUD 用 `gpui-fps`
 - `gpui-fps` HUD 固定在整个窗口右上角，始终显示；HUD 自身支持展开/最小化，不再提供单独的显示/隐藏按钮
+- 帧耗时：左侧「应用资源」面板从 GPUI profiler 的帧追踪读取最近一秒的平均 draw、单帧最长和 layout / prepaint / paint 拆分，并统计超出刷新率预算的帧数（`gpui-kit/profiler`，默认开启）
 - 设备自动检测：每 2 秒检查插拔；左侧栏上方的相机列表复选框选择启用哪些相机，未启用的相机不采集、不显示
 - 左侧栏：上方相机列表、相机列表下方的扫码检测码制选择（可逐项勾选 Code 128 / Code 39 / Code 93 / EAN / UPC / ITF / Codabar / 二维码，也可一键全部 / 一维码 / 二维码 / 关闭）、中间截图/录像/返回网格操作、下方应用资源图表
 - 单相机异常可在磁贴内点击“重试”，禁用其他相机释放带宽后会自动重试失败相机
@@ -76,6 +77,7 @@ macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app
   - 4K 相机最多降到 2560 长边分析，保留小条码细节；EAN/UPC 附加码也会尝试读取
   - 左侧栏相机列表下方的扫码设置面板可以逐个勾选码制，并提供全部 / 一维码 / 二维码 / 关闭快捷项；选择会实时同步到所有相机的分析线程，取消全部勾选时只停止识别与绿框绘制
 - UI 使用 [gpui-kit](https://github.com/longbridge/gpui-kit) 的 `Button` / `Tag` / `Empty` / `Checkbox` / `Popover` / `Slider` / `Switch` 组件
+- 界面文案跟随系统语言自动切换：中文系统用简体中文，其他语言回退英文；文案集中在 `locales/*.yml`，启动时用 `sys-locale` 检测一次，`gpui-kit` / `gpui-component` 自带的组件文案也会一起切换；码制名称、`ffmpeg` / `PATH` / `Release` 等专有名词保持原样，不强行翻译
 
 ## 快速开始
 
@@ -133,6 +135,21 @@ just probe    # 相机/格式诊断
 just detect   # 识别坐标诊断 + 叠加图
 just release  # release 构建
 ```
+
+### 元素检查器
+
+`gpui-kit` 自带元素检查器：选中 div 后可以查看布局、源码位置和样式，并临时编辑样式。
+它是 gpui-devtools 在 `gpui-fast` 后端上的原生等价物，不会引入第二份 GPUI 核心。
+
+```bash
+# debug 构建默认已启用，直接运行即可
+cargo run
+
+# release 构建需要显式打开 devtools feature
+cargo build --release --features devtools
+```
+
+Linux / Windows 按 `ctrl-shift-i`，macOS 按 `cmd-alt-i` 开关。
 
 上面的 `CAM4U_*` 环境变量是 shell 语法；Windows PowerShell 下请用
 `$env:CAM4U_PROFILE=1` 这类写法。

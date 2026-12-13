@@ -8,6 +8,9 @@ use gpui_kit::{App, AppContext, Bounds, TaskExt, WindowBounds, WindowOptions, px
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
+    // 界面文案跟随系统语言；必须在创建窗口和初始化组件之前设置。
+    cam4u::i18n::init();
+
     // 未捕获的 panic 也进入日志，方便用户按同一套日志反馈问题。
     // 默认 hook 仍然保留，终端里依旧能看到原始 panic 输出。
     let default_hook = std::panic::take_hook();

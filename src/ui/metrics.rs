@@ -4,10 +4,11 @@
 
 use gpui_kit::component::chart::LineChart;
 use gpui_kit::{AnyElement, Hsla, SharedString, div, prelude::*, px};
+use rust_i18n::t;
 
 use crate::ui::theme;
 
-use crate::platform::{MetricsHistory, MetricsPoint};
+use crate::platform::{FrameStats, MetricsHistory, MetricsPoint};
 use crate::util::{BYTES_PER_MIB, format_bytes};
 
 /// 指标卡片的展示属性。
@@ -194,7 +195,11 @@ pub(crate) fn metrics_row(
 }
 
 /// 左侧栏底部「应用资源」汇总栏：整个应用的实时值 + 最近一分钟曲线。
-pub(crate) fn metrics_column(current: MetricsPoint, history: &MetricsHistory) -> AnyElement {
+pub(crate) fn metrics_column(
+    current: MetricsPoint,
+    history: &MetricsHistory,
+    frame: Option<FrameStats>,
+) -> AnyElement {
     let gpu_label = format_gpu(current.gpu, current.gpu_available, false);
     div()
         .flex()
@@ -208,10 +213,77 @@ pub(crate) fn metrics_column(current: MetricsPoint, history: &MetricsHistory) ->
                 .text_xs()
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(theme::muted())
-                .child("应用资源"),
+                .child(t!("metrics.app_resources").to_string()),
         )
         // 应用 CPU 是多线程总和，可能超过 100%，因此使用自适应纵轴。
         .children(metric_cards("all", current, history, 42.0, None, gpu_label))
+        .when_some(frame, |element, frame| element.child(frame_row(frame)))
+        .into_any_element()
+}
+
+/// 帧耗时：平均 draw 时间 + 各阶段拆分，和资源曲线放在同一个面板里。
+fn frame_row(frame: FrameStats) -> AnyElement {
+    let draw_color: Hsla = if frame.late_frames > 0 {
+        theme::warning().into()
+    } else {
+        theme::success().into()
+    };
+    let layout = format!("{:.1}", frame.avg_layout_ms());
+    let prepaint = format!("{:.1}", frame.avg_prepaint_ms());
+    let paint = format!("{:.1}", frame.avg_paint_ms());
+    let max = format!("{:.1}", frame.max_draw_ms());
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .w_full()
+        .min_w_0()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(theme::muted())
+                        .truncate()
+                        .child(t!("metrics.frame").to_string()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(draw_color)
+                        .child(format!("{:.1} ms", frame.avg_draw_ms())),
+                ),
+        )
+        .child(
+            div().text_xs().text_color(theme::muted()).truncate().child(
+                t!(
+                    "metrics.phases",
+                    layout = layout,
+                    prepaint = prepaint,
+                    paint = paint
+                )
+                .to_string(),
+            ),
+        )
+        .child(
+            div().text_xs().text_color(theme::muted()).truncate().child(
+                t!(
+                    "metrics.max_late",
+                    max = max,
+                    late = frame.late_frames,
+                    frames = frame.frames
+                )
+                .to_string(),
+            ),
+        )
         .into_any_element()
 }
 

@@ -1,8 +1,10 @@
 //! 平台/运行时观测能力：CPU、GPU、内存和 UI 帧率。
 
 pub(crate) mod app_metrics;
+pub(crate) mod frame;
 mod metrics;
 
+pub use frame::{FrameProfiler, FrameStats};
 pub use metrics::{CameraMetrics, init};
 
 use std::collections::VecDeque;

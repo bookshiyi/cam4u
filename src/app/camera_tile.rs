@@ -24,6 +24,7 @@ use crate::domain::recording::RecordingState;
 use crate::platform::{CameraMetrics, MetricsHistory, MetricsPoint};
 use crate::ui::metrics::{format_gpu, metrics_row};
 use crate::ui::theme;
+use rust_i18n::t;
 
 /// 相机磁贴的显示状态。
 ///
@@ -173,20 +174,26 @@ impl CameraTile {
         if !frame.has_valid_pixels() {
             if !self.invalid_frame_reported {
                 self.invalid_frame_reported = true;
-                let expected = Frame::expected_pixel_len(frame.width, frame.height)
-                    .map_or_else(|| "未知（尺寸溢出）".to_string(), |len| len.to_string());
+                let expected = Frame::expected_pixel_len(frame.width, frame.height).map_or_else(
+                    || t!("tile.unknown_overflow").to_string(),
+                    |len| len.to_string(),
+                );
                 return AppliedSnapshot {
                     issue: Some(
                         Issue::warning(
-                            format!("相机 {} 返回了无效画面", self.info.short_name()),
-                            format!(
-                                "{}x{} 像素缓冲区为 {} 字节，期望 {expected} 字节。",
-                                frame.width,
-                                frame.height,
-                                frame.pixels.len(),
+                            t!(
+                                "tile.invalid_frame_summary",
+                                camera = self.info.short_name()
+                            ),
+                            t!(
+                                "tile.invalid_frame_detail",
+                                width = frame.width,
+                                height = frame.height,
+                                actual = frame.pixels.len(),
+                                expected = expected
                             ),
                         )
-                        .with_hint("已跳过该帧；如果画面一直不显示，请尝试切换格式或点击“重试”。"),
+                        .with_hint(t!("tile.invalid_frame_hint")),
                     ),
                     capabilities_changed,
                 };
@@ -204,10 +211,10 @@ impl CameraTile {
             return AppliedSnapshot {
                 issue: Some(
                     Issue::error(
-                        format!("相机 {} 的画面无法显示", self.info.short_name()),
-                        "解码后的帧数据与图像尺寸不匹配。".to_string(),
+                        t!("tile.bad_image_summary", camera = self.info.short_name()),
+                        t!("tile.bad_image_detail"),
                     )
-                    .with_hint("请尝试切换格式或点击“重试”重新连接相机。"),
+                    .with_hint(t!("tile.bad_image_hint")),
                 ),
                 capabilities_changed,
             };
@@ -361,14 +368,14 @@ impl CameraTile {
             CameraStatus::Connecting => Some(
                 Tag::warning()
                     .rounded_full()
-                    .child("连接中")
+                    .child(t!("tile.connecting").to_string())
                     .into_any_element(),
             ),
             CameraStatus::Streaming(_) => None,
             CameraStatus::Error(_) => Some(
                 Tag::danger()
                     .rounded_full()
-                    .child("错误")
+                    .child(t!("tile.error").to_string())
                     .into_any_element(),
             ),
         };
@@ -382,7 +389,11 @@ impl CameraTile {
                     elapsed % 60
                 )))
             }
-            RecordingState::Error => Some(Tag::danger().rounded_full().child("录像错误")),
+            RecordingState::Error => Some(
+                Tag::danger()
+                    .rounded_full()
+                    .child(t!("tile.recording_error").to_string()),
+            ),
             RecordingState::Idle => None,
         };
 
@@ -402,13 +413,13 @@ impl CameraTile {
         let is_error = self.status.is_error();
         let (title, detail, hint) = match &self.status {
             CameraStatus::Connecting => (
-                "正在连接相机".to_string(),
-                "等待第一帧画面…".to_string(),
+                t!("tile.connecting_camera").to_string(),
+                t!("tile.waiting_first_frame").to_string(),
                 None,
             ),
             CameraStatus::Streaming(_) => (
-                "正在等待画面".to_string(),
-                "等待第一帧画面…".to_string(),
+                t!("tile.waiting_frame").to_string(),
+                t!("tile.waiting_first_frame").to_string(),
                 None,
             ),
             CameraStatus::Error(issue) => (
@@ -467,8 +478,8 @@ impl CameraTile {
                     Button::new(format!("retry-{}", self.info.id))
                         .primary()
                         .small()
-                        .label("重试")
-                        .accessibility_label("重试连接相机")
+                        .label(t!("tile.retry"))
+                        .accessibility_label(t!("tile.retry_tooltip"))
                         .on_click(cx.listener(move |app, _, _, cx| {
                             app.retry_camera(&device, cx);
                         })),
@@ -590,8 +601,8 @@ fn settings_button(device: &CameraId, cx: &mut Context<Cam4uApp>) -> Button {
     Button::new(format!("tile-settings-{device}"))
         .xsmall()
         .icon(IconName::Settings)
-        .accessibility_label("相机设置")
-        .tooltip("相机设置")
+        .accessibility_label(t!("settings.title"))
+        .tooltip(t!("settings.title"))
         .on_click(cx.listener(move |app, _, _, cx| {
             app.open_settings(&device, cx);
         }))

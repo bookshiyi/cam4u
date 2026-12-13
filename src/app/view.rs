@@ -21,6 +21,7 @@ use super::update;
 use crate::domain::camera::CameraInfo;
 use crate::domain::detection::{ScanFormat, ScanFormats};
 use crate::ui::{metrics, theme};
+use rust_i18n::t;
 
 /// 全局拍照/录像按钮的直径，比普通图标按钮更大，并用圆形包裹。
 const ACTION_BUTTON_SIZE: f32 = 44.0;
@@ -43,8 +44,8 @@ pub fn sidebar_actions(stats: SidebarStats, cx: &mut Context<Cam4uApp>) -> AnyEl
 
     let snapshot_all = action_button("snapshot-all", IconName::Camera)
         .disabled(!stats.has_frames)
-        .accessibility_label("保存所有相机截图")
-        .tooltip("从每台相机保存一张 PNG")
+        .accessibility_label(t!("sidebar.save_all_snapshots"))
+        .tooltip(t!("sidebar.save_all_tooltip"))
         .on_click(cx.listener(|app, _, window, cx| app.save_all_snapshots(window, cx)));
 
     let record_icon = if stats.recording_count > 0 {
@@ -56,14 +57,14 @@ pub fn sidebar_actions(stats: SidebarStats, cx: &mut Context<Cam4uApp>) -> AnyEl
         .danger()
         .disabled(stats.live_count == 0)
         .accessibility_label(if stats.recording_count > 0 {
-            "停止所有录像"
+            t!("sidebar.stop_all_record")
         } else {
-            "对所有正在出流的相机开始录像"
+            t!("sidebar.start_all_record")
         })
         .tooltip(if stats.recording_count > 0 {
-            "停止所有录像"
+            t!("sidebar.stop_all_record")
         } else {
-            "对所有正在出流的相机开始录像"
+            t!("sidebar.start_all_record")
         })
         .on_click(cx.listener(|app, _, window, cx| {
             app.toggle_all_recordings(window, cx);
@@ -81,8 +82,8 @@ pub fn sidebar_actions(stats: SidebarStats, cx: &mut Context<Cam4uApp>) -> AnyEl
             element.child(
                 Button::new("show-grid")
                     .icon(IconName::LayoutGrid)
-                    .accessibility_label("返回网格")
-                    .tooltip("返回网格")
+                    .accessibility_label(t!("sidebar.back_to_grid"))
+                    .tooltip(t!("sidebar.back_to_grid"))
                     .on_click(cx.listener(|app, _, _, cx| app.show_grid(cx))),
             )
         });
@@ -92,17 +93,17 @@ pub fn sidebar_actions(stats: SidebarStats, cx: &mut Context<Cam4uApp>) -> AnyEl
 
 pub fn empty_state(has_discovered: bool) -> AnyElement {
     let (title, description) = if has_discovered {
-        ("未选择相机", "请在左侧列表勾选至少一台相机。")
+        (t!("empty.no_camera_selected"), t!("empty.select_hint"))
     } else {
-        ("未发现相机", "请连接相机，设备会自动检测。")
+        (t!("empty.no_camera_found"), t!("empty.connect_hint"))
     };
 
     Empty::new()
         .size_full()
         .header(
             EmptyHeader::new()
-                .title(EmptyTitle::new().child(title))
-                .description(EmptyDescription::new().child(description)),
+                .title(EmptyTitle::new().child(title.to_string()))
+                .description(EmptyDescription::new().child(description.to_string())),
         )
         .into_any_element()
 }
@@ -142,10 +143,10 @@ pub fn scan_formats_selector(formats: ScanFormats, cx: &mut Context<Cam4uApp>) -
             Button::new("scan-formats")
                 .xsmall()
                 .dropdown_caret(true)
-                .label(format!("扫码：{}", formats.summary()))
+                .label(t!("scan.summary", summary = formats.summary()))
                 .w_full()
-                .accessibility_label("扫码检测码制")
-                .tooltip("选择要识别的码制，可多选"),
+                .accessibility_label(t!("scan.detect_formats"))
+                .tooltip(t!("scan.choose_formats")),
         )
         .content(move |_, _, _| {
             let mut barcodes = div().flex().flex_wrap().gap_1();
@@ -167,13 +168,18 @@ pub fn scan_formats_selector(formats: ScanFormats, cx: &mut Context<Cam4uApp>) -
                             div()
                                 .text_sm()
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .child("扫码检测"),
+                                .child(t!("scan.detect").to_string()),
                         )
-                        .child(div().text_xs().text_color(theme::muted()).child(format!(
-                            "已选 {} / {}",
-                            formats.len(),
-                            ScanFormat::ALL.len()
-                        ))),
+                        .child(
+                            div().text_xs().text_color(theme::muted()).child(
+                                t!(
+                                    "scan.selected_count",
+                                    selected = formats.len(),
+                                    total = ScanFormat::ALL.len()
+                                )
+                                .to_string(),
+                            ),
+                        ),
                 )
                 .child(
                     div()
@@ -182,36 +188,36 @@ pub fn scan_formats_selector(formats: ScanFormats, cx: &mut Context<Cam4uApp>) -
                         .gap_1()
                         .child(scan_preset_button(
                             "scan-preset-all",
-                            "全部",
+                            t!("scan.all").to_string(),
                             ScanFormats::ALL,
                             formats,
                             &app,
                         ))
                         .child(scan_preset_button(
                             "scan-preset-barcode",
-                            "一维码",
+                            t!("scan.barcodes").to_string(),
                             ScanFormats::BARCODES_ONLY,
                             formats,
                             &app,
                         ))
                         .child(scan_preset_button(
                             "scan-preset-qr",
-                            "二维码",
+                            t!("scan.qr").to_string(),
                             ScanFormats::QR_ONLY,
                             formats,
                             &app,
                         ))
                         .child(scan_preset_button(
                             "scan-preset-none",
-                            "关闭",
+                            t!("scan.off").to_string(),
                             ScanFormats::NONE,
                             formats,
                             &app,
                         )),
                 )
-                .child(scan_section_label("一维码"))
+                .child(scan_section_label(t!("scan.barcodes").to_string()))
                 .child(barcodes)
-                .child(scan_section_label("二维码"))
+                .child(scan_section_label(t!("scan.qr").to_string()))
                 .child(scan_format_checkbox(ScanFormat::QrCode, formats, &app))
         })
         .into_any_element()
@@ -233,7 +239,7 @@ fn scan_format_checkbox(
 
 fn scan_preset_button(
     id: &'static str,
-    label: &'static str,
+    label: String,
     preset: ScanFormats,
     current: ScanFormats,
     app: &Entity<Cam4uApp>,
@@ -250,7 +256,7 @@ fn scan_preset_button(
     })
 }
 
-fn scan_section_label(label: &'static str) -> AnyElement {
+fn scan_section_label(label: String) -> AnyElement {
     div()
         .text_xs()
         .text_color(theme::muted())
@@ -300,6 +306,7 @@ fn camera_canvas_size(
 impl Render for Cam4uApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frames.fetch_add(1, Ordering::Relaxed);
+        self.frame_profiler.tick(window.window_handle().window_id());
         self.flush_notices(window, cx);
 
         // 侧栏宽度跟随最长的设备名，并给勾选框、内边距和操作按钮留出余量。
@@ -384,6 +391,7 @@ impl Render for Cam4uApp {
             .child(metrics::metrics_column(
                 self.summary(),
                 &self.summary_history,
+                self.frame_stats,
             ))
             .child(update::sidebar_update_controls(&self.update, cx));
 

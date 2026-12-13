@@ -1,5 +1,7 @@
 //! 相机控制项（亮度、对比度、曝光等）的领域模型。
 
+use rust_i18n::t;
+
 /// 相机控制项的稳定标识。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ControlId {
@@ -58,32 +60,35 @@ pub struct ControlInfo {
 }
 
 impl ControlId {
-    /// 常见控制项的中文展示名；未知控制项回退到驱动名称。
-    pub fn label(self) -> Option<&'static str> {
+    /// 常见控制项的翻译 key；未知控制项回退到驱动名称。
+    pub fn label_key(self) -> Option<&'static str> {
         match self {
-            Self::Brightness => Some("亮度"),
-            Self::Contrast => Some("对比度"),
-            Self::Hue => Some("色相"),
-            Self::Saturation => Some("饱和度"),
-            Self::Sharpness => Some("锐度"),
-            Self::Gamma => Some("伽马"),
-            Self::WhiteBalance => Some("白平衡"),
-            Self::BacklightComp => Some("背光补偿"),
-            Self::Gain => Some("增益"),
-            Self::Pan => Some("平移"),
-            Self::Tilt => Some("倾斜"),
-            Self::Zoom => Some("变焦"),
-            Self::Exposure => Some("曝光"),
-            Self::Iris => Some("光圈"),
-            Self::Focus => Some("对焦"),
+            Self::Brightness => Some("control.brightness"),
+            Self::Contrast => Some("control.contrast"),
+            Self::Hue => Some("control.hue"),
+            Self::Saturation => Some("control.saturation"),
+            Self::Sharpness => Some("control.sharpness"),
+            Self::Gamma => Some("control.gamma"),
+            Self::WhiteBalance => Some("control.white_balance"),
+            Self::BacklightComp => Some("control.backlight_comp"),
+            Self::Gain => Some("control.gain"),
+            Self::Pan => Some("control.pan"),
+            Self::Tilt => Some("control.tilt"),
+            Self::Zoom => Some("control.zoom"),
+            Self::Exposure => Some("control.exposure"),
+            Self::Iris => Some("control.iris"),
+            Self::Focus => Some("control.focus"),
             Self::Other(_) => None,
         }
     }
 }
 
 impl ControlInfo {
-    pub fn label(&self) -> &str {
-        self.id.label().unwrap_or(&self.name)
+    pub fn label(&self) -> String {
+        self.id
+            .label_key()
+            .map(|key| t!(key).to_string())
+            .unwrap_or_else(|| self.name.clone())
     }
 
     pub fn value_label(&self) -> String {
@@ -91,9 +96,9 @@ impl ControlInfo {
             ControlKind::Integer { value, .. } => value.to_string(),
             ControlKind::Boolean { value } => {
                 if *value {
-                    "开".to_string()
+                    t!("control.on").to_string()
                 } else {
-                    "关".to_string()
+                    t!("control.off").to_string()
                 }
             }
             ControlKind::Enum { value, .. } => value.to_string(),
@@ -137,6 +142,7 @@ impl ControlInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rust_i18n::t;
 
     fn integer(value: i64, min: i64, max: i64, step: i64) -> ControlInfo {
         ControlInfo {
@@ -154,10 +160,16 @@ mod tests {
 
     #[test]
     fn known_controls_have_localized_labels() {
-        assert_eq!(ControlId::Brightness.label(), Some("亮度"));
-        assert_eq!(ControlId::Exposure.label(), Some("曝光"));
-        assert_eq!(ControlId::Other(1).label(), None);
-        assert_eq!(integer(100, 0, 255, 1).label(), "亮度");
+        assert_eq!(
+            ControlId::Brightness.label_key(),
+            Some("control.brightness")
+        );
+        assert_eq!(ControlId::Exposure.label_key(), Some("control.exposure"));
+        assert_eq!(ControlId::Other(1).label_key(), None);
+        assert_eq!(
+            integer(100, 0, 255, 1).label(),
+            t!("control.brightness").to_string()
+        );
     }
 
     #[test]
@@ -182,7 +194,7 @@ mod tests {
             default: ControlValue::Boolean(true),
         };
         assert_eq!(control.adjust(true), Some(ControlValue::Boolean(false)));
-        assert_eq!(control.value_label(), "开");
+        assert_eq!(control.value_label(), t!("control.on").to_string());
     }
 
     #[test]

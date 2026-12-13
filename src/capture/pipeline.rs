@@ -30,6 +30,7 @@ use crate::domain::recording::RecordingState;
 use crate::platform::CameraMetrics;
 use crate::util::{env_flag, format_bytes, panic_message};
 use crate::vision::VisionWorker;
+use rust_i18n::t;
 
 pub(super) fn run(
     info: CameraInfo,
@@ -59,19 +60,15 @@ pub(super) fn run(
                 Some(capture) => {
                     let mut issue = capture.issue();
                     if issue.hint.is_none() {
-                        issue = issue.with_hint(
-                            "请检查设备连接，然后点击画面上的“重试”；如果带宽不足，可以先停用其他相机。",
-                        );
+                        issue = issue.with_hint(t!("capture.stopped_hint"));
                     }
                     issue
                 }
                 None => Issue::error(
-                    format!("相机 {} 已停止", info.short_name()),
+                    t!("capture.stopped", camera = info.short_name()),
                     format!("{error:#}"),
                 )
-                .with_hint(
-                    "请检查设备连接，然后点击画面上的“重试”；如果带宽不足，可以先停用其他相机。",
-                ),
+                .with_hint(t!("capture.stopped_hint")),
             };
             issue.log();
             // 致命错误只通过 CameraStatus 传递，避免磁贴和通知面板重复展示同一条错误。
@@ -81,10 +78,10 @@ pub(super) fn run(
         Err(payload) if !stop.load(Ordering::Relaxed) => {
             let detail = panic_message(payload.as_ref());
             let issue = Issue::error(
-                format!("相机 {} 的采集线程异常退出", info.short_name()),
+                t!("capture.thread_exited", camera = info.short_name()),
                 detail,
             )
-            .with_hint("请点击“重试”重新打开相机；如果问题重复出现，请查看日志并反馈。");
+            .with_hint(t!("capture.thread_exited_hint"));
             issue.log();
             publisher.set_status(CameraStatus::Error(issue));
         }
@@ -134,10 +131,10 @@ fn capture_loop(
                 report(
                     publisher,
                     Issue::warning(
-                        format!("相机 {} 的条码识别不可用", info.short_name()),
-                        format!("无法创建视觉分析线程：{error}"),
+                        t!("capture.vision_unavailable", camera = info.short_name()),
+                        t!("capture.vision_unavailable_detail", error = error),
                     )
-                    .with_hint("预览、截图和录像不受影响；如需识别，请重启应用后重试。"),
+                    .with_hint(t!("capture.vision_unavailable_hint")),
                 );
                 None
             }
@@ -166,10 +163,10 @@ fn capture_loop(
                         report(
                             publisher,
                             Issue::warning(
-                                format!("相机 {} 的上一段录像未能正常收尾", info.short_name()),
+                                t!("capture.recording_unfinalized", camera = info.short_name()),
                                 error.to_string(),
                             )
-                            .with_hint("上一段录像文件可能不完整，但不会影响新的录像。"),
+                            .with_hint(t!("capture.recording_unfinalized_hint")),
                         );
                     }
 
@@ -189,13 +186,16 @@ fn capture_loop(
                             });
                         }
                         Err(error) => {
+                            let path_text = path.display().to_string();
                             let issue = Issue::error(
-                                format!("相机 {} 无法开始录像", info.short_name()),
-                                format!("{}：{error}", path.display()),
+                                t!("capture.recording_start_failed", camera = info.short_name()),
+                                t!(
+                                    "capture.recording_start_failed_detail",
+                                    path = path_text,
+                                    error = error
+                                ),
                             )
-                            .with_hint(
-                                "请确认已安装 ffmpeg 并位于 PATH 中，同时检查输出目录是否可写。",
-                            );
+                            .with_hint(t!("capture.recording_start_failed_hint"));
                             report(publisher, issue);
                             publisher.set_recording(RecordingState::Error);
                         }
@@ -218,12 +218,13 @@ fn capture_loop(
                             }
                             Err(error) => {
                                 let issue = Issue::error(
-                                    format!("相机 {} 的录像文件写入失败", info.short_name()),
+                                    t!(
+                                        "capture.recording_write_failed",
+                                        camera = info.short_name()
+                                    ),
                                     error.to_string(),
                                 )
-                                .with_hint(
-                                    "录像可能不完整。请检查磁盘空间和输出目录权限，然后重新录像。",
-                                );
+                                .with_hint(t!("capture.recording_write_failed_hint"));
                                 report(publisher, issue);
                                 publisher.set_recording(RecordingState::Error);
                             }
@@ -245,10 +246,13 @@ fn capture_loop(
                         report(
                             publisher,
                             Issue::warning(
-                                format!("相机 {} 切换格式前未能正常结束录像", info.short_name()),
+                                t!(
+                                    "capture.format_switch_recording",
+                                    camera = info.short_name()
+                                ),
                                 error.to_string(),
                             )
-                            .with_hint("录像文件可能不完整，请检查磁盘和 ffmpeg 状态。"),
+                            .with_hint(t!("capture.format_switch_recording_hint")),
                         );
                     }
                     // 无论之前是否在录像，都清掉可能残留的录制错误状态。
@@ -258,10 +262,13 @@ fn capture_loop(
                         report(
                             publisher,
                             Issue::warning(
-                                format!("相机 {} 切换格式时无法停止旧视频流", info.short_name()),
+                                t!(
+                                    "capture.format_stop_stream_failed",
+                                    camera = info.short_name()
+                                ),
                                 error.to_string(),
                             )
-                            .with_hint("会继续尝试切换格式；如果画面异常，请点击“重试”重连相机。"),
+                            .with_hint(t!("capture.format_stop_stream_failed_hint")),
                         );
                     }
 
@@ -296,12 +303,14 @@ fn capture_loop(
                             report(
                                 publisher,
                                 Issue::error(
-                                    format!("相机 {} 切换格式失败", info.short_name()),
-                                    format!("{requested}：{error}"),
+                                    t!("capture.format_switch_failed", camera = info.short_name()),
+                                    t!(
+                                        "capture.format_switch_failed_detail",
+                                        requested = requested,
+                                        error = error
+                                    ),
                                 )
-                                .with_hint(
-                                    "该组合可能不被驱动支持，或正被其他程序占用。请换一个格式，或关闭占用相机的程序。",
-                                ),
+                                .with_hint(t!("capture.format_switch_failed_hint")),
                             );
                             if let Err(reopen_error) = camera.open_stream() {
                                 return Err(anyhow!(
@@ -329,10 +338,10 @@ fn capture_loop(
                         report(
                             publisher,
                             Issue::warning(
-                                format!("相机 {} 的部分控制项无法恢复默认值", info.short_name()),
+                                t!("capture.reset_controls_failed", camera = info.short_name()),
                                 failures.join("; "),
                             )
-                            .with_hint("这些控制项可能被驱动锁定；其余控制项已正常恢复。"),
+                            .with_hint(t!("capture.reset_controls_failed_hint")),
                         );
                     }
                     capabilities = Arc::new(read_capabilities(&mut camera, &info.name));
@@ -346,10 +355,14 @@ fn capture_loop(
                         report(
                             publisher,
                             Issue::warning(
-                                format!("相机 {} 的控制项修改失败", info.short_name()),
-                                format!("{id:?}：{error}"),
+                                t!("capture.set_control_failed", camera = info.short_name()),
+                                t!(
+                                    "capture.set_control_failed_detail",
+                                    control = format!("{id:?}"),
+                                    error = error
+                                ),
                             )
-                            .with_hint("该控制项可能被驱动锁定，或当前格式下不可用。"),
+                            .with_hint(t!("capture.set_control_failed_hint")),
                         );
                     }
 
@@ -439,10 +452,10 @@ fn capture_loop(
             report(
                 publisher,
                 Issue::error(
-                    format!("相机 {} 的录像已中断", info.short_name()),
+                    t!("capture.recording_interrupted", camera = info.short_name()),
                     format!("{error:#}"),
                 )
-                .with_hint("请检查 ffmpeg 进程和磁盘空间，然后重新开始录像。"),
+                .with_hint(t!("capture.recording_interrupted_hint")),
             );
             publisher.set_recording(RecordingState::Error);
             recorder = None;

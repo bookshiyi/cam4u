@@ -10,6 +10,7 @@
 use std::time::Duration;
 
 use async_channel::Sender;
+use rust_i18n::t;
 
 /// 发布流水线可以用 `CAM4U_UPDATE_MANIFEST` 覆盖，方便本地联调。
 const DEFAULT_MANIFEST_URL: &str =
@@ -62,36 +63,31 @@ pub(crate) enum UpdateEvent {
 fn describe_error(error: &self_update::Error) -> String {
     match error {
         self_update::Error::AppTranslocated { .. } => {
-            "cam4u.app 正在从 macOS 的只读隔离位置运行。请先把 cam4u.app 移到 /Applications，再重试更新。"
-                .to_string()
+            t!("update_err.macos_translocated").to_string()
         }
-        self_update::Error::InstallPathNotWritable { path, .. } => format!(
-            "无法写入安装目录 {}。请把 cam4u 放到用户可写目录，或手动下载新版本。",
-            path.display()
-        ),
+        self_update::Error::InstallPathNotWritable { path, .. } => {
+            let path = path.display().to_string();
+            t!("update_err.not_writable", path = path).to_string()
+        }
         self_update::Error::NotFound { url, .. } => {
-            format!("更新服务器返回 404（{url}）。请稍后重试，或打开 Release 页面手动下载。")
+            t!("update_err.not_found", url = url).to_string()
         }
         self_update::Error::Unauthorized { status, url, .. } => {
-            format!("更新服务器拒绝了请求（HTTP {status}，{url}）。请检查网络或代理设置。")
+            t!("update_err.unauthorized", status = status, url = url).to_string()
         }
-        self_update::Error::RateLimited { .. } => {
-            "更新检查被服务器限流。请稍后再试。".to_string()
-        }
+        self_update::Error::RateLimited { .. } => t!("update_err.rate_limited").to_string(),
         self_update::Error::HttpStatus { status, url, .. } => {
-            format!("更新服务器返回 HTTP {status}（{url}）。请稍后重试。")
+            t!("update_err.http_status", status = status, url = url).to_string()
         }
         self_update::Error::NoReleaseFound { target, .. } => match target {
-            Some(target) => format!(
-                "没有找到适用于 {target} 的发布包。请打开 Release 页面手动下载。"
-            ),
-            None => "没有找到可用的发布包。请打开 Release 页面手动下载。".to_string(),
+            Some(target) => t!("update_err.no_package_for_target", target = target).to_string(),
+            None => t!("update_err.no_package").to_string(),
         },
         self_update::Error::Io(error) => {
-            let mut message = format!("更新文件读写失败：{error}");
+            let mut message = t!("update_err.io", error = error).to_string();
             if let Some(hint) = crate::domain::error::io_hint(error.kind()) {
                 message.push(' ');
-                message.push_str(hint);
+                message.push_str(&hint);
             }
             message
         }

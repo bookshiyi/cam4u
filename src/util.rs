@@ -45,7 +45,7 @@ pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
     } else if let Some(message) = payload.downcast_ref::<String>() {
         message.clone()
     } else {
-        "未知异常".to_string()
+        rust_i18n::t!("util.unknown_panic").to_string()
     }
 }
 
@@ -72,6 +72,9 @@ mod tests {
         assert_eq!(panic_message(payload.as_ref()), "wrapped");
 
         let payload: Box<dyn Any + Send> = Box::new(42u32);
-        assert_eq!(panic_message(payload.as_ref()), "未知异常");
+        assert_eq!(
+            panic_message(payload.as_ref()),
+            rust_i18n::t!("util.unknown_panic").to_string()
+        );
     }
 }

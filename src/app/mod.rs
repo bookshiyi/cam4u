@@ -35,9 +35,10 @@ use crate::domain::camera::{CameraId, CameraInfo, StreamFormat};
 use crate::domain::control::{ControlId, ControlValue};
 use crate::domain::detection::{ScanFormat, ScanFormats};
 use crate::domain::error::{Issue, Severity};
-use crate::platform::{MetricsHistory, MetricsPoint, app_metrics};
+use crate::platform::{FrameProfiler, FrameStats, MetricsHistory, MetricsPoint, app_metrics};
 use crate::ui::metrics::format_gpu;
 use crate::util::{env_flag, format_bytes};
+use rust_i18n::t;
 
 pub struct Cam4uApp {
     pub(crate) cameras: Vec<CameraTile>,
@@ -60,6 +61,10 @@ pub struct Cam4uApp {
     pub(crate) frames: Arc<AtomicU64>,
     /// 整个应用的历史汇总曲线；最后一个点即当前值。
     pub(crate) summary_history: MetricsHistory,
+    /// UI 帧耗时采集器（GPUI profiler）。
+    pub(crate) frame_profiler: FrameProfiler,
+    /// 最近一秒的帧耗时汇总，和资源指标一起展示。
+    pub(crate) frame_stats: Option<FrameStats>,
     /// 侧栏宽度按最长设备名计算；设备集合或 DPI 变化时失效。
     pub(crate) sidebar_width: Option<f32>,
     /// 计算侧栏宽度时的缩放比例。
@@ -88,6 +93,8 @@ impl Cam4uApp {
             scan_formats: ScanFormats::default(),
             frames: Arc::new(AtomicU64::new(0)),
             summary_history: MetricsHistory::new(),
+            frame_profiler: FrameProfiler::new(),
+            frame_stats: None,
             sidebar_width: None,
             sidebar_scale: None,
             control_sliders: ControlSliders::default(),
@@ -242,6 +249,7 @@ impl Cam4uApp {
         }
 
         self.summary_history.push(summary);
+        self.frame_stats = self.frame_profiler.take_second();
 
         if env_flag("CAM4U_PROFILE") {
             log::info!(
@@ -419,11 +427,8 @@ impl Cam4uApp {
                 .map(Issue::log_text)
                 .collect::<Vec<_>>()
                 .join("; ");
-            let issue = Issue::warning(
-                format!("扫码设置未能同步到 {} 台相机", failures.len()),
-                detail,
-            )
-            .with_hint("这些相机可能已停止；请点击画面上的“重试”重新连接。");
+            let issue = Issue::warning(t!("app.scan_sync_failed", count = failures.len()), detail)
+                .with_hint(t!("app.scan_sync_hint"));
             self.report_issue_at(issue, Severity::Warning);
         }
         cx.notify();
