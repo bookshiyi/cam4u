@@ -48,8 +48,7 @@ for f in "${windows_bins[@]}"; do
     (cd "$tmp" && zip -q -r "$OLDPWD/dist/${name}.zip" .)
 done
 
-body_path="${RUNNER_TEMP:-/tmp}/release-body.md"
 python3 .github/packaging/release/gen_manifest.py \
-    dist "$version" "$tag" "bookshiyi/cam4u" "$body_path"
+    dist "$version" "$tag" "bookshiyi/cam4u"
 
 ls -lh dist

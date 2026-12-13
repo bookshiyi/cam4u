@@ -39,15 +39,17 @@ jobs:
         with:
           subject-path: dist/*
 
+      # 说明完全交给 GitHub 生成（What's Changed / New Contributors /
+      # Full Changelog），不手写任何正文。
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }}
           files: dist/*
+          generate_release_notes: true
           fail_on_unmatched_files: true
           make_latest: true
-          body_path: ${{ runner.temp }}/release-body.md
 
       # 发布后用客户端真正会访问的稳定地址再验一遍，尽早发现 latest.json、
       # 资产命名或上传遗漏的问题。

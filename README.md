@@ -193,9 +193,10 @@ https://github.com/bookshiyi/cam4u/releases/latest/download/latest.json
 清单由 `.github/packaging/release/gen_manifest.py` 在发布流水线里生成，包含每个平台产物的下载地址和
 SHA-256。`build.yml` 的 artifact 名直接使用 target triple（例如
 `cam4u-x86_64-unknown-linux-gnu`），发布时只按平台打包，不再维护额外的 target 映射表；
-`latest.json` 和 Release 页面的下载表格都从最终归档生成。`self_update` 会按架构和系统
-自动选择资产。更新说明使用清单里的 `notes_url`，流水线固定写成该版本的 Release 页面
-（`/releases/tag/vX.Y.Z`），客户端不再二次拼 URL，也不维护 `notes.md`。
+`latest.json` 从最终归档生成。`self_update` 会按架构和系统
+自动选择资产。Release 说明由 GitHub 自动生成（What's Changed / Full Changelog），
+客户端通过清单里的 `notes_url` 打开对应版本页面（`/releases/tag/vX.Y.Z`），
+不再维护 `notes.md` 或手写使用说明。
 
 debug 构建默认不检查更新，避免开发时覆盖本地二进制。联调时可以指定自己的清单地址
 （运行时覆盖只在 debug 构建或设置 `CAM4U_UPDATE_DEV=1` 时生效）：
