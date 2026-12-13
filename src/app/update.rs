@@ -235,7 +235,7 @@ pub(crate) fn sidebar_update_controls(
         .text()
         .xsmall()
         .label(version_label)
-        .tooltip("Check for updates")
+        .tooltip("检查更新")
         .disabled(model.is_busy())
         .on_click(cx.listener(|app, _, _, cx| {
             if app.update.has_known_update() {
@@ -254,7 +254,7 @@ pub(crate) fn sidebar_update_controls(
                 .xsmall()
                 .primary()
                 .label("更新")
-                .tooltip(format!("Update to v{}", info.version))
+                .tooltip(format!("更新到 v{}", info.version))
                 .on_click(cx.listener(|app, _, _, cx| app.open_update_dialog(cx)))
                 .into_any_element()
         });

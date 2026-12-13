@@ -16,10 +16,11 @@ ROI 与条码识别已经接入，检测结果会实时叠加到相机预览上�
 
 ## 平台支持
 
-CI 和 release 都在 3 个 OS × 2 种架构上使用 GitHub 原生 ARM / x86 runner，统一跟随最新系统
-（Linux 26.04、Windows x86 为 Server 2025、Windows ARM 为 Windows 11、macOS 26；
-Intel Mac 使用 `macos-26-intel`）。`fmt` / `test` / `clippy` 只在 `linux-x86_64`
-的 `integrity` job 跑一次；所有平台各自做 debug 编译。相机采集本身仍需在对应硬件上人工验证。
+CI 和 release 都在 3 个 OS × 2 种架构上使用 GitHub 原生 ARM / x86 runner，统一跟随最新系统：
+Linux x86 使用 `ubuntu-latest`、Linux ARM 使用 `ubuntu-26.04-arm`；Windows x86 使用
+`windows-latest`、Windows ARM 使用 `windows-11-arm`；macOS 使用 `macos-latest`，Intel Mac
+使用 `macos-26-intel`。`fmt` / `test` / `clippy` 只在 `linux-x86_64` 的 `integrity` job
+跑一次；所有平台各自做 debug 编译。相机采集本身仍需在对应硬件上人工验证。
 
 | 平台 | CI 覆盖 | 相机采集 |
 | --- | --- | --- |
@@ -42,7 +43,7 @@ macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app
 - 每相机独立采集线程，MJPEG / YUYV / NV12 等格式解码为 RGBA，并在采集线程转换为 BGRA（GPUI `RenderImage` 的内部字节序）
 - 「只保留最新一帧」的邮箱机制，UI 卡顿时自动丢帧，不累积延迟
 - 响应式网格布局（1 / 2 / 3 列）
-- 单击画面把该相机放大为主画面、其余相机缩到底部边缘作为次要画面；再次点击主画面回到等分网格，`Grid` 也可返回网格
+- 单击画面把该相机放大为主画面、其余相机缩到底部边缘作为次要画面；再次点击主画面回到等分网格，左侧栏的“返回网格”按钮也可返回网格
 - 主次画面切换使用真实的位移/缩放过渡：每台相机从原网格位置平滑移动到新位置；底部次要画面保持固定的最大尺寸并居中排列，空间不足时自动缩小，不会横向拉满
 - 每个相机信息条提供分辨率 / 帧率 / 格式 三个下拉框（共享相机真实 capabilities 约束）；信息条不再单独显示 FPS 文本，FPS 并入右侧指标面板；下拉框右侧的设置图标是打开设置面板的唯一入口，设置面板从右侧以与左侧栏一致的整列容器弹出
 - 每相机 CPU / GPU / 内存占用统计：最近一分钟 FPS / CPU / GPU / RAM 历史曲线（基于 gpui-kit 的 `LineChart`；每相机 CPU 采样目前仅在 Linux 实现）
@@ -50,22 +51,22 @@ macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app
   - CPU：采集线程的 `/proc/self/task/<tid>/stat` 差值
   - GPU：Linux 直接读 DRM fdinfo；Windows 用 `sysinfo` 的 GPU Engine 计数器，macOS 用 `sysinfo` 的 IORegistry/IOAccelerator 累计时间；进程 GPU 占用再按「分辨率 × 帧率」分摊到各相机（单相机数值为估算）
   - RAM：按采集线程归属的 Rust 堆内存（`tracking-allocator` 分配组；不含内核 mmap 缓冲、GPU 纹理和 ffmpeg 子进程）
-- 左侧栏底部「Application」汇总栏：整个应用的实时 FPS / CPU / GPU / RAM 和最近一分钟曲线
+- 左侧栏底部「应用资源」汇总栏：整个应用的实时 FPS / CPU / GPU / RAM 和最近一分钟曲线
   - FPS：应用重绘帧率；CPU：进程 CPU（单核百分比，可超过 100%）
   - RAM：进程 RSS（Linux 含 ffmpeg 等子进程，其他平台目前只统计主进程）；GPU：进程 GPU，依赖驱动暴露 DRM fdinfo / GPU Engine 计数，不可用时显示 `N/A`
 - 指标实现尽量复用上游：GPU 在非 Linux 用 [sysinfo](https://crates.io/crates/sysinfo)（Windows GPU Engine / macOS IOAccelerator）、Linux 直接读 DRM fdinfo，堆内存用 [tracking-allocator](https://crates.io/crates/tracking-allocator)，图表用 gpui-kit 的 `LineChart`，性能 HUD 用 `gpui-fps`
 - `gpui-fps` HUD 固定在整个窗口右上角，始终显示；HUD 自身支持展开/最小化，不再提供单独的显示/隐藏按钮
 - 设备自动检测：每 2 秒检查插拔；左侧栏上方的相机列表复选框选择启用哪些相机，未启用的相机不采集、不显示
-- 左侧栏：上方相机列表、相机列表下方的扫码检测码制选择（可逐项勾选 Code 128 / Code 39 / Code 93 / EAN / UPC / ITF / Codabar / 二维码，也可一键全部 / 一维码 / 二维码 / 关闭）、中间截图/录像/Grid 操作、下方 Application 资源图表
+- 左侧栏：上方相机列表、相机列表下方的扫码检测码制选择（可逐项勾选 Code 128 / Code 39 / Code 93 / EAN / UPC / ITF / Codabar / 二维码，也可一键全部 / 一维码 / 二维码 / 关闭）、中间截图/录像/返回网格操作、下方应用资源图表
 - 单相机异常可在磁贴内点击“重试”，禁用其他相机释放带宽后会自动重试失败相机
 - 统一的错误处理：采集、录像、截图、格式切换和相机控制错误都会生成同一条 `Issue`
   （摘要 + 技术原因 + 处理建议），界面和日志使用同一份文案；致命相机错误显示在磁贴内，
   非致命错误交给 GPUI Kit 通知，逐帧渲染错误会限流，避免刷屏；更新错误在更新对话框内展示
 - 通过信息条上的设置按钮打开右侧设置面板，调节 nokhwa 提供的相机控制（亮度、对比度、曝光等）；数字项使用滑动条，开关项使用 Switch
-  - 设置面板的 `Reset` 按钮会把相机控制恢复为驱动报告的默认值（不影响分辨率/格式/FPS）
+  - 设置面板的「重置」按钮会把相机控制恢复为驱动报告的默认值（不影响分辨率/格式/FPS）
   - 预览页信息条的分辨率 / 格式 / FPS 下拉框共享相机真实 capabilities；切换分辨率/格式时自动选择合法 FPS，不会产生相机不支持的组合
 - 截图：保存当前画面为 PNG
-- 录像：通过 ffmpeg 写成 MKV（MJPG 直接 copy，YUYV 编码为 H.264），不自己实现封装
+- 录像：通过 ffmpeg 写成 MKV（MJPEG 直接 copy，其他格式编码为 H.264），不自己实现封装
 - 自动 ROI + 条形码/二维码识别：使用 [zxing-cpp](https://crates.io/crates/zxing-cpp) 的上游检测器，后台 vision 线程异步分析
   - 检测器直接返回四角定位；检测框会拟合成真正的旋转矩形，已解码为绿色、只检测到候选但未解码为黄色；一维码再沿短边扩展到完整条码高度，而不是只框住扫描线附近
   - 识别成功后，内容字符串与底色框一起平行于条码长边（读取方向）旋转，贴着长边的上方或下方显示；长文本按当前画面可用宽度自动换行（最多 6 行，超出以省略号结尾），文字在底色框内居中；标签与检测框保持固定间距，空间不足时宁可被画面裁剪或跳过标签，也不会覆盖框线
@@ -74,7 +75,7 @@ macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app
   - 面向多相机 demo 做高召回：默认开启更努力的检测、旋转、反色、多尺度和去噪；检测到候选但解码失败时，会依次换用全局直方图和固定阈值二值化器重试
   - 4K 相机最多降到 2560 长边分析，保留小条码细节；EAN/UPC 附加码也会尝试读取
   - 左侧栏相机列表下方的扫码设置面板可以逐个勾选码制，并提供全部 / 一维码 / 二维码 / 关闭快捷项；选择会实时同步到所有相机的分析线程，取消全部勾选时只停止识别与绿框绘制
-- UI 使用 [gpui-kit](https://github.com/longbridge/gpui-kit) 的 `Button` / `Tag` / `Empty` 组件
+- UI 使用 [gpui-kit](https://github.com/longbridge/gpui-kit) 的 `Button` / `Tag` / `Empty` / `Checkbox` / `Popover` / `Slider` / `Switch` 组件
 
 ## 快速开始
 
@@ -155,7 +156,7 @@ cargo run --example probe
 ```bash
 CAM4U_CAMERA=USB2.0 CAM4U_DEBUG_DETECTIONS=1 RUST_LOG=cam4u=info \
     cargo run --example detect
-# 叠加图：/tmp/cam4u_detect.png
+# 叠加图：系统临时目录下的 cam4u_detect.png（Linux 通常是 /tmp/cam4u_detect.png）
 ```
 
 应用运行时也可以用 `CAM4U_DEBUG_DETECTIONS=1` 打印底层四角坐标和映射后的屏幕坐标（每秒最多一次）。
@@ -234,7 +235,7 @@ src/
 │   ├── frame_size.rs       # 原始帧期望长度
 │   └── storage.rs          # 截图/录像输出路径
 ├── platform/               # 平台/运行时观测
-│   ├── mod.rs              # MetricsPoint（相机与应用共用的采样类型）
+│   ├── mod.rs              # MetricsPoint + MetricsHistory（相机与应用共用的采样/曲线窗口）
 │   ├── metrics.rs          # 每相机 CPU / 堆内存（tracking-allocator）
 │   └── app_metrics.rs      # 应用 FPS / CPU / GPU / RSS（Linux GPU 读 DRM fdinfo）
 ├── util.rs                 # 跨层小工具：环境变量、字节格式化、panic 文案
@@ -245,10 +246,12 @@ src/
 │   ├── actions.rs          # 截图、录像、重试
 │   ├── camera_layout.rs    # 主次布局计算 + 位移/缩放动画
 │   ├── view.rs             # 左侧栏、选择器、Render
-│   ├── camera_tile.rs      # 相机磁贴、图像绘制、ROI 框
+│   ├── camera_tile.rs      # 相机磁贴状态、工具条与布局外壳
+│   ├── camera_overlay.rs   # 画面绘制、ROI 框与识别标签叠加
 │   ├── detection_label.rs  # 识别文字/底色随四角框旋转与画面内定位
 │   ├── format_select.rs    # 生成格式下拉选项 + 菜单（缓存由 CameraTile 持有）
-│   ├── camera_settings.rs  # 相机控制面板（滑动条 / Switch / Reset）
+│   ├── control_sliders.rs  # 数字控制项滑动条实体与 capabilities 同步
+│   ├── camera_settings.rs  # 相机控制面板（滑动条 / Switch / 重置）
 │   ├── notices.rs          # 后台错误 → GPUI Kit 通知（复用上游 toast）
 │   └── update.rs           # 更新状态、左下角入口、详情对话框
 ├── ui/                     # 可复用展示组件，不反向依赖 app
@@ -294,6 +297,7 @@ Canvas 绘制图像 + 绿色旋转框 + 随框旋转的识别文字
 - **资源采样不阻塞 UI**：应用级 CPU / GPU / RSS 在独立线程每秒采样，每相机 CPU 在采集线程采样；UI 接收后台线程推送的应用级 `MetricsPoint`，每相机 CPU/RAM 读取采集线程写入的原子值。
 - **背压策略**：UI 永远只取最新帧，不会因为渲染慢而排队积压。
 - **上游检测**：使用 zxing-cpp 的 TryHarder / TryRotate / TryInvert / TryDownscale / TryDenoise / ReturnErrors，减少手写图像算法和误报。
+- **减少重复分配**：vision worker 回收未缩放的 luma 缓冲；识别标签按文本、可用宽度和 DPI 缓存换行/字形结果；打开相机时优先复用枚举用的 nokhwa `Camera`，失败后才重新创建设备。
 - **资源释放**：每帧替换 `RenderImage` 时调用 `App::drop_image`，释放旧的 sprite atlas 贴图。
 - **设备占用**：`CaptureSession` Drop 时通知线程退出并 `join`；删除/禁用由后台 reaper 异步回收，重试会等待回收完成后再重新打开设备。
 
@@ -322,7 +326,8 @@ Canvas 绘制图像 + 绿色旋转框 + 随框旋转的识别文字
 - `tests/barcode_decode.rs` 使用真实 Code 128 图片（`tests/fixtures/code128.png`）验证端到端识别；
 - 把条码缩小后嵌入 1280×720 画面，验证小目标识别；
 - 旋转 90° 后验证返回四角框是倾斜的，而不是横平竖直；
-- 极小/模糊条码不产生覆盖大半画面的假 ROI。
+- 极小/模糊条码不产生覆盖大半画面的假 ROI；
+- `domain/camera.rs` 的单元测试覆盖格式组合规则；`tests/domain_rules.rs` / `tests/camera_registry.rs` 覆盖控制裁剪、帧校验和设备发现差量，不依赖硬件或 UI。
 
 > 低分辨率/强模糊的条码可能完全检测不到。这时优先提高相机分辨率、缩短曝光、改善对焦或让条码占画面更大比例，而不是继续堆图像算法。
 

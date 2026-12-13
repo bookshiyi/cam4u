@@ -43,8 +43,8 @@ pub fn sidebar_actions(stats: SidebarStats, cx: &mut Context<Cam4uApp>) -> AnyEl
 
     let snapshot_all = action_button("snapshot-all", IconName::Camera)
         .disabled(!stats.has_frames)
-        .accessibility_label("Save snapshots from all cameras")
-        .tooltip("Save a PNG from every camera")
+        .accessibility_label("保存所有相机截图")
+        .tooltip("从每台相机保存一张 PNG")
         .on_click(cx.listener(|app, _, window, cx| app.save_all_snapshots(window, cx)));
 
     let record_icon = if stats.recording_count > 0 {
@@ -56,14 +56,14 @@ pub fn sidebar_actions(stats: SidebarStats, cx: &mut Context<Cam4uApp>) -> AnyEl
         .danger()
         .disabled(stats.live_count == 0)
         .accessibility_label(if stats.recording_count > 0 {
-            "Stop all recordings"
+            "停止所有录像"
         } else {
-            "Start recording on all live cameras"
+            "对所有正在出流的相机开始录像"
         })
         .tooltip(if stats.recording_count > 0 {
-            "Stop all recordings"
+            "停止所有录像"
         } else {
-            "Start recording on all live cameras"
+            "对所有正在出流的相机开始录像"
         })
         .on_click(cx.listener(|app, _, window, cx| {
             app.toggle_all_recordings(window, cx);
@@ -81,8 +81,8 @@ pub fn sidebar_actions(stats: SidebarStats, cx: &mut Context<Cam4uApp>) -> AnyEl
             element.child(
                 Button::new("show-grid")
                     .icon(IconName::LayoutGrid)
-                    .accessibility_label("Back to grid")
-                    .tooltip("Back to grid")
+                    .accessibility_label("返回网格")
+                    .tooltip("返回网格")
                     .on_click(cx.listener(|app, _, _, cx| app.show_grid(cx))),
             )
         });
@@ -92,15 +92,9 @@ pub fn sidebar_actions(stats: SidebarStats, cx: &mut Context<Cam4uApp>) -> AnyEl
 
 pub fn empty_state(has_discovered: bool) -> AnyElement {
     let (title, description) = if has_discovered {
-        (
-            "No cameras selected",
-            "Enable at least one camera from the list on the left.",
-        )
+        ("未选择相机", "请在左侧列表勾选至少一台相机。")
     } else {
-        (
-            "No cameras found",
-            "Connect a camera. Devices are detected automatically.",
-        )
+        ("未发现相机", "请连接相机，设备会自动检测。")
     };
 
     Empty::new()

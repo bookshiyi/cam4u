@@ -363,7 +363,7 @@ impl ScanFormats {
         } else if self == Self::QR_ONLY {
             "仅二维码".to_string()
         } else if self == Self::BARCODES_ONLY {
-            "仅条形码".to_string()
+            "仅一维码".to_string()
         } else if self.len() == 1 {
             self.iter()
                 .next()
@@ -566,10 +566,24 @@ mod tests {
     }
 
     #[test]
+    fn barcode_group_is_all_formats_without_qr() {
+        let expected: Vec<_> = ScanFormat::ALL
+            .into_iter()
+            .filter(|format| *format != ScanFormat::QrCode)
+            .collect();
+        assert_eq!(ScanFormat::BARCODES.to_vec(), expected);
+        assert_eq!(
+            ScanFormats::BARCODES_ONLY.iter().collect::<Vec<_>>(),
+            expected
+        );
+        assert!(!ScanFormats::BARCODES_ONLY.contains(ScanFormat::QrCode));
+    }
+
+    #[test]
     fn scan_format_presets_have_readable_summaries() {
         assert_eq!(ScanFormats::NONE.summary(), "关闭");
         assert_eq!(ScanFormats::QR_ONLY.summary(), "仅二维码");
-        assert_eq!(ScanFormats::BARCODES_ONLY.summary(), "仅条形码");
+        assert_eq!(ScanFormats::BARCODES_ONLY.summary(), "仅一维码");
         assert!(ScanFormats::NONE.is_empty());
         assert!(!ScanFormats::QR_ONLY.contains(ScanFormat::Code128));
         assert!(ScanFormats::BARCODES_ONLY.contains(ScanFormat::Codabar));

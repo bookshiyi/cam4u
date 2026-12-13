@@ -3,7 +3,7 @@
 //! 用法：
 //! `CAM4U_CAMERA=USB2.0 CAM4U_DEBUG_DETECTIONS=1 RUST_LOG=cam4u=info cargo run --example detect`
 //!
-//! 叠加图保存到 `/tmp/cam4u_detect.png`：绿色为已解码，黄色为未解码候选。
+//! 叠加图保存到系统临时目录下的 `cam4u_detect.png`：绿色为已解码，黄色为未解码候选。
 
 use std::time::{Duration, Instant};
 
