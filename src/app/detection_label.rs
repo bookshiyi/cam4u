@@ -7,8 +7,8 @@ use std::f32::consts::{FRAC_PI_2, PI};
 use std::sync::Once;
 
 use gpui_kit::{
-    App, Bounds, PathBuilder, Pixels, Radians, SharedString, TextAlign, TextRun,
-    TransformationMatrix, Window, font as text_font, point, px,
+    App, Bounds, IndentAdjustment, LineFragment, PathBuilder, Pixels, Radians, SharedString,
+    TextAlign, TextRun, TransformationMatrix, Window, font as text_font, point, px,
 };
 
 use crate::domain::detection::{NormalizedQuad, normalize};
@@ -37,24 +37,83 @@ pub(super) fn paint(
     let font_size = px(12.0);
     let padding = px(4.0);
     let gap = px(4.0);
-    let text = SharedString::from(payload);
+    let font = text_font(".SystemUIFont");
+    let text_color: gpui_kit::Hsla = theme::text().into();
 
-    let line = window.text_system().shape_line(
-        text.clone(),
-        font_size,
-        &[TextRun {
-            len: text.len(),
-            font: text_font(".SystemUIFont"),
-            color: theme::text().into(),
-            ..TextRun::default()
-        }],
-        None,
-    );
+    // 换行宽度跟随条码长边，并限制在画面内；文字不会被拉得很远。
+    let frame_width = frame.size.width.as_f32();
+    let max_content_width =
+        (frame_width * 0.9 - padding.as_f32() * 2.0).max(font_size.as_f32() * 2.0);
+    let min_content_width = (font_size.as_f32() * 6.0).min(max_content_width);
+    let reading_edge = reading_edge_length(quad, detection, frame);
+    let wrap_width = px(reading_edge.clamp(min_content_width, max_content_width));
+    let sanitized = payload.replace(['\n', '\r'], " ");
+    if sanitized.trim().is_empty() {
+        return;
+    }
 
-    let text_width = line.width();
-    let text_height = line.ascent + line.descent;
+    let lines = {
+        let mut wrapper = cx.text_system().line_wrapper(font.clone(), font_size);
+        let fragments = [LineFragment::text(&sanitized)];
+        let mut lines = Vec::new();
+        let mut start = 0;
+        for boundary in wrapper.wrap_line(&fragments, wrap_width, IndentAdjustment::NoIndent) {
+            let end = boundary.ix.min(sanitized.len());
+            if end > start {
+                let line = sanitized[start..end].trim_end();
+                if !line.is_empty() {
+                    lines.push(line.to_string());
+                }
+                start = end;
+            }
+        }
+        if start < sanitized.len() {
+            let line = sanitized[start..].trim_end();
+            if !line.is_empty() {
+                lines.push(line.to_string());
+            }
+        }
+        if lines.is_empty() {
+            lines.push(sanitized);
+        }
+        const MAX_LABEL_LINES: usize = 6;
+        if lines.len() > MAX_LABEL_LINES {
+            lines.truncate(MAX_LABEL_LINES);
+            if let Some(last) = lines.last_mut() {
+                last.push('…');
+            }
+        }
+        lines
+    };
+
+    let shaped: Vec<_> = lines
+        .iter()
+        .map(|line| {
+            let text = SharedString::from(line.as_str());
+            window.text_system().shape_line(
+                text.clone(),
+                font_size,
+                &[TextRun {
+                    len: text.len(),
+                    font: font.clone(),
+                    color: text_color,
+                    ..TextRun::default()
+                }],
+                None,
+            )
+        })
+        .collect();
+    let Some(first_line) = shaped.first() else {
+        return;
+    };
+
+    let line_height = first_line.ascent + first_line.descent;
+    let text_width = shaped
+        .iter()
+        .map(|line| line.width())
+        .fold(px(0.0), |max, width| max.max(width));
     let label_width = text_width + padding * 2.0;
-    let label_height = text_height + padding * 2.0;
+    let label_height = line_height * shaped.len() as f32 + padding * 2.0;
 
     let placement = match quad {
         Some(quad) => placement_from_quad(&quad, frame, label_width, label_height, gap),
@@ -69,24 +128,31 @@ pub(super) fn paint(
 
     paint_background(window, placement, label_width, label_height);
 
-    let origin = point(
+    let top_left = point(
         placement.center.x - label_width / 2.0,
         placement.center.y - label_height / 2.0,
     );
     let transformation = rotation_about(placement.center, placement.angle, window.scale_factor());
-    if let Err(error) = line.paint_transformed(
-        origin,
-        label_height,
-        TextAlign::Center,
-        Some(label_width),
-        transformation,
-        window,
-        cx,
-    ) {
-        static PAINT_ERROR: Once = Once::new();
-        PAINT_ERROR.call_once(|| {
-            log::warn!("failed to paint detection label: {error:#}");
-        });
+    for (index, line) in shaped.iter().enumerate() {
+        let origin = point(
+            top_left.x,
+            top_left.y + padding + line_height * index as f32,
+        );
+        if let Err(error) = line.paint_transformed(
+            origin,
+            line_height,
+            TextAlign::Center,
+            Some(label_width),
+            transformation,
+            window,
+            cx,
+        ) {
+            static PAINT_ERROR: Once = Once::new();
+            PAINT_ERROR.call_once(|| {
+                log::warn!("failed to paint detection label: {error:#}");
+            });
+            break;
+        }
     }
 }
 
@@ -138,13 +204,39 @@ fn placement_from_quad(
     label_height: Pixels,
     gap: Pixels,
 ) -> LabelPlacement {
-    let points = quad.points().map(|point| {
+    placement_from_points(
+        quad_points(quad, frame),
+        frame,
+        label_width,
+        label_height,
+        gap,
+    )
+}
+
+fn quad_points(quad: &NormalizedQuad, frame: Bounds<Pixels>) -> [(f32, f32); 4] {
+    quad.points().map(|point| {
         (
             frame.origin.x.as_f32() + point.x * frame.size.width.as_f32(),
             frame.origin.y.as_f32() + point.y * frame.size.height.as_f32(),
         )
-    });
-    placement_from_points(points, frame, label_width, label_height, gap)
+    })
+}
+
+/// 条码读取方向（本地宽度边）的长度；文字换行宽度跟随它。
+fn reading_edge_length(
+    quad: Option<NormalizedQuad>,
+    detection: Bounds<Pixels>,
+    frame: Bounds<Pixels>,
+) -> f32 {
+    let Some(quad) = quad else {
+        return detection.size.width.as_f32();
+    };
+    let [top_left, top_right, bottom_right, bottom_left] = quad_points(&quad, frame);
+    distance(top_left, top_right).max(distance(bottom_left, bottom_right))
+}
+
+fn distance(a: (f32, f32), b: (f32, f32)) -> f32 {
+    ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
 }
 
 /// 根据检测框四角计算标签中心与旋转角。
@@ -421,6 +513,23 @@ mod tests {
             placement.angle,
             frame
         ));
+    }
+
+    #[test]
+    fn wrap_width_follows_the_reading_edge() {
+        let frame = bounds(0.0, 0.0, 640.0, 480.0);
+        let horizontal = quad((0.2, 0.2), (0.8, 0.2), (0.8, 0.3), (0.2, 0.3));
+        assert!(
+            (reading_edge_length(Some(horizontal), bounds(0.0, 0.0, 1.0, 1.0), frame) - 384.0)
+                .abs()
+                < 1e-3
+        );
+
+        let vertical = quad((0.4, 0.2), (0.4, 0.8), (0.5, 0.8), (0.5, 0.2));
+        assert!(
+            (reading_edge_length(Some(vertical), bounds(0.0, 0.0, 1.0, 1.0), frame) - 288.0).abs()
+                < 1e-3
+        );
     }
 
     #[test]

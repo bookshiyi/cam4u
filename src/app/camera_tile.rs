@@ -384,8 +384,13 @@ impl CameraTile {
                     });
                 }
 
-                let color: Hsla = theme::success().into();
                 for detection in detections.iter() {
+                    // 已解码用绿色；只检测到候选但没解出内容时用黄色警告。
+                    let color: Hsla = if detection.payload.is_some() {
+                        theme::success().into()
+                    } else {
+                        theme::warning().into()
+                    };
                     let rect = detection_bounds(detection.rect, image_bounds);
 
                     // 上游返回四角框时绘制旋转绿色框；没有角点时退回轴对齐框。
