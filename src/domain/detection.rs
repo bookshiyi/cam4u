@@ -268,6 +268,10 @@ impl ScanFormat {
         Self::Codabar,
     ];
 
+    /// 条码/二维码的展示名。
+    ///
+    /// `Code 128` / `EAN` / `UPC` / `ITF` / `Codabar` 是码制专有名称，保持原样，
+    /// 不做翻译；只有 QR 使用本地化名称。
     pub fn label(self) -> Cow<'static, str> {
         match self {
             Self::Code128 => Cow::Borrowed("Code 128"),

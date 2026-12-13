@@ -4,6 +4,10 @@
 //! 启动时读取一次系统语言：中文（`zh*`）用简体中文，其余语言回退到英文。
 //! 这样 `gpui-kit` / `gpui-component` 自带的组件文案也会跟着切换。
 //!
+//! 组件自己的文案（例如 gpui-component 内置的 `ui.yml`）由其自身的 rust-i18n
+//! 后端负责，这里只设置一次全局 locale，不重复手写；码制名称、`ffmpeg`、
+//! `PATH`、`Release` 等专有/技术名词也保持原样。
+//!
 //! 注意：`i18n!` 在编译期读取 `locales/`，但 Cargo 不会把该目录当作宏输入。
 //! 修改文案后如果增量构建没生效，`touch src/lib.rs` 或 `cargo clean -p cam4u`。
 
