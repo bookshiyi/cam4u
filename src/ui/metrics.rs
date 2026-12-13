@@ -9,52 +9,57 @@ use gpui_kit::{AnyElement, Hsla, SharedString, div, prelude::*, px};
 
 use crate::ui::theme;
 
-/// 一个时间点的资源占用。单个相机和应用汇总栏共用。
-#[derive(Clone, Copy, Default)]
-pub struct MetricsPoint {
-    pub fps: f32,
-    pub cpu: f32,
-    /// 相机磁贴里是进程 GPU 按帧吞吐量分摊的估算值；应用汇总栏是进程 GPU 实际值。
-    pub gpu: f32,
-    pub ram_bytes: u64,
-    /// GPU 数据是否可用；不可用时 UI 显示 `N/A`。
-    pub gpu_available: bool,
-}
+use crate::platform::MetricsPoint;
+use crate::util::{BYTES_PER_MIB, format_bytes};
 
-/// 把历史记录转换成图表需要的 `(序号, 值)`。
-pub fn chart_data(
-    history: &VecDeque<MetricsPoint>,
-    value: impl Fn(&MetricsPoint) -> f32,
-) -> Vec<(usize, f32)> {
-    history
-        .iter()
-        .enumerate()
-        .map(|(index, point)| (index, value(point)))
-        .collect()
+/// 每个指标保留的历史采样点数（1 秒一个点，即最近一分钟）。
+pub(crate) const HISTORY_LEN: usize = 60;
+
+/// 指标卡片的展示属性。
+struct MetricCard {
+    id: String,
+    title: &'static str,
+    value: String,
+    color: Hsla,
+    domain: Option<(f32, f32)>,
+    height: f32,
 }
 
 /// 一个指标卡片：标题 + 当前值 + 最近一分钟曲线。
-pub fn metric_card(
-    id: String,
-    title: &str,
-    value: String,
-    color: Hsla,
-    data: Vec<(usize, f32)>,
-    domain: Option<(f32, f32)>,
-    height: f32,
+///
+/// 直接把历史迭代器交给 `LineChart`，不再先生成中间 `Vec`；x 轴关闭时也让
+/// x 访问器返回静态空串，避免每个数据点分配一个 `String`。
+fn metric_card(
+    card: MetricCard,
+    history: &VecDeque<MetricsPoint>,
+    value_of: impl Fn(&MetricsPoint) -> f32,
 ) -> AnyElement {
-    let chart = if data.len() >= 2 {
-        let mut chart = LineChart::new(data)
-            .id(id)
-            .x(|(index, _)| index.to_string())
-            .y(|(_, value)| *value)
-            .stroke(color)
-            .linear()
-            .x_axis(false)
-            .grid(false)
-            .interactive(false)
-            .appear(false)
-            .y_padding(2.0, 2.0);
+    let MetricCard {
+        id,
+        title,
+        value,
+        color,
+        domain,
+        height,
+    } = card;
+
+    let chart = if history.len() >= 2 {
+        let mut chart = LineChart::new(
+            history
+                .iter()
+                .enumerate()
+                .map(|(index, point)| (index, value_of(point))),
+        )
+        .id(id)
+        .x(|_| "")
+        .y(|(_, value)| *value)
+        .stroke(color)
+        .linear()
+        .x_axis(false)
+        .grid(false)
+        .interactive(false)
+        .appear(false)
+        .y_padding(2.0, 2.0);
         if let Some((min, max)) = domain {
             chart = chart.y_domain(min, max);
         }
@@ -81,7 +86,7 @@ pub fn metric_card(
                         .text_xs()
                         .text_color(theme::muted())
                         .truncate()
-                        .child(SharedString::from(title.to_string())),
+                        .child(SharedString::from(title)),
                 )
                 .child(
                     div()
@@ -97,72 +102,136 @@ pub fn metric_card(
         .into_any_element()
 }
 
-pub fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = KIB * 1024.0;
-    const GIB: f64 = MIB * 1024.0;
-    let bytes = bytes as f64;
-
-    if bytes >= GIB {
-        format!("{:.1} GB", bytes / GIB)
-    } else if bytes >= MIB {
-        format!("{:.1} MB", bytes / MIB)
-    } else if bytes >= KIB {
-        format!("{:.0} KB", bytes / KIB)
+/// GPU 文本：不可用时显示 `N/A`，估算值加 `~` 前缀。
+pub(crate) fn format_gpu(value: f32, available: bool, estimated: bool) -> String {
+    if !available {
+        "N/A".to_string()
+    } else if estimated {
+        format!("~{value:.1}%")
     } else {
-        format!("{} B", bytes as u64)
+        format!("{value:.1}%")
     }
 }
 
-/// 左侧栏底部「Application」汇总栏：整个应用的实时值 + 最近一分钟曲线。
-pub fn metrics_column(current: MetricsPoint, history: &VecDeque<MetricsPoint>) -> AnyElement {
-    let gpu_value = if current.gpu_available {
-        format!("{:.1}%", current.gpu)
-    } else {
-        "N/A".to_string()
-    };
+/// FPS / CPU / GPU / RAM 四张指标卡，供相机磁贴和应用汇总栏共用。
+fn metric_cards(
+    id_prefix: &str,
+    current: MetricsPoint,
+    history: &VecDeque<MetricsPoint>,
+    height: f32,
+    cpu_domain: Option<(f32, f32)>,
+    gpu_label: String,
+) -> [AnyElement; 4] {
+    [
+        metric_card(
+            MetricCard {
+                id: format!("{id_prefix}-fps-chart"),
+                title: "FPS",
+                value: format!("{:.0}", current.fps),
+                color: theme::success().into(),
+                domain: None,
+                height,
+            },
+            history,
+            |point| point.fps,
+        ),
+        metric_card(
+            MetricCard {
+                id: format!("{id_prefix}-cpu-chart"),
+                title: "CPU",
+                value: format!("{:.0}%", current.cpu),
+                color: theme::warning().into(),
+                domain: cpu_domain,
+                height,
+            },
+            history,
+            |point| point.cpu,
+        ),
+        metric_card(
+            MetricCard {
+                id: format!("{id_prefix}-gpu-chart"),
+                title: "GPU",
+                value: gpu_label,
+                color: theme::qr().into(),
+                domain: Some((0.0, 100.0)),
+                height,
+            },
+            history,
+            |point| point.gpu,
+        ),
+        metric_card(
+            MetricCard {
+                id: format!("{id_prefix}-ram-chart"),
+                title: "RAM",
+                value: format_bytes(current.ram_bytes),
+                color: theme::memory().into(),
+                domain: None,
+                height,
+            },
+            history,
+            |point| (point.ram_bytes as f64 / BYTES_PER_MIB) as f32,
+        ),
+    ]
+}
 
+/// 相机磁贴底部：四张卡横向排列。
+pub(crate) fn metrics_row(
+    id_prefix: &str,
+    current: MetricsPoint,
+    history: &VecDeque<MetricsPoint>,
+    height: f32,
+    gpu_label: String,
+) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        // 单相机 CPU 上限约为单线程 100%，固定纵轴避免空闲抖动被放大。
+        .children(metric_cards(
+            id_prefix,
+            current,
+            history,
+            height,
+            Some((0.0, 100.0)),
+            gpu_label,
+        ))
+        .into_any_element()
+}
+
+/// 左侧栏底部「Application」汇总栏：整个应用的实时值 + 最近一分钟曲线。
+pub(crate) fn metrics_column(
+    current: MetricsPoint,
+    history: &VecDeque<MetricsPoint>,
+) -> AnyElement {
+    let gpu_label = format_gpu(current.gpu, current.gpu_available, false);
     div()
         .flex()
         .flex_col()
         .gap_3()
         .w_full()
         .min_w_0()
-        .child(metric_card(
-            "all-fps-chart".to_string(),
-            "FPS",
-            format!("{:.0}", current.fps),
-            theme::success().into(),
-            chart_data(history, |point| point.fps),
-            None,
-            42.0,
-        ))
-        .child(metric_card(
-            "all-cpu-chart".to_string(),
-            "CPU",
-            format!("{:.0}%", current.cpu),
-            theme::warning().into(),
-            chart_data(history, |point| point.cpu),
-            None,
-            42.0,
-        ))
-        .child(metric_card(
-            "all-gpu-chart".to_string(),
-            "GPU",
-            gpu_value,
-            theme::qr().into(),
-            chart_data(history, |point| point.gpu),
-            Some((0.0, 100.0)),
-            42.0,
-        ))
-        .child(metric_card(
-            "all-ram-chart".to_string(),
-            "RAM",
-            format_bytes(current.ram_bytes),
-            theme::memory().into(),
-            chart_data(history, |point| point.ram_bytes as f32 / 1_048_576.0),
-            None,
-            42.0,
-        ))
+        // 应用 CPU 是多线程总和，可能超过 100%，因此使用自适应纵轴。
+        .children(metric_cards("all", current, history, 42.0, None, gpu_label))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_labels_distinguish_unavailable_estimates_and_actuals() {
+        assert_eq!(format_gpu(0.0, false, false), "N/A");
+        assert_eq!(format_gpu(0.0, false, true), "N/A");
+        assert_eq!(format_gpu(3.25, true, false), "3.2%");
+        assert_eq!(format_gpu(3.25, true, true), "~3.2%");
+    }
+
+    #[test]
+    fn bytes_use_binary_units() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2 KB");
+        assert_eq!(format_bytes(3 * 1024 * 1024), "3.0 MB");
+        assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.0 GB");
+    }
 }

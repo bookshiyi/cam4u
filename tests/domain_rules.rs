@@ -27,7 +27,7 @@ fn frame_validates_bgra_layout() {
         height: 2,
         pixels: vec![0; 3 * 2 * 4],
         capture_fps: 30.0,
-        detections: Vec::new(),
+        detections: Default::default(),
     };
     assert!(frame.has_valid_pixels());
 }

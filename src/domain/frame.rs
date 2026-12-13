@@ -1,12 +1,18 @@
 //! 已解码的一帧画面。
 
+use std::sync::{Arc, OnceLock};
+
 use crate::domain::detection::Detection;
+
+/// 共享的空检测结果，避免没有识别结果时每帧分配一个新的 `Arc<Vec<_>>`。
+static EMPTY_DETECTIONS: OnceLock<Arc<Vec<Detection>>> = OnceLock::new();
 
 /// 一帧已解码为 BGRA8 的画面。
 ///
 /// 解码器输出 RGBA，采集线程在发布前统一转换为 GPUI `RenderImage`
 /// 所需的 BGRA 字节序；截图导出 PNG 时再交换回 RGBA。
-#[derive(Clone, Debug, PartialEq)]
+// 刻意不实现 `Clone`：帧包含完整像素缓冲，复制成本很高。
+#[derive(Debug, PartialEq)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
@@ -15,10 +21,19 @@ pub struct Frame {
     /// 采集侧的平滑帧率。
     pub capture_fps: f32,
     /// 当前帧的 ROI / 条码检测结果；没有结果时为空。
-    pub detections: Vec<Detection>,
+    ///
+    /// 用 `Arc` 共享给 UI，避免每一帧复制识别文本。
+    pub detections: Arc<Vec<Detection>>,
 }
 
 impl Frame {
+    /// 共享的空检测结果。
+    pub(crate) fn empty_detections() -> Arc<Vec<Detection>> {
+        EMPTY_DETECTIONS
+            .get_or_init(|| Arc::new(Vec::new()))
+            .clone()
+    }
+
     /// BGRA8 数据应有的字节数；尺寸溢出时返回 `None`。
     pub fn expected_pixel_len(width: u32, height: u32) -> Option<usize> {
         (width as usize)
@@ -67,7 +82,7 @@ mod tests {
             height: 2,
             pixels: vec![0; 16],
             capture_fps: 30.0,
-            detections: Vec::new(),
+            detections: Arc::default(),
         };
         assert!(frame.has_valid_pixels());
 

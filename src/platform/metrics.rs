@@ -1,7 +1,8 @@
 //! 每个相机线程的资源占用统计。
 //!
-//! - **CPU**：Linux 下轮询 `/proc/self/task/<tid>/stat`，按两次采样之间消耗的
-//!   CPU 时间计算占用率（单线程最高约 100%）。
+//! - **CPU**：Linux 下由采集线程每秒调用 [`CameraMetrics::sample_cpu`] 轮询
+//!   `/proc/self/task/<tid>/stat`，按两次采样之间消耗的 CPU 时间计算占用率
+//!   （单线程最高约 100%）；UI 只读取原子值。
 //! - **内存**：使用 [`tracking_allocator`] 的 allocation group 机制，把采集线程
 //!   里申请的堆内存记到对应相机；即使内存在 UI 线程释放，也会归还给原相机。
 //!   因此统计的是「该相机线程申请、当前仍然存活的 Rust 堆内存」。
@@ -11,11 +12,13 @@
 //! ffmpeg 录像子进程的 CPU/内存也不计入对应相机。
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicI32;
+use std::time::{Duration, Instant};
 
 use tracking_allocator::{AllocationGroupId, AllocationGroupToken, AllocationTracker};
 
@@ -82,8 +85,13 @@ pub fn init() {
 pub struct CameraMetrics {
     group: Option<AllocationGroupId>,
     cpu_percent_bits: AtomicU32,
+    /// 以下字段只在 Linux 采样线程 CPU 时使用。
+    #[cfg(target_os = "linux")]
     tid: AtomicI32,
+    #[cfg(target_os = "linux")]
     cpu_last: Mutex<Option<(Instant, u64)>>,
+    /// 最近一次成功采样 CPU 的时间；采集线程阻塞时 UI 据此显示 0。
+    last_cpu_at: Mutex<Option<Instant>>,
 }
 
 impl CameraMetrics {
@@ -99,8 +107,11 @@ impl CameraMetrics {
             Self {
                 group,
                 cpu_percent_bits: AtomicU32::new(0.0f32.to_bits()),
+                #[cfg(target_os = "linux")]
                 tid: AtomicI32::new(0),
+                #[cfg(target_os = "linux")]
                 cpu_last: Mutex::new(None),
+                last_cpu_at: Mutex::new(None),
             },
             token,
         )
@@ -120,6 +131,18 @@ impl CameraMetrics {
     /// 最近一次采样得到的 CPU 占用率（百分比）。
     pub fn cpu_percent(&self) -> f32 {
         f32::from_bits(self.cpu_percent_bits.load(Ordering::Relaxed))
+    }
+
+    /// 采样仍然新鲜时的 CPU 占用率；超过 3 秒没有新采样则返回 0。
+    ///
+    /// 采集线程阻塞在 `camera.frame()` 或已退出时，避免 UI 永远显示旧值。
+    pub fn cpu_percent_fresh(&self) -> f32 {
+        let fresh = self
+            .last_cpu_at
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some_and(|at| at.elapsed() <= Duration::from_secs(3));
+        if fresh { self.cpu_percent() } else { 0.0 }
     }
 
     /// 采集线程启动时调用：记录 TID 和第一次 CPU 基线。
@@ -153,6 +176,7 @@ impl CameraMetrics {
                 self.tid.store(0, Ordering::Relaxed);
                 self.cpu_percent_bits
                     .store(0.0f32.to_bits(), Ordering::Relaxed);
+                *self.last_cpu_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 return;
             };
 
@@ -168,6 +192,7 @@ impl CameraMetrics {
                 }
             }
             *last = Some((now, ticks));
+            *self.last_cpu_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
         }
     }
 }

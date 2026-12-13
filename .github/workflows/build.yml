@@ -26,8 +26,8 @@ jobs:
         include:
           # artifact 就是最终发布资产的基础名（target triple），
           # release 不再做重命名或 target 映射。
-          # 桌面/服务器一律用最新 GA 镜像：x86 走 -latest（自动跟随新版），
-          # ARM 没有 -latest 别名，显式钉到当前最新（Ubuntu 26.04 / Win11）。
+          # 桌面/服务器优先用最新 GA 镜像：x86 与 macOS arm64 走 -latest；
+          # Linux/Windows ARM 没有 -latest 别名，显式钉到当前最新（Ubuntu 26.04 / Win11）。
           - os: ubuntu-latest
             name: linux-x86_64
             target: x86_64-unknown-linux-gnu

@@ -1,6 +1,6 @@
 # cam4u
 
-基于 **Rust + GPUI（gpui-kit）** 的多 USB 相机实时预览程序。
+基于 **Rust + GPUI（gpui-kit，gpui-fast 后端）** 的多 USB 相机实时预览程序。
 
 [![CI](https://github.com/bookshiyi/cam4u/actions/workflows/ci.yml/badge.svg)](https://github.com/bookshiyi/cam4u/actions/workflows/ci.yml)
 
@@ -17,17 +17,18 @@ ROI 与条码识别已经接入，检测结果会实时叠加到相机预览上�
 ## 平台支持
 
 CI 和 release 都在 3 个 OS × 2 种架构上使用 GitHub 原生 ARM / x86 runner，统一跟随最新系统
-（当前对应 Ubuntu 26.04、Windows Server 2025、macOS 26，Intel 用 `macos-26-intel`）。
-CI 的 `fmt` / `clippy` 只在 `linux-x86_64` 跑一次。相机采集本身仍需在对应硬件上人工验证。
+（Linux 26.04、Windows x86 为 Server 2025、Windows ARM 为 Windows 11、macOS 26；
+Intel Mac 使用 `macos-26-intel`）。`fmt` / `test` / `clippy` 只在 `linux-x86_64`
+的 `integrity` job 跑一次；所有平台各自做 debug 编译。相机采集本身仍需在对应硬件上人工验证。
 
 | 平台 | CI 覆盖 | 相机采集 |
 | --- | --- | --- |
-| Linux x86_64 | ✅ build + test + clippy | ✅ nokhwa / V4L2 |
-| Linux aarch64 | ✅ build + test | ✅ nokhwa / V4L2 |
-| macOS arm64 | ✅ build + test | ✅ nokhwa / AVFoundation（需要相机权限） |
-| macOS x86_64 | ✅ build + test | ✅ nokhwa / AVFoundation（需要相机权限） |
-| Windows x86_64 | ✅ build + test | ✅ nokhwa / Media Foundation |
-| Windows ARM64 | ✅ build + test | ✅ nokhwa / Media Foundation |
+| Linux x86_64 | ✅ fmt + build + test + clippy | ✅ nokhwa / V4L2 |
+| Linux aarch64 | ✅ build | ✅ nokhwa / V4L2 |
+| macOS arm64 | ✅ build | ✅ nokhwa / AVFoundation（需要相机权限） |
+| macOS x86_64 | ✅ build | ✅ nokhwa / AVFoundation（需要相机权限） |
+| Windows x86_64 | ✅ build | ✅ nokhwa / Media Foundation |
+| Windows ARM64 | ✅ build | ✅ nokhwa / Media Foundation |
 
 采集统一走 `nokhwa`，Linux 使用 V4L2，macOS 使用 AVFoundation，Windows 使用 Media Foundation。
 macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app`，并自带
@@ -43,31 +44,31 @@ macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app
 - 响应式网格布局（1 / 2 / 3 列）
 - 单击画面把该相机放大为主画面、其余相机缩到底部边缘作为次要画面；再次点击主画面回到等分网格，`Grid` 也可返回网格
 - 主次画面切换使用真实的位移/缩放过渡：每台相机从原网格位置平滑移动到新位置；底部次要画面保持固定的最大尺寸并居中排列，空间不足时自动缩小，不会横向拉满
-- 每个相机信息条提供分辨率 / 帧率 / 格式 三个下拉框（共享相机真实 capabilities 约束），不再单独显示实时采集 FPS 文本；下拉框右侧的设置图标是打开设置面板的唯一入口，设置面板从右侧以与左侧栏一致的整列容器弹出
-- 每相机 CPU / GPU / 内存占用统计：最近一分钟 FPS / CPU / GPU / RAM 历史曲线（基于 gpui-kit 的 `LineChart`）
+- 每个相机信息条提供分辨率 / 帧率 / 格式 三个下拉框（共享相机真实 capabilities 约束）；信息条不再单独显示 FPS 文本，FPS 并入右侧指标面板；下拉框右侧的设置图标是打开设置面板的唯一入口，设置面板从右侧以与左侧栏一致的整列容器弹出
+- 每相机 CPU / GPU / 内存占用统计：最近一分钟 FPS / CPU / GPU / RAM 历史曲线（基于 gpui-kit 的 `LineChart`；每相机 CPU 采样目前仅在 Linux 实现）
   - 始终显示在相机信息条右侧，不再提供 Stats 隐藏/展开按钮
   - CPU：采集线程的 `/proc/self/task/<tid>/stat` 差值
-  - GPU：通过 `sysinfo` 的 `gpu` feature 读取进程 GPU 占用（Linux 走 DRM fdinfo，Windows 走 GPU Engine 计数器），再按「分辨率 × 帧率」分摊到各相机（单相机数值为估算）
+  - GPU：Linux 直接读 DRM fdinfo；Windows 用 `sysinfo` 的 GPU Engine 计数器，macOS 用 `sysinfo` 的 IORegistry/IOAccelerator 累计时间；进程 GPU 占用再按「分辨率 × 帧率」分摊到各相机（单相机数值为估算）
   - RAM：按采集线程归属的 Rust 堆内存（`tracking-allocator` 分配组；不含内核 mmap 缓冲、GPU 纹理和 ffmpeg 子进程）
 - 左侧栏底部「Application」汇总栏：整个应用的实时 FPS / CPU / GPU / RAM 和最近一分钟曲线
   - FPS：应用重绘帧率；CPU：进程 CPU（单核百分比，可超过 100%）
-  - RAM：进程 RSS；GPU：进程 GPU，依赖驱动暴露 DRM fdinfo / GPU Engine 计数，不可用时显示 `N/A`
-- 指标实现尽量复用上游：GPU 用 [sysinfo](https://crates.io/crates/sysinfo) 的 `gpu` feature，堆内存用 [tracking-allocator](https://crates.io/crates/tracking-allocator)，图表用 gpui-kit 的 `LineChart`，性能 HUD 用 `gpui-fps`
+  - RAM：进程 RSS（Linux 含 ffmpeg 等子进程，其他平台目前只统计主进程）；GPU：进程 GPU，依赖驱动暴露 DRM fdinfo / GPU Engine 计数，不可用时显示 `N/A`
+- 指标实现尽量复用上游：GPU 在非 Linux 用 [sysinfo](https://crates.io/crates/sysinfo)（Windows GPU Engine / macOS IOAccelerator）、Linux 直接读 DRM fdinfo，堆内存用 [tracking-allocator](https://crates.io/crates/tracking-allocator)，图表用 gpui-kit 的 `LineChart`，性能 HUD 用 `gpui-fps`
 - `gpui-fps` HUD 固定在整个窗口右上角，始终显示；HUD 自身支持展开/最小化，不再提供单独的显示/隐藏按钮
 - 设备自动检测：每 2 秒检查插拔；左侧栏上方的相机列表复选框选择启用哪些相机，未启用的相机不采集、不显示
 - 左侧栏：上方相机列表、相机列表下方的扫码检测码制选择（可逐项勾选 Code 128 / Code 39 / Code 93 / EAN / UPC / ITF / Codabar / 二维码，也可一键全部 / 一维码 / 二维码 / 关闭）、中间截图/录像/Grid 操作、下方 Application 资源图表
 - 单相机异常可在磁贴内点击“重试”，禁用其他相机释放带宽后会自动重试失败相机
-- 统一的错误处理：采集、录像、截图、格式切换、相机控制和更新错误都会生成同一条 `Issue`
+- 统一的错误处理：采集、录像、截图、格式切换和相机控制错误都会生成同一条 `Issue`
   （摘要 + 技术原因 + 处理建议），界面和日志使用同一份文案；致命相机错误显示在磁贴内，
-  非致命错误交给 GPUI Kit 通知，逐帧渲染错误会限流，避免刷屏
+  非致命错误交给 GPUI Kit 通知，逐帧渲染错误会限流，避免刷屏；更新错误在更新对话框内展示
 - 通过信息条上的设置按钮打开右侧设置面板，调节 nokhwa 提供的相机控制（亮度、对比度、曝光等）；数字项使用滑动条，开关项使用 Switch
   - 设置面板的 `Reset` 按钮会把相机控制恢复为驱动报告的默认值（不影响分辨率/格式/FPS）
   - 预览页信息条的分辨率 / 格式 / FPS 下拉框共享相机真实 capabilities；切换分辨率/格式时自动选择合法 FPS，不会产生相机不支持的组合
 - 截图：保存当前画面为 PNG
 - 录像：通过 ffmpeg 写成 MKV（MJPG 直接 copy，YUYV 编码为 H.264），不自己实现封装
-- 自动 ROI + 条形码/二维码识别：使用 [zxing-cpp](https://crates.io/crates/zxing-cpp) 的上游检测器，后台 vision 线程隔帧分析
+- 自动 ROI + 条形码/二维码识别：使用 [zxing-cpp](https://crates.io/crates/zxing-cpp) 的上游检测器，后台 vision 线程异步分析
   - 检测器直接返回四角定位；绿色框会拟合成真正的旋转矩形；一维码再沿短边扩展到完整条码高度，而不是只框住扫描线附近
-  - 识别成功后，条码内容直接绘制在四角框上方（顶部空间不足时放到下方）
+  - 识别成功后，内容字符串与底色框一起平行于条码长边（读取方向）旋转，贴着长边的上方或下方显示；自动选择不超出预览的方向，文字在底色框内居中
   - 低清晰度时上游可能返回「检测到但解码失败」的位置；找不到则返回空，不再手搓覆盖大半画面的假 ROI
   - 分析线程与采集线程解耦，队列容量 1；每帧都提交，识别慢时只丢旧分析请求，不影响预览帧率
   - 面向多相机 demo 做高召回：默认开启更努力的检测、旋转、反色、多尺度和去噪；检测到候选但解码失败时，会依次换用全局直方图和固定阈值二值化器重试
@@ -133,7 +134,7 @@ just release  # release 构建
 
 上面的 `CAM4U_*` 环境变量是 shell 语法；Windows PowerShell 下请用
 `$env:CAM4U_PROFILE=1` 这类写法。
-`CAM4U_PROFILE` / `CAM4U_DISABLE_VISION` 接受 `1/true/yes/on` 作为开启值，`0/false/no/off` 视为关闭。
+`CAM4U_PROFILE` / `CAM4U_DISABLE_VISION` / `CAM4U_UPDATE_DEV` 接受 `1/true/yes/on` 作为开启值，`0/false/no/off` 视为关闭。
 
 查看当前设备与支持格式：
 
@@ -155,8 +156,9 @@ cargo run --example probe
 打包、生成构建来源证明并创建 GitHub Release；检查失败则不会发布：
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+# <version> 必须与 Cargo.toml 的 version 一致
+git tag v<version>
+git push origin v<version>
 ```
 
 产物覆盖 Linux / macOS / Windows 的 x86_64 与 arm64。
@@ -183,7 +185,8 @@ SHA-256。`build.yml` 的 artifact 名直接使用 target triple（例如
 自动选择资产。更新说明使用清单里的 `notes_url`，流水线固定写成该版本的 Release 页面
 （`/releases/tag/vX.Y.Z`），客户端不再二次拼 URL，也不维护 `notes.md`。
 
-debug 构建默认不检查更新，避免开发时覆盖本地二进制。联调时可以指定自己的清单地址：
+debug 构建默认不检查更新，避免开发时覆盖本地二进制。联调时可以指定自己的清单地址
+（运行时覆盖只在 debug 构建或设置 `CAM4U_UPDATE_DEV=1` 时生效）：
 
 ```bash
 CAM4U_UPDATE_DEV=1 \
@@ -208,7 +211,7 @@ src/
 │   ├── frame.rs            # Frame 与 BGRA 校验
 │   ├── recording.rs        # 录像状态与统计
 │   └── error.rs            # CaptureError / Issue（统一摘要、细节、建议）
-├── capture/                # 采集适配器：nokhwa / ffmpeg / 平台设备
+├── capture/                # 采集适配器：nokhwa / ffmpeg
 │   ├── nokhwa.rs           # 枚举、格式协商/打开、后端类型转换
 │   ├── pipeline.rs         # 采集线程主循环 + vision worker 提交
 │   ├── profile.rs          # 可选预览分段计时
@@ -220,17 +223,20 @@ src/
 │   ├── frame_size.rs       # 原始帧期望长度
 │   └── storage.rs          # 截图/录像输出路径
 ├── platform/               # 平台/运行时观测
+│   ├── mod.rs              # MetricsPoint（相机与应用共用的采样类型）
 │   ├── metrics.rs          # 每相机 CPU / 堆内存（tracking-allocator）
-│   └── app_metrics.rs      # 应用 FPS / CPU / GPU / RSS（sysinfo）
+│   └── app_metrics.rs      # 应用 FPS / CPU / GPU / RSS（Linux GPU 读 DRM fdinfo）
+├── util.rs                 # 跨层小工具：环境变量、字节格式化、panic 文案
 ├── update.rs               # 更新服务：清单、下载、校验、替换（不依赖 GPUI）
 ├── app/                    # 应用编排 + GPUI 视图
-│   ├── mod.rs              # 根视图、生命周期、指标采样
+│   ├── mod.rs              # 应用编排、会话/指标/通知、生命周期
 │   ├── registry.rs         # 设备发现差量 + 用户启用状态
 │   ├── actions.rs          # 截图、录像、重试
 │   ├── camera_layout.rs    # 主次布局计算 + 位移/缩放动画
 │   ├── view.rs             # 左侧栏、选择器、Render
-│   ├── camera_tile.rs      # 相机磁贴、图像绘制、ROI/识别文字
-│   ├── format_select.rs    # 预览页格式下拉框 + 约束逻辑
+│   ├── camera_tile.rs      # 相机磁贴、图像绘制、ROI 框
+│   ├── detection_label.rs  # 识别文字/底色随四角框旋转与画面内定位
+│   ├── format_select.rs    # 生成格式下拉选项 + 菜单（缓存由 CameraTile 持有）
 │   ├── camera_settings.rs  # 相机控制面板（滑动条 / Switch / Reset）
 │   ├── notices.rs          # 后台错误 → GPUI Kit 通知（复用上游 toast）
 │   └── update.rs           # 更新状态、左下角入口、详情对话框
@@ -251,14 +257,14 @@ src/
 nokhwa 相机
    │  Camera::frame()
    ▼
-采集线程 ── 解码为 RGBA → 转 BGRA ── 隔帧提交到 vision worker
-   │                              │
-   │                              ▼
-   │                    灰度化 / 缩放
-   │                    → zxing-cpp 检测/识别 → 四角框 + 文本 → 结果邮箱
-   │                              │
-   ▼                              │
-邮箱只保存最新一帧（Mutex<Option<Frame>>）
+采集线程 ── 解码 RGBA → BGRA → 灰度化/缩放 ── 提交到容量 1 的 vision 队列
+   │                                             │
+   │                                             ▼
+   │                                        zxing-cpp 检测/识别
+   │                                        → 四角框 + 文本 → 结果邮箱
+   │                                             │
+   ▼                                             │
+邮箱保存最新一帧与状态（Mutex<MailboxState>）
    │
    ▼
 async-channel 唤醒（容量 1，合并通知）
@@ -267,21 +273,23 @@ async-channel 唤醒（容量 1，合并通知）
 GPUI 任务 ── 替换 RenderImage ── cx.notify()
    │
    ▼
-Canvas 绘制图像 + 绿色旋转框 + 紧邻框的识别文字
+Canvas 绘制图像 + 绿色旋转框 + 随框旋转的识别文字
 ```
 
 关键设计点：
 
 - **采集与 UI 解耦**：采集线程不接触 GPUI，UI 只消费 `CameraSnapshot`。
 - **采集与分析解耦**：`vision::VisionWorker` 独立线程，队列容量 1；识别慢时丢分析请求，不拖慢预览。
+- **资源采样不阻塞 UI**：应用级 CPU / GPU / RSS 在独立线程每秒采样，每相机 CPU 在采集线程采样；UI 接收后台线程推送的应用级 `MetricsPoint`，每相机 CPU/RAM 读取采集线程写入的原子值。
 - **背压策略**：UI 永远只取最新帧，不会因为渲染慢而排队积压。
 - **上游检测**：使用 zxing-cpp 的 TryHarder / TryRotate / TryInvert / TryDownscale / TryDenoise / ReturnErrors，减少手写图像算法和误报。
 - **资源释放**：每帧替换 `RenderImage` 时调用 `App::drop_image`，释放旧的 sprite atlas 贴图。
-- **设备占用**：`CaptureSession` Drop 时通知线程退出并 `join`，保证重试/重新启用前设备节点已关闭。
+- **设备占用**：`CaptureSession` Drop 时通知线程退出并 `join`；删除/禁用由后台 reaper 异步回收，重试会等待回收完成后再重新打开设备。
 
 ## 截图与录像
 
-- 截图和录像文件统一保存到 `~/Pictures/cam4u/`。
+- 截图和录像文件统一保存到系统图片目录下的 `cam4u` 子目录（通常是 `~/Pictures/cam4u/`，
+  Windows 为「图片」文件夹；无法定位时退回 `./cam4u`）。
 - 截图：`snapshot_<设备序号>_<毫秒时间戳>.png`
 - 录像：`record_<设备序号>_<毫秒时间戳>.mkv`，可直接用 mpv / VLC / ffplay 播放。
 - 截图/录像统一通过左侧栏的圆形按钮操作：拍照按钮保存全部画面截图，红色录像按钮对所有正在出流的相机同时开始/停止录像；录像中的磁贴会显示红色 `REC mm:ss`。
@@ -295,8 +303,8 @@ Canvas 绘制图像 + 绿色旋转框 + 紧邻框的识别文字
 1. **检测/识别**：`vision::decode` 使用 [zxing-cpp](https://crates.io/crates/zxing-cpp) 识别 Code 128 / Code 39 / Code 93 / EAN / UPC / ITF / Codabar / QR；左侧栏的扫码设置面板可以逐个开关码制，把检测限制到具体格式，也可以完全关闭。
 2. **旋转框**：上游返回四角坐标，`Detection.quad` 保存归一化四角框，UI 用描边路径绘制绿色旋转框。
 3. **低清晰度**：开启 `return_errors`；上游能找到候选位置但解不出内容时，只画绿色框、不显示文本。找不到就返回空，避免假 ROI。
-4. **数据流**：`VisionWorker` 独立线程分析，结果写入 `Frame::detections`；UI 在框上方绘制识别内容，顶部空间不足时绘制到框下方。
-5. **坐标**：`Detection.rect` 是四角框的轴对齐外接框，`Detection.quad` 是实际旋转框；两者都是 0..1 归一化坐标。
+4. **数据流**：`VisionWorker` 独立线程分析，结果写入 `Frame::detections`；重叠的重复框/候选框会先合并，UI 再在条码长边上方或下方绘制识别内容（空间不足时换边，并夹在画面内）；文字和底色框沿长边旋转，底色严格包住文字并在框内居中。
+5. **坐标**：`Detection.rect` 是裁剪到 0..1 的轴对齐外接框；`Detection.quad` 是实际旋转四角框，边缘点可能略超出 0..1，由 Canvas 绘制时裁剪。
 
 测试覆盖：
 

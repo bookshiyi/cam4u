@@ -21,6 +21,10 @@ pub struct FfmpegRecorder {
     tx: Option<SyncSender<Vec<u8>>>,
     writer: Option<JoinHandle<io::Result<()>>>,
     error: Arc<Mutex<Option<String>>>,
+    /// 写入线程回收的空闲缓冲；`push_frame` 优先复用，避免每帧重新分配。
+    /// 最多保留 2 个，避免长时间录像囤积过多整帧内存。
+    free_tx: mpsc::SyncSender<Vec<u8>>,
+    free_rx: mpsc::Receiver<Vec<u8>>,
     path: PathBuf,
     mjpeg_input: bool,
     frames: u64,
@@ -57,16 +61,20 @@ impl FfmpegRecorder {
             .ok_or_else(|| io::Error::other("ffmpeg stdin is unavailable"))?;
 
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(4);
+        let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(2);
         let error = Arc::new(Mutex::new(None));
         let writer_error = Arc::clone(&error);
+        let writer_free = free_tx.clone();
         let writer = thread::Builder::new()
             .name("camera-record".to_string())
-            .spawn(move || write_frames(stdin, child, rx, writer_error))?;
+            .spawn(move || write_frames(stdin, child, rx, writer_free, writer_error))?;
 
         Ok(Self {
             tx: Some(tx),
             writer: Some(writer),
             error,
+            free_tx,
+            free_rx,
             path: path.to_path_buf(),
             mjpeg_input,
             frames: 0,
@@ -92,9 +100,17 @@ impl FfmpegRecorder {
             ));
         };
 
-        match tx.try_send(data.to_vec()) {
+        // 复用写入线程归还的缓冲；没有空闲缓冲时才新建。
+        let mut buffer = self.free_rx.try_recv().unwrap_or_default();
+        buffer.clear();
+        buffer.extend_from_slice(data);
+
+        match tx.try_send(buffer) {
             Ok(()) => self.frames += 1,
-            Err(TrySendError::Full(_)) => self.dropped += 1,
+            Err(TrySendError::Full(buffer)) => {
+                self.dropped += 1;
+                self.recycle(buffer);
+            }
             Err(TrySendError::Disconnected(_)) => {
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
@@ -103,6 +119,11 @@ impl FfmpegRecorder {
             }
         }
         Ok(())
+    }
+
+    fn recycle(&self, buffer: Vec<u8>) {
+        // 池已满或接收端已销毁时直接丢弃缓冲。
+        let _ = self.free_tx.try_send(buffer);
     }
 
     /// 关闭队列，等待写入线程和 ffmpeg 退出。
@@ -145,6 +166,7 @@ fn write_frames(
     mut stdin: ChildStdin,
     mut child: Child,
     rx: mpsc::Receiver<Vec<u8>>,
+    free: mpsc::SyncSender<Vec<u8>>,
     error: Arc<Mutex<Option<String>>>,
 ) -> io::Result<()> {
     while let Ok(data) = rx.recv() {
@@ -155,6 +177,8 @@ fn write_frames(
             }
             return Err(write_error);
         }
+        // 写完后把缓冲还给采集线程；池已满或接收端销毁时直接丢弃。
+        let _ = free.try_send(data);
     }
 
     drop(stdin);

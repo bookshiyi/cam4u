@@ -60,7 +60,7 @@ fn grid_columns(count: usize) -> usize {
 }
 
 /// 计算一种布局下每台相机的位置。`focus` 为 `None` 时是等分网格，
-/// 否则该相机占主体、其余相机在底部排成固定宽度的小画面。
+/// 否则该相机占主体、其余相机在底部排成固定最大宽度的小画面。
 ///
 /// 调用方需保证 `focus` 要么为 `None`，要么存在于 `ids` 中。
 fn layout_rects(ids: &[&CameraId], focus: Option<&CameraId>, body: LayoutSize) -> Vec<TileRect> {

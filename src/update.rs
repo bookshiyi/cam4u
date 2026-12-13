@@ -1,7 +1,8 @@
-//! 更新服务：读取 GitHub Release 的 `latest.json`，下载、校验并替换当前二进制。
+//! 更新服务：读取 GitHub Release 的 `latest.json`，下载、校验并替换当前安装。
 //!
-//! 这一层不依赖 GPUI，方便单独测试；UI 状态、对话框和应用编排在
-//! [`crate::app::update`]。
+//! macOS 的发布包是 `cam4u.app` 目录，替换的是整个 app bundle，而不是单个二进制。
+//!
+//! 这一层不依赖 GPUI，方便单独测试；UI 状态、对话框和应用编排在 `app` 模块。
 //!
 //! 更新说明不单独维护文件：`latest.json` 的 `notes_url` 指向该版本的
 //! Release 页面，由发布流水线生成。
@@ -17,8 +18,28 @@ const DEFAULT_MANIFEST_URL: &str =
 /// 启动后延迟多久再检查，避免和相机枚举、首帧渲染抢资源。
 const STARTUP_DELAY: Duration = Duration::from_secs(3);
 
-pub(crate) fn manifest_url() -> &'static str {
-    option_env!("CAM4U_UPDATE_MANIFEST").unwrap_or(DEFAULT_MANIFEST_URL)
+/// 解析更新清单地址。
+///
+/// 运行时 `CAM4U_UPDATE_MANIFEST` 只在 debug 构建或显式设置 `CAM4U_UPDATE_DEV`
+/// 时生效，避免 release 用户被启动环境悄悄改到任意更新源。否则使用构建期常量，
+/// 最后回退到官方地址。
+pub(crate) fn manifest_url() -> String {
+    let allow_runtime_override =
+        cfg!(debug_assertions) || crate::util::env_flag("CAM4U_UPDATE_DEV");
+    if allow_runtime_override
+        && let Some(value) = std::env::var("CAM4U_UPDATE_MANIFEST")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    {
+        return value;
+    }
+
+    option_env!("CAM4U_UPDATE_MANIFEST")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_MANIFEST_URL)
+        .to_string()
 }
 
 #[derive(Clone, Debug)]
@@ -78,7 +99,7 @@ fn describe_error(error: &self_update::Error) -> String {
     }
 }
 
-fn updater_builder(manifest_url: &'static str) -> self_update::backends::manifest::UpdateBuilder {
+fn updater_builder(manifest_url: &str) -> self_update::backends::manifest::UpdateBuilder {
     let mut builder = self_update::backends::manifest::Update::configure();
     builder
         .manifest_url(manifest_url)
@@ -95,14 +116,14 @@ fn updater_builder(manifest_url: &'static str) -> self_update::backends::manifes
     builder
 }
 
-pub(crate) fn spawn_check(tx: Sender<UpdateEvent>, manifest_url: &'static str, delayed: bool) {
+pub(crate) fn spawn_check(tx: Sender<UpdateEvent>, manifest_url: String, delayed: bool) {
     std::thread::spawn(move || {
         if delayed {
             std::thread::sleep(STARTUP_DELAY);
         }
 
         let result = (|| -> Result<Option<AvailableUpdate>, String> {
-            let updater = updater_builder(manifest_url)
+            let updater = updater_builder(&manifest_url)
                 .build()
                 .map_err(|error| describe_error(&error))?;
             let release = updater
@@ -125,11 +146,11 @@ pub(crate) fn spawn_check(tx: Sender<UpdateEvent>, manifest_url: &'static str, d
     });
 }
 
-pub(crate) fn spawn_install(tx: Sender<UpdateEvent>, manifest_url: &'static str) {
+pub(crate) fn spawn_install(tx: Sender<UpdateEvent>, manifest_url: String) {
     std::thread::spawn(move || {
         let result = (|| -> Result<(), String> {
             let progress_tx = tx.clone();
-            let mut builder = updater_builder(manifest_url);
+            let mut builder = updater_builder(&manifest_url);
             builder.progress_callback(move |downloaded, total| {
                 let _ = progress_tx.try_send(UpdateEvent::Progress { downloaded, total });
             });

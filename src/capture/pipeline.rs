@@ -4,29 +4,31 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver as CommandReceiver;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use nokhwa::Buffer;
 use nokhwa::pixel_format::RgbAFormat;
-use nokhwa::utils::{FrameFormat, RequestedFormat, RequestedFormatType};
+use nokhwa::utils::FrameFormat;
 
 use super::CameraCommand;
 use super::decode;
 use super::fps::FpsMeter;
 use super::frame_size::expected_frame_size;
 use super::nokhwa::{
-    from_camera_control, from_camera_format, open_camera, read_capabilities, to_camera_format,
-    to_control_setter, to_known_control,
+    exact_request, from_camera_control, from_camera_format, open_camera, read_capabilities,
+    to_camera_format, to_control_setter, to_known_control,
 };
-use super::profile::{PreviewProfiler, env_flag};
+use super::profile::PreviewProfiler;
 use super::recording::FfmpegRecorder;
 use super::session::FramePublisher;
 use crate::domain::camera::{CameraInfo, CameraStatus, PixelFormat, StreamInfo};
 use crate::domain::detection::ScanFormats;
-use crate::domain::error::{Issue, Severity};
+use crate::domain::error::{CaptureError, Issue};
 use crate::domain::frame::{Frame, swap_red_blue};
 use crate::domain::recording::RecordingState;
+use crate::platform::metrics::CameraMetrics;
+use crate::util::{env_flag, format_bytes, panic_message};
 use crate::vision::VisionWorker;
 
 pub(super) fn run(
@@ -35,22 +37,43 @@ pub(super) fn run(
     stop: Arc<AtomicBool>,
     recording_rx: CommandReceiver<CameraCommand>,
     scan_formats: ScanFormats,
+    metrics: Arc<CameraMetrics>,
 ) {
     let result = catch_unwind(AssertUnwindSafe(|| {
-        capture_loop(&info, &publisher, &stop, recording_rx, scan_formats)
+        capture_loop(
+            &info,
+            &publisher,
+            &stop,
+            recording_rx,
+            scan_formats,
+            &metrics,
+        )
     }));
 
     match result {
         Ok(Ok(())) => {}
         Ok(Err(error)) if !stop.load(Ordering::Relaxed) => {
-            let issue = Issue::error(
-                format!("相机 {} 已停止", info.short_name()),
-                format!("{error:#}"),
-            )
-            .with_hint(
-                "请检查设备连接，然后点击画面上的“重试”；如果带宽不足，可以先停用其他相机。",
-            );
-            log_issue(&issue);
+            // 打开相机失败时保留 `CaptureError` 的结构化摘要/建议；
+            // 其他采集错误（取帧、解码等）用带相机名的通用文案。
+            let issue = match error.downcast_ref::<CaptureError>() {
+                Some(capture) => {
+                    let mut issue = capture.issue();
+                    if issue.hint.is_none() {
+                        issue = issue.with_hint(
+                            "请检查设备连接，然后点击画面上的“重试”；如果带宽不足，可以先停用其他相机。",
+                        );
+                    }
+                    issue
+                }
+                None => Issue::error(
+                    format!("相机 {} 已停止", info.short_name()),
+                    format!("{error:#}"),
+                )
+                .with_hint(
+                    "请检查设备连接，然后点击画面上的“重试”；如果带宽不足，可以先停用其他相机。",
+                ),
+            };
+            issue.log();
             // 致命错误只通过 CameraStatus 传递，避免磁贴和通知面板重复展示同一条错误。
             publisher.set_status(CameraStatus::Error(issue));
         }
@@ -62,29 +85,10 @@ pub(super) fn run(
                 detail,
             )
             .with_hint("请点击“重试”重新打开相机；如果问题重复出现，请查看日志并反馈。");
-            log_issue(&issue);
+            issue.log();
             publisher.set_status(CameraStatus::Error(issue));
         }
         Err(_) => {}
-    }
-}
-
-/// 从 panic payload 中取出可读信息，避免异常时只剩一句 “panicked”。
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    if let Some(message) = payload.downcast_ref::<&str>() {
-        (*message).to_string()
-    } else if let Some(message) = payload.downcast_ref::<String>() {
-        message.clone()
-    } else {
-        "采集线程发生未知异常".to_string()
-    }
-}
-
-fn log_issue(issue: &Issue) {
-    match issue.severity {
-        Severity::Error => log::error!("{}", issue.log_text()),
-        Severity::Warning => log::warn!("{}", issue.log_text()),
-        Severity::Info => log::info!("{}", issue.log_text()),
     }
 }
 
@@ -92,7 +96,7 @@ fn log_issue(issue: &Issue) {
 ///
 /// 日志和界面使用同一份 `Issue`，避免两边对同一个错误有不同描述。
 fn report(publisher: &FramePublisher, issue: Issue) {
-    log_issue(&issue);
+    issue.log();
     publisher.report_issue(issue);
 }
 
@@ -102,8 +106,9 @@ fn capture_loop(
     stop: &AtomicBool,
     recording_rx: CommandReceiver<CameraCommand>,
     mut scan_formats: ScanFormats,
+    metrics: &CameraMetrics,
 ) -> Result<()> {
-    let (mut camera, mut format) = open_camera(info).map_err(|error| anyhow!(error.to_string()))?;
+    let (mut camera, mut format) = open_camera(info).map_err(anyhow::Error::from)?;
 
     log::info!(
         "camera {} streaming {} ({} fps)",
@@ -139,10 +144,16 @@ fn capture_loop(
         }
     };
     let mut profiler = PreviewProfiler::from_env(label);
+    let mut metrics_tick = Instant::now();
 
     loop {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
+        }
+        // 线程 CPU 采样在自己的采集线程里完成，避免 UI 线程读 /proc。
+        if metrics_tick.elapsed() >= Duration::from_secs(1) {
+            metrics.sample_cpu();
+            metrics_tick = Instant::now();
         }
         let loop_started = Instant::now();
 
@@ -186,9 +197,7 @@ fn capture_loop(
                                 "请确认已安装 ffmpeg 并位于 PATH 中，同时检查输出目录是否可写。",
                             );
                             report(publisher, issue);
-                            publisher.set_recording(RecordingState::Error(
-                                "无法开始录像，详情见通知。".to_string(),
-                            ));
+                            publisher.set_recording(RecordingState::Error);
                         }
                     }
                 }
@@ -197,13 +206,13 @@ fn capture_loop(
                         match active.finalize() {
                             Ok(summary) => {
                                 log::info!(
-                                    "camera {}: recording saved to {} ({} frames, {} dropped, {:.1}s, {:.1} MB)",
+                                    "camera {}: recording saved to {} ({} frames, {} dropped, {:.1}s, {})",
                                     info.name,
                                     summary.path.display(),
                                     summary.frames,
                                     summary.dropped,
                                     summary.duration.as_secs_f32(),
-                                    summary.bytes as f64 / 1_048_576.0
+                                    format_bytes(summary.bytes)
                                 );
                                 publisher.set_recording(RecordingState::Idle);
                             }
@@ -216,9 +225,7 @@ fn capture_loop(
                                     "录像可能不完整。请检查磁盘空间和输出目录权限，然后重新录像。",
                                 );
                                 report(publisher, issue);
-                                publisher.set_recording(RecordingState::Error(
-                                    "录像文件写入失败，详情见通知。".to_string(),
-                                ));
+                                publisher.set_recording(RecordingState::Error);
                             }
                         }
                     } else {
@@ -232,22 +239,20 @@ fn capture_loop(
                     }
                 }
                 CameraCommand::SetFormat(requested) => {
-                    if let Some(mut active) = recorder.take() {
-                        if let Err(error) = active.finalize() {
-                            report(
-                                publisher,
-                                Issue::warning(
-                                    format!(
-                                        "相机 {} 切换格式前未能正常结束录像",
-                                        info.short_name()
-                                    ),
-                                    error.to_string(),
-                                )
-                                .with_hint("录像文件可能不完整，请检查磁盘和 ffmpeg 状态。"),
-                            );
-                        }
-                        publisher.set_recording(RecordingState::Idle);
+                    if let Some(mut active) = recorder.take()
+                        && let Err(error) = active.finalize()
+                    {
+                        report(
+                            publisher,
+                            Issue::warning(
+                                format!("相机 {} 切换格式前未能正常结束录像", info.short_name()),
+                                error.to_string(),
+                            )
+                            .with_hint("录像文件可能不完整，请检查磁盘和 ffmpeg 状态。"),
+                        );
                     }
+                    // 无论之前是否在录像，都清掉可能残留的录制错误状态。
+                    publisher.set_recording(RecordingState::Idle);
 
                     if let Err(error) = camera.stop_stream() {
                         report(
@@ -260,26 +265,7 @@ fn capture_loop(
                         );
                     }
 
-                    let Some(camera_format) = to_camera_format(&requested) else {
-                        report(
-                            publisher,
-                            Issue::error(
-                                format!("相机 {} 不接受所选格式", info.short_name()),
-                                requested.to_string(),
-                            )
-                            .with_hint("请选择其他分辨率、像素格式或帧率后重试。"),
-                        );
-                        if let Err(error) = camera.open_stream() {
-                            return Err(anyhow!("restore stream after invalid format: {error}"));
-                        }
-                        continue;
-                    };
-
-                    let formats = [camera_format.format()];
-                    let request = RequestedFormat::with_formats(
-                        RequestedFormatType::Exact(camera_format),
-                        &formats,
-                    );
+                    let request = exact_request(to_camera_format(&requested));
 
                     match camera.set_camera_requset(request) {
                         Ok(updated) => match camera.open_stream() {
@@ -365,13 +351,15 @@ fn capture_loop(
 
                     match camera.camera_control(nokhwa_id) {
                         Ok(control) => {
-                            if let Some(info) = from_camera_control(&control) {
-                                let active = Arc::make_mut(&mut capabilities);
+                            if let Some(control_info) = from_camera_control(&control) {
+                                // 始终发布新的 Arc，让 UI 能可靠地通过指针变化刷新控件。
+                                let mut updated = (*capabilities).clone();
                                 if let Some(existing) =
-                                    active.controls.iter_mut().find(|item| item.id == id)
+                                    updated.controls.iter_mut().find(|item| item.id == id)
                                 {
-                                    *existing = info;
+                                    *existing = control_info;
                                 }
+                                capabilities = Arc::new(updated);
                                 publisher.set_capabilities(Arc::clone(&capabilities));
                             }
                         }
@@ -401,10 +389,13 @@ fn capture_loop(
         let decode_started = Instant::now();
         let resolution = buffer.resolution();
         let frame_format = buffer.source_frame_format();
-        let mjpeg =
+        // MJPEG 的 buffer 可能带尾部填充：只截断一次，解码和录像复用同一段数据。
+        let mjpeg_payload =
             (frame_format == FrameFormat::MJPEG).then(|| decode::mjpeg_payload(buffer.buffer()));
         let mut decoded = match frame_format {
-            FrameFormat::MJPEG => decode::decode_mjpeg(buffer.buffer())?,
+            FrameFormat::MJPEG => {
+                decode::decode_mjpeg(mjpeg_payload.expect("MJPEG payload is present"))?
+            }
             FrameFormat::YUYV => {
                 decode::decode_yuyv(buffer.buffer(), resolution.width_x, resolution.height_y)?
             }
@@ -430,7 +421,10 @@ fn capture_loop(
         let decode_elapsed = decode_started.elapsed();
 
         if let Some(active) = recorder.as_mut()
-            && let Err(error) = active.push_frame(mjpeg.unwrap_or(buffer.buffer()), &decoded.pixels)
+            && let Err(error) = active.push_frame(
+                mjpeg_payload.unwrap_or_else(|| buffer.buffer()),
+                &decoded.pixels,
+            )
         {
             report(
                 publisher,
@@ -440,9 +434,7 @@ fn capture_loop(
                 )
                 .with_hint("请检查 ffmpeg 进程和磁盘空间，然后重新开始录像。"),
             );
-            publisher.set_recording(RecordingState::Error(
-                "录像写入失败，详情见通知。".to_string(),
-            ));
+            publisher.set_recording(RecordingState::Error);
             recorder = None;
         }
 
@@ -452,20 +444,17 @@ fn capture_loop(
             height: decoded.height,
             pixels: decoded.pixels,
             capture_fps: fps_meter.tick(),
-            detections: Vec::new(),
+            detections: Frame::empty_detections(),
         };
 
         // 分析走独立线程，队列容量为 1；每帧都提交，工作线程忙时自然丢弃旧请求，
         // 保证尽量用最新画面识别，同时不拖慢取帧。
         let vision_started = Instant::now();
-        if let Some(vision) = &vision {
-            if scan_formats.is_empty() {
-                // 没有选中任何码制时不提交分析，也不读取旧结果，避免残留的绿框。
-                frame.detections.clear();
-            } else {
-                vision.submit(&frame, scan_formats);
-                frame.detections = vision.latest();
-            }
+        if let Some(vision) = &vision
+            && !scan_formats.is_empty()
+        {
+            vision.submit(&frame, scan_formats);
+            frame.detections = vision.latest();
         }
         let vision_elapsed = vision_started.elapsed();
 

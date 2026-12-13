@@ -51,8 +51,9 @@ impl Cam4uApp {
             } else {
                 format!("有 {} 张截图保存失败", failed.len())
             };
-            let issue = Issue::error(summary, detail)
-                .with_hint("请检查 ~/Pictures/cam4u 目录是否存在且可写，并确认磁盘空间充足。");
+            let issue = Issue::error(summary, detail).with_hint(
+                "请检查系统图片目录下的 cam4u 文件夹是否存在且可写，并确认磁盘空间充足。",
+            );
             log::error!("saved {saved} snapshot(s); {}", issue.log_text());
             // 失败统一走 GPUI Kit 通知；toast 只承载成功/信息类反馈。
             self.show_issue(issue);
@@ -130,7 +131,7 @@ impl Cam4uApp {
         };
         let issue = Issue::error(summary, detail)
             .with_hint("相机采集线程可能已退出；请点击画面上的“重试”重新连接后再试。");
-        log::error!("{}", issue.log_text());
+        issue.log();
         self.show_issue(issue);
     }
 
@@ -144,10 +145,19 @@ impl Cam4uApp {
             return;
         };
 
-        self.remove_camera(device, cx);
-        self.start_camera(info, cx);
-        self.sort_cameras();
-        cx.notify();
+        // 等待旧会话真正关闭后再重新打开，避免同一个设备节点仍被占用。
+        let reaped = self.remove_camera(device, cx);
+        cx.spawn(async move |this, cx| {
+            if let Some(reaped) = reaped {
+                let _ = reaped.recv().await;
+            }
+            let _ = this.update(cx, |app, cx| {
+                app.start_camera(info, cx);
+                app.sort_cameras();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 重启所有处于 Error 状态的已启用相机（例如带宽释放后）。

@@ -12,7 +12,8 @@ pub enum RecordingState {
         path: PathBuf,
         started_at: Instant,
     },
-    Error(String),
+    /// 录像失败；具体原因通过 [`crate::domain::error::Issue`] 通知展示。
+    Error,
 }
 
 impl RecordingState {
@@ -51,7 +52,6 @@ mod tests {
 
     #[test]
     fn error_is_not_recording() {
-        let state = RecordingState::Error("ffmpeg missing".to_string());
-        assert!(!state.is_recording());
+        assert!(!RecordingState::Error.is_recording());
     }
 }

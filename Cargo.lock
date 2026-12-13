@@ -2464,7 +2464,7 @@ dependencies = [
  "async-channel",
  "data-url",
  "futures",
- "gpui-pre",
+ "gpui-fast",
  "gpui-pre-macros",
  "gpui-pre-sum-tree",
  "html5ever",
@@ -2506,8 +2506,8 @@ dependencies = [
  "enum-iterator",
  "gpui-base",
  "gpui-component-macros",
+ "gpui-fast",
  "gpui-kit-assets",
- "gpui-pre",
  "gpui-pre-macros",
  "gpui-pre-sum-tree",
  "instant",
@@ -2578,6 +2578,7 @@ dependencies = [
  "gpui-pre-shared-string",
  "gpui-pre-sum-tree",
  "gpui-pre-util",
+ "hdrhistogram",
  "heapless",
  "icu_segmenter",
  "image",
@@ -2617,6 +2618,7 @@ dependencies = [
  "uuid",
  "waker-fn",
  "windows 0.62.2",
+ "zed-scap",
 ]
 
 [[package]]
@@ -2899,7 +2901,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bdaf8c13287da2cadc75369ced95d787a5af627b4effc128abaed7bff153391d"
 dependencies = [
  "core-graphics 0.24.0",
- "gpui-pre",
+ "gpui-fast",
  "libc",
  "objc2-core-foundation",
  "objc2-io-kit",
@@ -2918,12 +2920,12 @@ checksum = "87ca0063ec744a635833b5fa3e4b73d9cb2decc8de286e7132d02dc54ae104aa"
 dependencies = [
  "gpui-base",
  "gpui-component",
+ "gpui-fast",
  "gpui-fast-platform",
+ "gpui-fast-web",
  "gpui-kit-assets",
- "gpui-pre",
  "gpui-pre-macros",
  "gpui-pre-platform",
- "gpui-pre-web",
 ]
 
 [[package]]
@@ -2933,7 +2935,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "74055c3cbad7e5a496ba680d688854d63684bda070af782ebeeba655b3259eb1"
 dependencies = [
  "anyhow",
- "gpui-pre",
+ "gpui-fast",
  "gpui-pre-reqwest",
  "log",
  "rust-embed",
@@ -2965,7 +2967,6 @@ dependencies = [
  "gpui-pre-shared-string",
  "gpui-pre-sum-tree",
  "gpui-pre-util",
- "hdrhistogram",
  "heapless",
  "icu_segmenter",
  "image",

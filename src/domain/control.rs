@@ -80,13 +80,6 @@ impl ControlInfo {
         }
     }
 
-    pub fn can_step(&self) -> bool {
-        matches!(
-            self.kind,
-            ControlKind::Integer { .. } | ControlKind::Enum { .. }
-        )
-    }
-
     /// 基于当前值计算向前/向后一步的新值。
     ///
     /// 整数会裁剪到 `[min, max]`，枚举会在候选值之间循环；
@@ -162,7 +155,6 @@ mod tests {
         };
         assert_eq!(control.adjust(true), Some(ControlValue::Boolean(false)));
         assert_eq!(control.value_label(), "On");
-        assert!(!control.can_step());
     }
 
     #[test]

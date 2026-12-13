@@ -25,7 +25,9 @@ impl NormalizedPoint {
     }
 }
 
-/// 相对于画面尺寸的归一化矩形，所有字段范围都是 `0.0..=1.0`。
+/// 相对于画面尺寸的归一化矩形。
+///
+/// 字段是公开的，约定落在 `0.0..=1.0`；需要保证时调用 [`NormalizedRect::clamped`]。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NormalizedRect {
     pub x: f32,
@@ -35,6 +37,18 @@ pub struct NormalizedRect {
 }
 
 impl NormalizedRect {
+    /// 面积（负尺寸按 0 处理）。
+    pub fn area(self) -> f32 {
+        self.width.max(0.0) * self.height.max(0.0)
+    }
+
+    /// 与另一个矩形的交集面积。
+    pub fn intersection_area(self, other: Self) -> f32 {
+        let width = (self.x + self.width).min(other.x + other.width) - self.x.max(other.x);
+        let height = (self.y + self.height).min(other.y + other.height) - self.y.max(other.y);
+        (width.max(0.0)) * (height.max(0.0))
+    }
+
     /// 裁剪到画面范围内。
     pub fn clamped(self) -> Self {
         let x = self.x.clamp(0.0, 1.0);
@@ -345,7 +359,7 @@ pub enum DetectionKind {
 /// 一帧画面上的一个检测结果。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Detection {
-    /// 轴对齐外接框，主要用于文字定位和兜底绘制。
+    /// 四角框的轴对齐外接框；无四角信息时用于定位，也用于轴对齐绘制。
     pub rect: NormalizedRect,
     /// 拟合/扩展后的旋转矩形；绘制绿色框时优先使用。
     pub quad: Option<NormalizedQuad>,
@@ -387,6 +401,33 @@ mod tests {
         assert_eq!(rect.y, 1.0);
         assert_eq!(rect.width, 0.0);
         assert_eq!(rect.height, 0.0);
+    }
+
+    #[test]
+    fn rect_area_and_intersection_are_geometric() {
+        let a = NormalizedRect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.5,
+            height: 0.4,
+        };
+        let b = NormalizedRect {
+            x: 0.25,
+            y: 0.2,
+            width: 0.5,
+            height: 0.4,
+        };
+        assert!((a.area() - 0.2).abs() < 1e-6);
+        assert!((a.intersection_area(b) - 0.25 * 0.2).abs() < 1e-6);
+        assert_eq!(
+            a.intersection_area(NormalizedRect {
+                x: 1.0,
+                y: 1.0,
+                width: 0.1,
+                height: 0.1,
+            }),
+            0.0
+        );
     }
 
     #[test]

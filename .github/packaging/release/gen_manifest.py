@@ -2,8 +2,8 @@
 """Generate the update manifest and release body from the packaged assets.
 
 Build artifacts already use target-triple names, e.g.
-`cam4u-x86_64-unknown-linux-gnu`. This script only archives metadata around
-those files; it does not maintain a separate target mapping.
+`cam4u-x86_64-unknown-linux-gnu`. This script hashes the archives and derives
+platform labels/order for the release body; it never renames the assets.
 """
 
 from __future__ import annotations

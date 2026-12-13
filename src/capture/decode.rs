@@ -18,8 +18,8 @@ pub struct DecodedFrame {
     pub pixels: Vec<u8>,
 }
 
+/// 解码一段完整的 JPEG 数据（调用方应先用 [`mjpeg_payload`] 去掉设备填充）。
 pub fn decode_mjpeg(data: &[u8]) -> Result<DecodedFrame> {
-    let data = mjpeg_payload(data);
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
     let mut decoder = JpegDecoder::new_with_options(std::io::Cursor::new(data), options);
     let pixels = decoder

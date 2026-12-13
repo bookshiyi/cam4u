@@ -1,5 +1,7 @@
 //! 根视图、左侧栏、相机选择器和 Render。
 
+use std::sync::atomic::Ordering;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
@@ -16,6 +18,7 @@ use super::camera_layout::{LayoutSize, animated_camera_layout};
 use super::camera_settings::settings_view;
 use super::registry::CameraRegistry;
 use super::update;
+use crate::domain::camera::CameraInfo;
 use crate::domain::detection::{ScanFormat, ScanFormats};
 use crate::ui::{metrics, theme};
 
@@ -111,14 +114,18 @@ pub fn empty_state(has_discovered: bool) -> AnyElement {
 }
 
 /// 左侧栏相机选择器：勾选才显示并启动对应相机。
-pub fn camera_selector(registry: &CameraRegistry, cx: &mut Context<Cam4uApp>) -> AnyElement {
+pub fn camera_selector(
+    infos: &[&CameraInfo],
+    registry: &CameraRegistry,
+    cx: &mut Context<Cam4uApp>,
+) -> AnyElement {
     div()
         .flex()
         .flex_col()
         .items_start()
         .gap_2()
         .min_w_0()
-        .children(registry.sorted_infos().into_iter().map(|info| {
+        .children(infos.iter().map(|info| {
             let device = info.id.clone();
             let checked = registry.is_enabled(&device);
             Checkbox::new(SharedString::from(format!("camera-toggle-{}", info.id)))
@@ -297,17 +304,30 @@ fn camera_canvas_size(
 
 impl Render for Cam4uApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.app_metrics.record_frame();
+        self.frames.fetch_add(1, Ordering::Relaxed);
         self.flush_notices(window, cx);
 
         // 侧栏宽度跟随最长的设备名，并给勾选框、内边距和操作按钮留出余量。
-        let device_name_width = self
-            .registry
-            .sorted_infos()
-            .into_iter()
-            .map(|info| text_width(window, info.short_name(), px(14.0)))
-            .fold(0.0_f32, f32::max);
-        let sidebar_width = px((device_name_width + 56.0).max(160.0));
+        // 结果缓存到 Cam4uApp，设备集合或 DPI 变化时失效，避免每帧重新排版文本。
+        let scale = window.scale_factor();
+        if self.sidebar_scale != Some(scale) {
+            self.sidebar_scale = Some(scale);
+            self.sidebar_width = None;
+        }
+        let sidebar_width = px(if let Some(width) = self.sidebar_width {
+            width
+        } else {
+            let device_name_width = self
+                .registry
+                .discovered()
+                .values()
+                .map(|info| text_width(window, info.short_name(), px(14.0)))
+                .fold(0.0_f32, f32::max);
+            let width = (device_name_width + 56.0).max(160.0);
+            self.sidebar_width = Some(width);
+            width
+        });
+        let infos = self.registry.sorted_infos();
 
         // 设置栏是否真正渲染，也决定相机会不会为它让出宽度。
         let settings_tile = self.settings_tile();
@@ -336,8 +356,7 @@ impl Render for Cam4uApp {
         };
         let settings_sidebar =
             settings_tile.map(|tile| settings_view(tile, &self.control_sliders, cx));
-        let selector =
-            (!self.registry.discovered().is_empty()).then(|| camera_selector(&self.registry, cx));
+        let selector = (!infos.is_empty()).then(|| camera_selector(&infos, &self.registry, cx));
         let update_overlay = self
             .update
             .dialog_open
@@ -367,7 +386,10 @@ impl Render for Cam4uApp {
             .flex_col()
             .items_center()
             .gap_2()
-            .child(metrics::metrics_column(self.summary, &self.summary_history))
+            .child(metrics::metrics_column(
+                self.summary(),
+                &self.summary_history,
+            ))
             .child(update::sidebar_update_controls(&self.update, cx));
 
         let sidebar = div()

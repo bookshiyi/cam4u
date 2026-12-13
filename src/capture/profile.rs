@@ -6,6 +6,8 @@
 
 use std::time::{Duration, Instant};
 
+use crate::util::env_flag;
+
 const REPORT_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
@@ -35,19 +37,6 @@ impl Default for PreviewProfiler {
             started: Instant::now(),
         }
     }
-}
-
-pub(crate) fn env_flag(name: &str) -> bool {
-    std::env::var(name)
-        .map(|value| parse_flag(&value))
-        .unwrap_or(false)
-}
-
-fn parse_flag(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
 }
 
 impl PreviewProfiler {
@@ -104,20 +93,5 @@ impl PreviewProfiler {
         self.publish = Duration::ZERO;
         self.frame_total = Duration::ZERO;
         self.started = Instant::now();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_truthy_and_falsy_flags() {
-        for value in ["1", "true", "TRUE", "yes", "on"] {
-            assert!(parse_flag(value), "{value} should be true");
-        }
-        for value in ["0", "false", "no", "off", ""] {
-            assert!(!parse_flag(value), "{value} should be false");
-        }
     }
 }

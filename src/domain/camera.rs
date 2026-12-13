@@ -52,7 +52,7 @@ pub struct CameraInfo {
     /// 后端附加信息，Linux 下通常是 `/dev/videoN`；没有时为空。
     pub location: String,
     /// 采集适配器私有的设备句柄（例如 `nokhwa` 的 `CameraIndex` 编码）。
-    pub backend_id: String,
+    pub(crate) backend_id: String,
 }
 
 impl CameraInfo {
@@ -88,8 +88,11 @@ impl CameraInfo {
     }
 }
 
-/// 相机像素格式。未知格式保留原始名称，避免丢失后端信息。
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// 相机像素格式。
+///
+/// 只包含 nokhwa 后端可能返回的格式；后端新增格式时这里会编译失败，
+/// 从而强制在适配层补上映射，而不是悄悄落到一个未处理的 `Other`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PixelFormat {
     Mjpeg,
     Yuyv,
@@ -97,21 +100,10 @@ pub enum PixelFormat {
     Gray,
     RawRgb,
     RawBgr,
-    Other(String),
 }
 
 impl PixelFormat {
-    /// 打开相机时的格式优先级：优先压缩率/带宽更好的 MJPEG，再回退到原始格式。
-    pub const PREFERRED: [Self; 6] = [
-        Self::Mjpeg,
-        Self::Yuyv,
-        Self::Nv12,
-        Self::Gray,
-        Self::RawRgb,
-        Self::RawBgr,
-    ];
-
-    pub fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             Self::Mjpeg => "MJPEG",
             Self::Yuyv => "YUYV",
@@ -119,7 +111,6 @@ impl PixelFormat {
             Self::Gray => "GRAY",
             Self::RawRgb => "RAWRGB",
             Self::RawBgr => "RAWBGR",
-            Self::Other(value) => value,
         }
     }
 }
@@ -130,22 +121,8 @@ impl fmt::Display for PixelFormat {
     }
 }
 
-impl From<&str> for PixelFormat {
-    fn from(value: &str) -> Self {
-        match value.to_ascii_uppercase().as_str() {
-            "MJPEG" => Self::Mjpeg,
-            "YUYV" => Self::Yuyv,
-            "NV12" => Self::Nv12,
-            "GRAY" => Self::Gray,
-            "RAWRGB" => Self::RawRgb,
-            "RAWBGR" => Self::RawBgr,
-            _ => Self::Other(value.to_string()),
-        }
-    }
-}
-
 /// 相机支持/当前使用的一组具体格式。
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StreamFormat {
     pub width: u32,
     pub height: u32,
@@ -161,10 +138,6 @@ impl StreamFormat {
             pixel_format,
             frame_rate,
         }
-    }
-
-    pub fn pixel_count(&self) -> u64 {
-        u64::from(self.width) * u64::from(self.height)
     }
 }
 
@@ -191,7 +164,7 @@ impl StreamInfo {
         Self {
             width: format.width,
             height: format.height,
-            format: format.pixel_format.clone(),
+            format: format.pixel_format,
         }
     }
 }
@@ -233,7 +206,7 @@ impl CameraCapabilities {
             .formats
             .iter()
             .filter(|format| format.width == width && format.height == height)
-            .map(|format| format.pixel_format.clone())
+            .map(|format| format.pixel_format)
             .collect();
         values.sort();
         values.dedup();
@@ -285,14 +258,14 @@ impl CameraCapabilities {
             .iter()
             .any(|format| &format.pixel_format == preferred_pixel_format)
         {
-            preferred_pixel_format.clone()
+            *preferred_pixel_format
         } else if at_resolution
             .iter()
             .any(|format| format.pixel_format == PixelFormat::Mjpeg)
         {
             PixelFormat::Mjpeg
         } else {
-            at_resolution[0].pixel_format.clone()
+            at_resolution[0].pixel_format
         };
 
         let mut candidates: Vec<&StreamFormat> = at_resolution
@@ -305,7 +278,7 @@ impl CameraCapabilities {
                 std::cmp::Reverse(format.frame_rate),
             )
         });
-        candidates.first().map(|format| (*format).clone())
+        candidates.first().map(|format| **format)
     }
 }
 
@@ -361,21 +334,25 @@ mod tests {
     }
 
     #[test]
-    fn pixel_format_round_trips_known_names() {
-        for format in PixelFormat::PREFERRED {
-            assert_eq!(PixelFormat::from(format.as_str()), format);
+    fn pixel_formats_have_stable_names() {
+        let formats = [
+            (PixelFormat::Mjpeg, "MJPEG"),
+            (PixelFormat::Yuyv, "YUYV"),
+            (PixelFormat::Nv12, "NV12"),
+            (PixelFormat::Gray, "GRAY"),
+            (PixelFormat::RawRgb, "RAWRGB"),
+            (PixelFormat::RawBgr, "RAWBGR"),
+        ];
+        for (format, name) in formats {
+            assert_eq!(format.as_str(), name);
+            assert_eq!(format.to_string(), name);
         }
-        assert_eq!(
-            PixelFormat::from("custom"),
-            PixelFormat::Other("custom".to_string())
-        );
     }
 
     #[test]
     fn stream_format_displays_all_parameters() {
         let format = StreamFormat::new(1280, 720, PixelFormat::Mjpeg, 30);
         assert_eq!(format.to_string(), "1280×720 MJPEG @ 30 fps");
-        assert_eq!(format.pixel_count(), 1280 * 720);
     }
 
     #[test]

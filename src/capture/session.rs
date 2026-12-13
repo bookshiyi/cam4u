@@ -138,27 +138,39 @@ impl FramePublisher {
 /// 线程创建失败属于启动期的不可恢复错误；这里直接失败，而不是退回到
 /// 在 UI 线程同步回收相机（那会违反本类型存在的目的）。
 pub struct SessionReaper {
-    tx: CommandSender<CaptureSession>,
+    tx: CommandSender<(CaptureSession, Sender<()>)>,
 }
 
 impl SessionReaper {
     pub fn new() -> Self {
-        let (tx, rx) = mpsc::channel::<CaptureSession>();
+        let (tx, rx) = mpsc::channel::<(CaptureSession, Sender<()>)>();
         thread::Builder::new()
             .name("camera-reaper".to_string())
             .spawn(move || {
-                while let Ok(session) = rx.recv() {
+                while let Ok((session, done)) = rx.recv() {
                     drop(session);
+                    let _ = done.send_blocking(());
                 }
             })
             .expect("failed to spawn camera reaper");
         Self { tx }
     }
 
-    pub fn reap(&self, session: CaptureSession) {
-        // reaper 线程只在应用退出时结束；发送失败说明进程正在销毁，
-        // 此时直接丢弃会话即可，不再引入同步 join 兜底。
-        let _ = self.tx.send(session);
+    /// 把会话交给后台线程回收，并在设备真正关闭后通过返回的通道通知调用方。
+    pub fn reap(&self, session: CaptureSession) -> Receiver<()> {
+        let (done_tx, done_rx) = async_channel::bounded(1);
+        if let Err(error) = self.tx.send((session, done_tx)) {
+            // reaper 线程已退出（应用销毁中）：把阻塞的 Drop 移到临时线程，
+            // 并在真正关闭后再通知调用方。
+            let (session, done) = error.0;
+            let _ = thread::Builder::new()
+                .name("camera-reaper-fallback".to_string())
+                .spawn(move || {
+                    drop(session);
+                    let _ = done.send_blocking(());
+                });
+        }
+        done_rx
     }
 }
 
@@ -199,7 +211,7 @@ impl CaptureSession {
         let thread_info = info.clone();
         let thread_stop = Arc::clone(&stop);
 
-        // 指标在采集线程内部注册归属：线程里申请的内存都记到这个相机上。
+        // 指标 token 在启动线程注册；进入采集线程后 `enter()`，线程里申请的内存都记到这个相机上。
         let (metrics, mut token) = CameraMetrics::register();
         let metrics = Arc::new(metrics);
         let thread_metrics = Arc::clone(&metrics);
@@ -215,6 +227,7 @@ impl CaptureSession {
                     thread_stop,
                     command_rx,
                     scan_formats,
+                    thread_metrics,
                 );
             })?;
 
@@ -294,7 +307,7 @@ mod tests {
             height: 1,
             pixels: vec![value; 4],
             capture_fps: 30.0,
-            detections: Vec::new(),
+            detections: Default::default(),
         }
     }
 

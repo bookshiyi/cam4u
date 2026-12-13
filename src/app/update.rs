@@ -11,9 +11,9 @@ use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::{AnyElement, Context, SharedString, div, prelude::*, px, rgba};
 
 use super::Cam4uApp;
-use crate::ui::metrics::format_bytes;
 use crate::ui::theme;
 use crate::update::{AvailableUpdate, UpdateEvent, manifest_url, spawn_check, spawn_install};
+use crate::util::format_bytes;
 
 /// 替换完成后留一点时间让界面显示“正在重启”。
 const RESTART_DELAY: Duration = Duration::from_millis(800);
@@ -53,6 +53,14 @@ impl UpdateModel {
     fn has_known_update(&self) -> bool {
         self.info.is_some() && !self.is_busy()
     }
+
+    /// 下载/安装期间不允许关闭对话框，避免用户误以为可以中断替换。
+    fn dialog_locked(&self) -> bool {
+        matches!(
+            self.status,
+            UpdateStatus::Downloading { .. } | UpdateStatus::Installed
+        )
+    }
 }
 
 impl Cam4uApp {
@@ -63,7 +71,7 @@ impl Cam4uApp {
         }
 
         // 默认不让 debug 构建覆盖自己；需要联调时设置 CAM4U_UPDATE_DEV=1。
-        if cfg!(debug_assertions) && std::env::var_os("CAM4U_UPDATE_DEV").is_none() {
+        if cfg!(debug_assertions) && !crate::util::env_flag("CAM4U_UPDATE_DEV") {
             if manual {
                 let message = "开发构建不检查更新。设置 CAM4U_UPDATE_DEV=1 后可联调。";
                 log::warn!("update check skipped: {message}");
@@ -177,10 +185,7 @@ impl Cam4uApp {
     }
 
     pub(crate) fn close_update_dialog(&mut self, cx: &mut Context<Self>) {
-        if matches!(
-            self.update.status,
-            UpdateStatus::Downloading { .. } | UpdateStatus::Installed
-        ) {
+        if self.update.dialog_locked() {
             return;
         }
         self.update.dialog_open = false;
@@ -188,13 +193,7 @@ impl Cam4uApp {
     }
 
     pub(crate) fn install_update(&mut self, cx: &mut Context<Self>) {
-        if matches!(
-            self.update.status,
-            UpdateStatus::Checking | UpdateStatus::Downloading { .. } | UpdateStatus::Installed
-        ) {
-            return;
-        }
-        if self.update.info.is_none() {
+        if self.update.is_busy() || self.update.info.is_none() {
             return;
         }
 

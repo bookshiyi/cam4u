@@ -1,7 +1,7 @@
-//! nokhwa 采集适配器。
+//! nokhwa 采集适配器：设备枚举、格式协商和相机控制转换。
 //!
-//! 本文件是唯一允许直接使用 `nokhwa` 类型的地方（解码/录像模块使用其帧格式
-//! 常量除外）。对外只返回 [`crate::domain`] 类型。
+//! 设备枚举与格式/控制的映射集中在这里；采集线程只使用这里的转换函数和
+//! nokhwa 的取帧类型，对外仍只返回 [`crate::domain`] 类型。
 
 use nokhwa::query;
 use nokhwa::utils::{
@@ -166,12 +166,7 @@ pub(super) fn open_camera(info: &CameraInfo) -> CaptureResult<(Camera, StreamFor
 
     let mut errors = Vec::new();
     for candidate in candidates.into_iter().take(24) {
-        let Some(camera_format) = to_camera_format(&candidate) else {
-            continue;
-        };
-        let formats = [camera_format.format()];
-        let requested =
-            RequestedFormat::with_formats(RequestedFormatType::Exact(camera_format), &formats);
+        let requested = exact_request(to_camera_format(&candidate));
 
         match Camera::new(index.clone(), requested) {
             Ok(mut camera) => match camera.open_stream() {
@@ -241,13 +236,27 @@ fn supported_formats(index: &CameraIndex) -> CaptureResult<Vec<StreamFormat>> {
     Ok(formats.into_iter().map(from_camera_format).collect())
 }
 
-pub(super) fn to_camera_format(format: &StreamFormat) -> Option<CameraFormat> {
-    let frame_format = to_frame_format(&format.pixel_format)?;
-    Some(CameraFormat::new(
+pub(super) fn to_camera_format(format: &StreamFormat) -> CameraFormat {
+    CameraFormat::new(
         Resolution::new(format.width, format.height),
-        frame_format,
+        to_frame_format(format.pixel_format),
         format.frame_rate,
-    ))
+    )
+}
+
+/// 可请求的原始格式；`RequestedFormat::with_formats` 需要一个 `'static` 切片。
+static DECODABLE_FORMATS: [FrameFormat; 6] = [
+    FrameFormat::MJPEG,
+    FrameFormat::YUYV,
+    FrameFormat::NV12,
+    FrameFormat::GRAY,
+    FrameFormat::RAWRGB,
+    FrameFormat::RAWBGR,
+];
+
+/// 构造精确格式请求；打开相机和切换格式共用，避免两处各自拼装。
+pub(super) fn exact_request(format: CameraFormat) -> RequestedFormat<'static> {
+    RequestedFormat::with_formats(RequestedFormatType::Exact(format), &DECODABLE_FORMATS)
 }
 
 pub(super) fn from_camera_format(format: CameraFormat) -> StreamFormat {
@@ -259,16 +268,15 @@ pub(super) fn from_camera_format(format: CameraFormat) -> StreamFormat {
     )
 }
 
-pub(super) fn to_frame_format(format: &PixelFormat) -> Option<FrameFormat> {
-    Some(match format {
+pub(super) fn to_frame_format(format: PixelFormat) -> FrameFormat {
+    match format {
         PixelFormat::Mjpeg => FrameFormat::MJPEG,
         PixelFormat::Yuyv => FrameFormat::YUYV,
         PixelFormat::Nv12 => FrameFormat::NV12,
         PixelFormat::Gray => FrameFormat::GRAY,
         PixelFormat::RawRgb => FrameFormat::RAWRGB,
         PixelFormat::RawBgr => FrameFormat::RAWBGR,
-        PixelFormat::Other(_) => return None,
-    })
+    }
 }
 
 pub(super) fn from_frame_format(format: FrameFormat) -> PixelFormat {
@@ -453,18 +461,22 @@ mod tests {
 
     #[test]
     fn frame_formats_round_trip() {
-        for format in PixelFormat::PREFERRED {
-            let nokhwa = to_frame_format(&format).expect("known format");
-            assert_eq!(from_frame_format(nokhwa), format);
+        for format in [
+            PixelFormat::Mjpeg,
+            PixelFormat::Yuyv,
+            PixelFormat::Nv12,
+            PixelFormat::Gray,
+            PixelFormat::RawRgb,
+            PixelFormat::RawBgr,
+        ] {
+            assert_eq!(from_frame_format(to_frame_format(format)), format);
         }
-        assert!(to_frame_format(&PixelFormat::Other("custom".into())).is_none());
     }
 
     #[test]
     fn stream_formats_round_trip_through_camera_format() {
         let format = StreamFormat::new(640, 480, PixelFormat::Yuyv, 15);
-        let camera_format = to_camera_format(&format).expect("known format");
-        assert_eq!(from_camera_format(camera_format), format);
+        assert_eq!(from_camera_format(to_camera_format(&format)), format);
     }
 
     #[test]

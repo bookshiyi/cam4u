@@ -1,13 +1,15 @@
 //! 应用根视图与业务编排。
 //!
 //! `Cam4uApp` 只负责把相机注册表、采集会话、指标和 UI 视图粘合起来；
-//! 具体的发现差量逻辑在 [`registry`]，录制/截图等动作在 [`actions`]，
-//! 布局计算和主次切换动画在 [`camera_layout`]。这样根视图不会继续膨胀成上帝对象。
+//! 具体的发现差量逻辑在 [`registry`]，录制/截图等动作在 `actions`，
+//! 布局计算和主次切换动画在 `camera_layout`，识别标签的旋转/底色绘制在
+//! `detection_label`。这样根视图不会继续膨胀成上帝对象。
 
 mod actions;
 mod camera_layout;
-pub mod camera_settings;
-pub mod camera_tile;
+mod camera_settings;
+mod camera_tile;
+mod detection_label;
 mod format_select;
 mod notices;
 pub mod registry;
@@ -15,6 +17,8 @@ mod update;
 mod view;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use gpui_kit::AppContext;
@@ -28,12 +32,11 @@ use crate::capture::{CameraSnapshot, CaptureSession, SessionReaper, list_cameras
 use crate::domain::camera::{CameraId, CameraInfo, StreamFormat};
 use crate::domain::control::{ControlId, ControlKind, ControlValue};
 use crate::domain::detection::{ScanFormat, ScanFormats};
-use crate::domain::error::Issue;
-use crate::platform::app_metrics::AppMetrics;
-use crate::ui::metrics::MetricsPoint;
-
-/// 顶部汇总栏保留的采样点数（1 秒一个点，即最近一分钟）。
-const SUMMARY_HISTORY_LEN: usize = 60;
+use crate::domain::error::{Issue, Severity};
+use crate::platform::MetricsPoint;
+use crate::platform::app_metrics;
+use crate::ui::metrics::{HISTORY_LEN, format_gpu};
+use crate::util::{env_flag, format_bytes};
 
 /// 数字控制项使用的滑动条。
 pub(crate) struct ControlSlider {
@@ -67,12 +70,14 @@ pub struct Cam4uApp {
     pub(crate) settings: Option<CameraId>,
     /// 全局扫码检测码制；新建的相机会沿用当前选择。
     pub(crate) scan_formats: ScanFormats,
-    /// 整个应用的资源占用采样。
-    pub(crate) app_metrics: AppMetrics,
-    /// 整个应用最近一次采样值。
-    pub(crate) summary: MetricsPoint,
-    /// 整个应用的历史汇总曲线。
+    /// UI 渲染帧计数；后台采样线程据此计算应用 FPS。
+    pub(crate) frames: Arc<AtomicU64>,
+    /// 整个应用的历史汇总曲线；最后一个点即当前值。
     pub(crate) summary_history: VecDeque<MetricsPoint>,
+    /// 侧栏宽度按最长设备名计算；设备集合或 DPI 变化时失效。
+    pub(crate) sidebar_width: Option<f32>,
+    /// 计算侧栏宽度时的缩放比例。
+    pub(crate) sidebar_scale: Option<f32>,
     /// 每个相机每个数字控制项的滑动条状态。
     control_sliders: BTreeMap<(CameraId, ControlId), ControlSlider>,
     /// 启动检查、下载进度、更新对话框状态。
@@ -95,9 +100,10 @@ impl Cam4uApp {
             layout_animation: 0,
             settings: None,
             scan_formats: ScanFormats::default(),
-            app_metrics: AppMetrics::new(),
-            summary: MetricsPoint::default(),
-            summary_history: VecDeque::with_capacity(SUMMARY_HISTORY_LEN),
+            frames: Arc::new(AtomicU64::new(0)),
+            summary_history: VecDeque::with_capacity(HISTORY_LEN),
+            sidebar_width: None,
+            sidebar_scale: None,
             control_sliders: BTreeMap::new(),
             update: update::UpdateModel::default(),
             pending_notices: VecDeque::new(),
@@ -108,7 +114,7 @@ impl Cam4uApp {
             Ok(infos) => infos,
             Err(error) => {
                 let issue = error.issue();
-                log::warn!("{}", issue.log_text());
+                issue.log_at(Severity::Warning);
                 app.enumeration_failed = true;
                 app.show_issue(issue);
                 Vec::new()
@@ -116,7 +122,7 @@ impl Cam4uApp {
         };
         app.apply_scan(infos, true, cx);
 
-        // 定时检查热插拔/异常相机；只有设备集合或状态变化时才重建。
+        // 定时检查热插拔/异常相机；设备集合或元信息变化时才重建。
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
@@ -127,11 +133,16 @@ impl Cam4uApp {
         })
         .detach();
 
-        // 每秒采样一次 CPU / 内存，并追加到每个相机的历史曲线。
+        // 后台线程每秒采样一次 CPU / 内存；UI 只负责应用结果，避免在
+        // GPUI 主线程读取 /proc、遍历进程树或刷新 sysinfo。
+        let (metrics_tx, metrics_rx) = async_channel::bounded(1);
+        app_metrics::spawn(metrics_tx, Arc::clone(&app.frames));
         cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                if this.update(cx, |app, cx| app.sample_metrics(cx)).is_err() {
+            while let Ok(sample) = metrics_rx.recv().await {
+                if this
+                    .update(cx, |app, cx| app.apply_metrics(sample, cx))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -170,8 +181,8 @@ impl Cam4uApp {
             }
             Err(error) => {
                 let issue = error.issue();
-                log::error!("{}", issue.log_text());
-                self.show_issue(issue.clone());
+                issue.log();
+                // 致命错误只显示在磁贴内，避免和通知面板重复展示同一条错误。
                 self.cameras.push(CameraTile::failed(info, issue));
             }
         }
@@ -187,15 +198,19 @@ impl Cam4uApp {
             self.show_issue(issue);
         }
 
-        let Some(tile) = self.cameras.iter_mut().find(|tile| &tile.info.id == id) else {
+        let Some(index) = self.cameras.iter().position(|tile| &tile.info.id == id) else {
             return;
         };
 
-        if let Some(issue) = tile.apply(snapshot, cx) {
-            log::warn!("{}", issue.log_text());
+        let applied = self.cameras[index].apply(snapshot, cx);
+        if let Some(issue) = applied.issue {
+            issue.log();
             self.show_issue(issue);
         }
-        self.sync_control_sliders(id, cx);
+        // 控制项只在 capabilities 真正更新时同步；逐帧比较会白跑一遍滑动条扫描。
+        if applied.capabilities_changed {
+            self.sync_control_sliders(id, cx);
+        }
         cx.notify();
     }
 
@@ -291,20 +306,15 @@ impl Cam4uApp {
         }
     }
 
-    /// 每秒调用：采样整个应用和各相机的资源，并追加历史点。
-    fn sample_metrics(&mut self, cx: &mut Context<Self>) {
-        // 顶部展示整个进程的 CPU / GPU / RAM / FPS。
-        let app = self.app_metrics.sample();
-        let summary = MetricsPoint {
-            fps: app.fps,
-            cpu: app.cpu,
-            gpu: app.gpu,
-            ram_bytes: app.memory_bytes,
-            gpu_available: app.gpu_available,
-        };
+    /// 整个应用最近一次采样值。
+    pub(crate) fn summary(&self) -> MetricsPoint {
+        self.summary_history.back().copied().unwrap_or_default()
+    }
 
+    /// 后台采样线程每秒推送一次；这里只把结果分摊到相机并更新曲线。
+    fn apply_metrics(&mut self, summary: MetricsPoint, cx: &mut Context<Self>) {
         // 每相机的 GPU 仍需把进程 GPU 按「分辨率 × 帧率」分摊。
-        let gpu = app.gpu_available.then_some(app.gpu);
+        let gpu = summary.gpu_available.then_some(summary.gpu);
         let weights: Vec<f64> = self.cameras.iter().map(|tile| tile.gpu_weight()).collect();
         let total_weight: f64 = weights.iter().sum();
 
@@ -316,35 +326,35 @@ impl Cam4uApp {
             tile.sample_metrics(share);
         }
 
-        if self.summary_history.len() >= SUMMARY_HISTORY_LEN {
+        if self.summary_history.len() >= HISTORY_LEN {
             self.summary_history.pop_front();
         }
         self.summary_history.push_back(summary);
-        self.summary = summary;
 
-        if crate::capture::profile::env_flag("CAM4U_PROFILE") {
-            let gpu = if summary.gpu_available {
-                format!("{:.1}%", summary.gpu)
-            } else {
-                "N/A".to_string()
-            };
+        if env_flag("CAM4U_PROFILE") {
             log::info!(
-                "app profile: render {:.1} fps | cpu {:.1}% | gpu {} | rss {:.1} MB",
+                "app profile: render {:.1} fps | cpu {:.1}% | gpu {} | rss {}",
                 summary.fps,
                 summary.cpu,
-                gpu,
-                summary.ram_bytes as f64 / 1_048_576.0
+                format_gpu(summary.gpu, summary.gpu_available, false),
+                format_bytes(summary.ram_bytes)
             );
         }
 
         cx.notify();
     }
 
-    fn remove_camera(&mut self, device: &CameraId, cx: &mut Context<Self>) {
+    /// 移除相机；返回一个在设备真正关闭后完成的通道（用于重试前等待）。
+    fn remove_camera(
+        &mut self,
+        device: &CameraId,
+        cx: &mut Context<Self>,
+    ) -> Option<async_channel::Receiver<()>> {
         // 会话的 join 可能等待驱动返回，交给后台 reaper，避免冻结 UI。
-        if let Some(session) = self.sessions.remove(device) {
-            self.reaper.reap(session);
-        }
+        let reaped = self
+            .sessions
+            .remove(device)
+            .map(|session| self.reaper.reap(session));
 
         self.control_sliders
             .retain(|(camera, _), _| camera != device);
@@ -360,6 +370,8 @@ impl Cam4uApp {
         if self.settings.as_ref() == Some(device) {
             self.settings = None;
         }
+
+        reaped
     }
 
     /// 画面单击处理：把该相机放大为主画面，其余相机缩到底部边缘；
@@ -418,14 +430,16 @@ impl Cam4uApp {
 
     /// 根据注册表启停会话，保证只有被选中的相机在运行。
     fn sync_sessions(&mut self, cx: &mut Context<Self>) {
+        // `enabled ⊆ discovered` 是注册表不变量，因此 `!is_enabled` 同时覆盖
+        // “用户关闭”和“设备已移除”两种情况。
         let stale: Vec<CameraId> = self
             .cameras
             .iter()
             .map(|tile| tile.info.id.clone())
-            .filter(|id| !self.registry.is_enabled(id) || !self.registry.contains(id))
+            .filter(|id| !self.registry.is_enabled(id))
             .collect();
         for id in stale {
-            self.remove_camera(&id, cx);
+            let _ = self.remove_camera(&id, cx);
         }
 
         let to_start: Vec<CameraInfo> = self
@@ -484,7 +498,7 @@ impl Cam4uApp {
             if let Err(error) = session.set_scan_formats(formats) {
                 // 采集线程已经退出时会返回错误；相机的“重试”会以新设置重建会话。
                 let issue = error.issue();
-                log::warn!("{}", issue.log_text());
+                issue.log_at(Severity::Warning);
             }
         }
         cx.notify();
@@ -497,10 +511,10 @@ impl Cam4uApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(session) = self.sessions.get(device)
-            && let Err(error) = session.set_format(format.clone())
+            && let Err(error) = session.set_format(format)
         {
             let issue = error.issue();
-            log::error!("{}", issue.log_text());
+            issue.log();
             self.show_issue(issue);
         }
         cx.notify();
@@ -517,7 +531,7 @@ impl Cam4uApp {
             && let Err(error) = session.set_control(id, value)
         {
             let issue = error.issue();
-            log::warn!("{}", issue.log_text());
+            issue.log_at(Severity::Warning);
             self.show_issue(issue);
         }
         cx.notify();
@@ -528,7 +542,7 @@ impl Cam4uApp {
             && let Err(error) = session.reset_controls()
         {
             let issue = error.issue();
-            log::warn!("{}", issue.log_text());
+            issue.log_at(Severity::Warning);
             self.show_issue(issue);
         }
         cx.notify();
@@ -539,7 +553,7 @@ impl Cam4uApp {
         self.cameras.iter().find(|tile| &tile.info.id == device)
     }
 
-    /// 定时热插拔检查：只有发现的设备集合变化时才重建。
+    /// 定时热插拔检查：设备集合或设备元信息变化时重建。
     ///
     /// 自动扫描不会移除仍在出流的相机，避免一次枚举抖动导致预览被中断；
     /// 相机真正掉线后采集线程会进入 Error，下一轮扫描再清理。
@@ -561,11 +575,18 @@ impl Cam4uApp {
                 return;
             }
         };
-        let discovered: BTreeSet<CameraId> = infos.iter().map(|info| info.id.clone()).collect();
-        let known: BTreeSet<CameraId> = self.registry.discovered().keys().cloned().collect();
+        // 不仅比较 ID 集合：设备名、位置等元信息变化也要走 apply_scan，
+        // 否则选择器和磁贴会一直保留旧名称。
+        let known = self.registry.discovered();
+        let changed = infos.len() != known.len()
+            || infos.iter().any(|info| known.get(&info.id) != Some(info));
 
-        if discovered != known {
-            log::debug!("camera set changed: {known:?} -> {discovered:?}");
+        if changed {
+            log::debug!(
+                "camera scan changed: {} -> {} devices",
+                known.len(),
+                infos.len()
+            );
             self.apply_scan(infos, false, cx);
         }
     }
@@ -586,9 +607,28 @@ impl Cam4uApp {
         let diff = self
             .registry
             .apply_scan(infos, |id| !remove_live_missing && live.contains(id));
+        if !(diff.added.is_empty() && diff.updated.is_empty() && diff.removed.is_empty()) {
+            log::debug!(
+                "camera scan diff: +{:?} ~{:?} -{:?}",
+                diff.added,
+                diff.updated,
+                diff.removed
+            );
+            self.sidebar_width = None;
+        }
 
         for id in &diff.removed {
-            self.remove_camera(id, cx);
+            let _ = self.remove_camera(id, cx);
+        }
+
+        // 设备名称/位置等元信息变化时同步到已存在的磁贴，避免选择器与画面信息不一致。
+        for id in &diff.updated {
+            let Some(info) = self.registry.discovered().get(id).cloned() else {
+                continue;
+            };
+            if let Some(tile) = self.cameras.iter_mut().find(|tile| &tile.info.id == id) {
+                tile.info = info;
+            }
         }
 
         self.sync_sessions(cx);

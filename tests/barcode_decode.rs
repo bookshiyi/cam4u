@@ -2,8 +2,9 @@
 //!
 //! 测试图片由 zint 生成：`zint -b 20 -d 'CAM4U-123456' ...`。
 
+use cam4u::domain::detection::{DetectionKind, ScanFormats};
 use cam4u::domain::frame::{Frame, swap_red_blue};
-use cam4u::vision::{DetectionKind, ScanFormats, analyze, analyze_with_formats};
+use cam4u::vision::{analyze, analyze_with_formats};
 
 /// 测试图片是 RGBA；`Frame` 使用 BGRA，先交换通道再构造。
 fn frame_from_rgba(width: u32, height: u32, mut pixels: Vec<u8>) -> Frame {
@@ -13,7 +14,7 @@ fn frame_from_rgba(width: u32, height: u32, mut pixels: Vec<u8>) -> Frame {
         height,
         pixels,
         capture_fps: 30.0,
-        detections: Vec::new(),
+        detections: Default::default(),
     }
 }
 
@@ -32,6 +33,35 @@ fn decodes_code128_fixture() {
                 && detection.payload.as_deref() == Some("CAM4U-123456")
         }),
         "no decoded barcode in {detections:?}"
+    );
+}
+
+#[test]
+fn one_barcode_produces_one_box() {
+    let image = image::open("tests/fixtures/code128.png")
+        .expect("fixture image")
+        .to_rgba8();
+    let (width, height) = image.dimensions();
+    let frame = frame_from_rgba(width, height, image.into_raw());
+
+    let detections = analyze(&frame);
+    let decoded: Vec<_> = detections
+        .iter()
+        .filter(|detection| detection.payload.as_deref() == Some("CAM4U-123456"))
+        .collect();
+    assert_eq!(
+        decoded.len(),
+        1,
+        "one physical barcode must produce one decoded box: {detections:?}"
+    );
+
+    // 同一条码的解码结果不应该再伴随重叠的候选框。
+    let rect = decoded[0].rect;
+    assert!(
+        detections.iter().all(|detection| {
+            detection.payload.is_some() || rect.intersection_area(detection.rect) <= 0.0
+        }),
+        "duplicate candidate boxes for the same barcode: {detections:?}"
     );
 }
 

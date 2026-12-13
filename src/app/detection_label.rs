@@ -1,0 +1,432 @@
+//! 条码识别内容的叠加绘制：底色、文字与随四角框旋转的定位。
+//!
+//! 标签沿条码的读取方向（四角框的本地宽度边）旋转，优先放在框外上方，
+//! 空间不足时换到另一侧；旋转后的包围盒会夹在预览画面内。
+
+use std::f32::consts::{FRAC_PI_2, PI};
+use std::sync::Once;
+
+use gpui_kit::{
+    App, Bounds, PathBuilder, Pixels, Radians, SharedString, TextAlign, TextRun,
+    TransformationMatrix, Window, font as text_font, point, px,
+};
+
+use crate::domain::detection::{NormalizedQuad, normalize};
+use crate::ui::theme;
+
+/// 识别内容的旋转放置结果。
+#[derive(Clone, Copy)]
+struct LabelPlacement {
+    center: gpui_kit::Point<Pixels>,
+    /// 与条码长边（读取方向）一致的角度，弧度。
+    angle: f32,
+}
+
+/// 在条码绿框的长边上方或下方绘制识别内容。
+///
+/// 文字和底色框都沿条码长边旋转；优先放在框外上方，上方放不下时放下方。
+/// 文字在底色框内水平、垂直居中，底色框严格等于「文字尺寸 + 内边距」。
+pub(super) fn paint(
+    window: &mut Window,
+    cx: &mut App,
+    detection: Bounds<Pixels>,
+    quad: Option<NormalizedQuad>,
+    frame: Bounds<Pixels>,
+    payload: &str,
+) {
+    let font_size = px(12.0);
+    let padding = px(4.0);
+    let gap = px(4.0);
+    let text = SharedString::from(payload);
+
+    let line = window.text_system().shape_line(
+        text.clone(),
+        font_size,
+        &[TextRun {
+            len: text.len(),
+            font: text_font(".SystemUIFont"),
+            color: theme::text().into(),
+            ..TextRun::default()
+        }],
+        None,
+    );
+
+    let text_width = line.width();
+    let text_height = line.ascent + line.descent;
+    let label_width = text_width + padding * 2.0;
+    let label_height = text_height + padding * 2.0;
+
+    let placement = match quad {
+        Some(quad) => placement_from_quad(&quad, frame, label_width, label_height, gap),
+        None => placement_from_points(
+            rect_points(detection),
+            frame,
+            label_width,
+            label_height,
+            gap,
+        ),
+    };
+
+    paint_background(window, placement, label_width, label_height);
+
+    let origin = point(
+        placement.center.x - label_width / 2.0,
+        placement.center.y - label_height / 2.0,
+    );
+    let transformation = rotation_about(placement.center, placement.angle, window.scale_factor());
+    if let Err(error) = line.paint_transformed(
+        origin,
+        label_height,
+        TextAlign::Center,
+        Some(label_width),
+        transformation,
+        window,
+        cx,
+    ) {
+        static PAINT_ERROR: Once = Once::new();
+        PAINT_ERROR.call_once(|| {
+            log::warn!("failed to paint detection label: {error:#}");
+        });
+    }
+}
+
+/// 在旋转后的标签矩形上绘制底色。
+fn paint_background(
+    window: &mut Window,
+    placement: LabelPlacement,
+    label_width: Pixels,
+    label_height: Pixels,
+) {
+    let background = gpui_kit::rgba(0x0b0f14e6);
+    let corners = rotated_corners(
+        (placement.center.x.as_f32(), placement.center.y.as_f32()),
+        label_width.as_f32(),
+        label_height.as_f32(),
+        placement.angle,
+    )
+    .map(|(x, y)| point(px(x), px(y)));
+    let mut path = PathBuilder::fill();
+    path.add_polygon(&corners, true);
+    if let Ok(path) = path.build() {
+        window.paint_path(path, background);
+    }
+}
+
+/// 绕 `center` 旋转 `angle` 的变换矩阵（窗口使用 scaled pixels）。
+fn rotation_about(center: gpui_kit::Point<Pixels>, angle: f32, scale: f32) -> TransformationMatrix {
+    let center_scaled = center.scale(scale);
+    let negative_center = point(px(-center.x.as_f32()), px(-center.y.as_f32())).scale(scale);
+    TransformationMatrix::unit()
+        .translate(center_scaled)
+        .rotate(Radians(angle))
+        .translate(negative_center)
+}
+
+/// 轴对齐检测框的四角（绝对坐标）。
+fn rect_points(bounds: Bounds<Pixels>) -> [(f32, f32); 4] {
+    let left = bounds.origin.x.as_f32();
+    let top = bounds.origin.y.as_f32();
+    let right = left + bounds.size.width.as_f32();
+    let bottom = top + bounds.size.height.as_f32();
+    [(left, top), (right, top), (right, bottom), (left, bottom)]
+}
+
+fn placement_from_quad(
+    quad: &NormalizedQuad,
+    frame: Bounds<Pixels>,
+    label_width: Pixels,
+    label_height: Pixels,
+    gap: Pixels,
+) -> LabelPlacement {
+    let points = quad.points().map(|point| {
+        (
+            frame.origin.x.as_f32() + point.x * frame.size.width.as_f32(),
+            frame.origin.y.as_f32() + point.y * frame.size.height.as_f32(),
+        )
+    });
+    placement_from_points(points, frame, label_width, label_height, gap)
+}
+
+/// 根据检测框四角计算标签中心与旋转角。
+///
+/// 条码的“长边”是本地宽度方向（读取方向）：上边放不下时换到下边。
+fn placement_from_points(
+    [top_left, top_right, bottom_right, bottom_left]: [(f32, f32); 4],
+    frame: Bounds<Pixels>,
+    label_width: Pixels,
+    label_height: Pixels,
+    gap: Pixels,
+) -> LabelPlacement {
+    let center = (
+        (top_left.0 + top_right.0 + bottom_right.0 + bottom_left.0) / 4.0,
+        (top_left.1 + top_right.1 + bottom_right.1 + bottom_left.1) / 4.0,
+    );
+    let offset = label_height.as_f32() / 2.0 + gap.as_f32();
+
+    // 先试本地“上方”的长边，再试另一条长边；都不行时把上方标签夹进画面。
+    let (above_center, above_angle) = edge_label(top_left, top_right, center, offset);
+    if fits_frame(
+        above_center,
+        label_width.as_f32(),
+        label_height.as_f32(),
+        above_angle,
+        frame,
+    ) {
+        return label_placement(above_center, above_angle);
+    }
+
+    let (below_center, below_angle) = edge_label(bottom_left, bottom_right, center, offset);
+    if fits_frame(
+        below_center,
+        label_width.as_f32(),
+        label_height.as_f32(),
+        below_angle,
+        frame,
+    ) {
+        return label_placement(below_center, below_angle);
+    }
+
+    let mut fallback = above_center;
+    clamp_to_frame(
+        &mut fallback,
+        label_width.as_f32(),
+        label_height.as_f32(),
+        above_angle,
+        frame,
+    );
+    label_placement(fallback, above_angle)
+}
+
+fn edge_label(
+    start: (f32, f32),
+    end: (f32, f32),
+    center: (f32, f32),
+    offset: f32,
+) -> ((f32, f32), f32) {
+    let middle = ((start.0 + end.0) / 2.0, (start.1 + end.1) / 2.0);
+    let outward = normalize((middle.0 - center.0, middle.1 - center.1)).unwrap_or((0.0, -1.0));
+    let label_center = (middle.0 + outward.0 * offset, middle.1 + outward.1 * offset);
+    let angle = upright_angle((end.1 - start.1).atan2(end.0 - start.0));
+    (label_center, angle)
+}
+
+fn label_placement(center: (f32, f32), angle: f32) -> LabelPlacement {
+    LabelPlacement {
+        center: point(px(center.0), px(center.1)),
+        angle,
+    }
+}
+
+/// 让文字保持正立：角度限制在 [-90°, 90°]，接近倒转时翻转 180°。
+fn upright_angle(mut angle: f32) -> f32 {
+    if angle > FRAC_PI_2 {
+        angle -= PI;
+    } else if angle < -FRAC_PI_2 {
+        angle += PI;
+    }
+    angle
+}
+
+fn fits_frame(
+    center: (f32, f32),
+    width: f32,
+    height: f32,
+    angle: f32,
+    frame: Bounds<Pixels>,
+) -> bool {
+    let (left, top, right, bottom) = rotated_aabb(center, width, height, angle);
+    left >= frame.origin.x.as_f32()
+        && top >= frame.origin.y.as_f32()
+        && right <= frame.origin.x.as_f32() + frame.size.width.as_f32()
+        && bottom <= frame.origin.y.as_f32() + frame.size.height.as_f32()
+}
+
+/// 把旋转后的标签整体平移进画面；比画面还大时居中放置。
+fn clamp_to_frame(
+    center: &mut (f32, f32),
+    width: f32,
+    height: f32,
+    angle: f32,
+    frame: Bounds<Pixels>,
+) {
+    let (left, top, right, bottom) = rotated_aabb(*center, width, height, angle);
+    let frame_left = frame.origin.x.as_f32();
+    let frame_top = frame.origin.y.as_f32();
+    let frame_right = frame_left + frame.size.width.as_f32();
+    let frame_bottom = frame_top + frame.size.height.as_f32();
+
+    let aabb_width = right - left;
+    if aabb_width <= frame.size.width.as_f32() {
+        if left < frame_left {
+            center.0 += frame_left - left;
+        } else if right > frame_right {
+            center.0 -= right - frame_right;
+        }
+    } else {
+        center.0 = frame_left + frame.size.width.as_f32() / 2.0;
+    }
+
+    let aabb_height = bottom - top;
+    if aabb_height <= frame.size.height.as_f32() {
+        if top < frame_top {
+            center.1 += frame_top - top;
+        } else if bottom > frame_bottom {
+            center.1 -= bottom - frame_bottom;
+        }
+    } else {
+        center.1 = frame_top + frame.size.height.as_f32() / 2.0;
+    }
+}
+
+fn rotated_aabb(center: (f32, f32), width: f32, height: f32, angle: f32) -> (f32, f32, f32, f32) {
+    rotated_corners(center, width, height, angle)
+        .into_iter()
+        .fold(
+            (
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            ),
+            |(left, top, right, bottom), (x, y)| {
+                (left.min(x), top.min(y), right.max(x), bottom.max(y))
+            },
+        )
+}
+
+fn rotated_corners(center: (f32, f32), width: f32, height: f32, angle: f32) -> [(f32, f32); 4] {
+    let (sin, cos) = angle.sin_cos();
+    let half_width = width / 2.0;
+    let half_height = height / 2.0;
+    [
+        (-half_width, -half_height),
+        (half_width, -half_height),
+        (half_width, half_height),
+        (-half_width, half_height),
+    ]
+    .map(|(x, y)| (center.0 + x * cos - y * sin, center.1 + x * sin + y * cos))
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{Bounds, point, px, size};
+
+    use super::*;
+    use crate::domain::detection::NormalizedPoint;
+
+    fn bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<Pixels> {
+        Bounds {
+            origin: point(px(x), px(y)),
+            size: size(px(width), px(height)),
+        }
+    }
+
+    #[test]
+    fn label_is_clamped_near_right_edge() {
+        let frame = bounds(0.0, 0.0, 640.0, 480.0);
+        let placement = placement_from_points(
+            [
+                (560.0, 100.0),
+                (620.0, 100.0),
+                (620.0, 140.0),
+                (560.0, 140.0),
+            ],
+            frame,
+            px(128.0),
+            px(22.0),
+            px(4.0),
+        );
+
+        assert!(fits_frame(
+            (placement.center.x.as_f32(), placement.center.y.as_f32()),
+            128.0,
+            22.0,
+            placement.angle,
+            frame
+        ));
+    }
+
+    fn quad(
+        top_left: (f32, f32),
+        top_right: (f32, f32),
+        bottom_right: (f32, f32),
+        bottom_left: (f32, f32),
+    ) -> NormalizedQuad {
+        NormalizedQuad {
+            top_left: NormalizedPoint::new(top_left.0, top_left.1),
+            top_right: NormalizedPoint::new(top_right.0, top_right.1),
+            bottom_right: NormalizedPoint::new(bottom_right.0, bottom_right.1),
+            bottom_left: NormalizedPoint::new(bottom_left.0, bottom_left.1),
+        }
+    }
+
+    #[test]
+    fn rotated_label_follows_a_horizontal_barcode() {
+        let placement = placement_from_quad(
+            &quad((0.2, 0.2), (0.8, 0.2), (0.8, 0.3), (0.2, 0.3)),
+            bounds(0.0, 0.0, 640.0, 480.0),
+            px(120.0),
+            px(22.0),
+            px(4.0),
+        );
+
+        assert!(placement.angle.abs() < 1e-4);
+        assert!((placement.center.x.as_f32() - 320.0).abs() < 1e-3);
+        assert!((placement.center.y.as_f32() - 81.0).abs() < 1e-3); // 96 - 11 - 4
+    }
+
+    #[test]
+    fn rotated_label_switches_side_when_top_is_clipped() {
+        let placement = placement_from_quad(
+            &quad((0.2, 0.0), (0.8, 0.0), (0.8, 0.1), (0.2, 0.1)),
+            bounds(0.0, 0.0, 640.0, 480.0),
+            px(120.0),
+            px(22.0),
+            px(4.0),
+        );
+
+        // 下方：y = 48 + 11 + 4
+        assert!((placement.center.y.as_f32() - 63.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn rotated_label_turns_with_a_vertical_barcode() {
+        let placement = placement_from_quad(
+            &quad((0.4, 0.2), (0.4, 0.8), (0.5, 0.8), (0.5, 0.2)),
+            bounds(0.0, 0.0, 640.0, 480.0),
+            px(120.0),
+            px(22.0),
+            px(4.0),
+        );
+
+        assert!((placement.angle - FRAC_PI_2).abs() < 1e-4);
+        assert!(placement.center.x.as_f32() < 256.0); // 放在竖条码左侧
+    }
+
+    #[test]
+    fn rotated_label_is_clamped_into_the_frame() {
+        let frame = bounds(0.0, 0.0, 640.0, 480.0);
+        let placement = placement_from_quad(
+            &quad((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)),
+            frame,
+            px(120.0),
+            px(22.0),
+            px(4.0),
+        );
+
+        assert!(fits_frame(
+            (placement.center.x.as_f32(), placement.center.y.as_f32()),
+            120.0,
+            22.0,
+            placement.angle,
+            frame
+        ));
+    }
+
+    #[test]
+    fn upright_angle_flips_near_upside_down() {
+        assert!((upright_angle(3.0) - (3.0 - PI)).abs() < 1e-6);
+        assert!((upright_angle(-3.0) - (-3.0 + PI)).abs() < 1e-6);
+        assert!((upright_angle(0.3) - 0.3).abs() < 1e-6);
+    }
+}

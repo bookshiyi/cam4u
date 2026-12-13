@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # 为已经发布的 tag 生成 WinGet 三件套 manifest。
 #
-# 用法：.github/packaging/winget/generate-manifests.sh v0.1.0
+# 用法：.github/packaging/winget/generate-manifests.sh vX.Y.Z
 # 依赖：gh（已登录）、sha256sum 或 shasum
 set -euo pipefail
 
-tag="${1:?usage: .github/packaging/winget/generate-manifests.sh <tag, e.g. v0.1.0>}"
+tag="${1:?usage: .github/packaging/winget/generate-manifests.sh <tag, e.g. vX.Y.Z>}"
 version="${tag#v}"
 repo="${GITHUB_REPOSITORY:-bookshiyi/cam4u}"
 identifier="Bookshiyi.Cam4u"

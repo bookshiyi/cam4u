@@ -1,6 +1,10 @@
 //! 相机信息条的格式下拉框和选项生成。
 //!
-//! 分辨率 / 格式 / FPS 的约束关系只在这里实现；设置页不再重复提供格式选择。
+//! 合法的「分辨率 / 格式 / FPS」组合由 [`crate::domain::camera::CameraCapabilities`]
+//! 的 `pick_format` 统一保证；这里只负责把能力列表变成下拉选项，缓存由
+//! `CameraTile` 持有。
+
+use std::sync::Arc;
 
 use gpui_kit::component::Sizable;
 use gpui_kit::component::button::Button;
@@ -10,10 +14,28 @@ use gpui_kit::{AnyElement, Entity, prelude::*};
 use super::Cam4uApp;
 use crate::domain::camera::{CameraCapabilities, CameraId, StreamFormat};
 
+/// 一个下拉框对应的字段。
+#[derive(Clone, Copy)]
+pub(crate) enum FormatField {
+    Resolution,
+    FrameRate,
+    PixelFormat,
+}
+
 pub(crate) struct FormatOptions {
     pub resolutions: Vec<(String, StreamFormat)>,
     pub formats: Vec<(String, StreamFormat)>,
     pub frame_rates: Vec<(String, StreamFormat)>,
+}
+
+impl FormatOptions {
+    fn field(&self, field: FormatField) -> &[(String, StreamFormat)] {
+        match field {
+            FormatField::Resolution => &self.resolutions,
+            FormatField::FrameRate => &self.frame_rates,
+            FormatField::PixelFormat => &self.formats,
+        }
+    }
 }
 
 pub(crate) fn options_for(
@@ -70,7 +92,8 @@ pub(crate) fn options_for(
 pub(crate) fn dropdown(
     id: String,
     selected: String,
-    options: Vec<(String, StreamFormat)>,
+    options: Arc<FormatOptions>,
+    field: FormatField,
     device: &CameraId,
     app: &Entity<Cam4uApp>,
     full_width: bool,
@@ -88,15 +111,16 @@ pub(crate) fn dropdown(
 
     button
         .dropdown_menu(move |mut menu, _, _| {
-            for (label, format) in options.clone() {
+            for (label, format) in options.field(field) {
+                let format = *format;
                 let app = app.clone();
                 let device = device.clone();
                 menu = menu.item(
                     PopupMenuItem::new(label.clone())
-                        .checked(label == selected_for_menu)
+                        .checked(*label == selected_for_menu)
                         .on_click(move |_, _, cx| {
                             app.update(cx, |app, cx| {
-                                app.set_camera_format(&device, format.clone(), cx);
+                                app.set_camera_format(&device, format, cx);
                             });
                         }),
                 );

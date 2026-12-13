@@ -4,7 +4,7 @@ use crate::domain::camera::{PixelFormat, StreamFormat};
 
 /// 去掉完全相同的 `分辨率 + 像素格式 + 帧率`，并按「面积 → 格式 → 帧率」排序。
 ///
-/// 这里保留全部帧率组合，供设置面板拆分「分辨率 / 格式 / FPS」三个下拉框。
+/// 这里保留全部帧率组合，供相机信息条拆分「分辨率 / 格式 / FPS」三个下拉框。
 pub fn normalize_formats(candidates: impl IntoIterator<Item = StreamFormat>) -> Vec<StreamFormat> {
     let mut formats: Vec<StreamFormat> = candidates.into_iter().collect();
     formats.sort();
@@ -12,7 +12,7 @@ pub fn normalize_formats(candidates: impl IntoIterator<Item = StreamFormat>) -> 
     formats.sort_by_key(|candidate| {
         (
             candidate.width * candidate.height,
-            candidate.pixel_format.clone(),
+            candidate.pixel_format,
             candidate.frame_rate,
         )
     });

@@ -22,12 +22,14 @@ impl Prepared {
         }
 
         let (width, height) = fit_within(frame.width, frame.height, MAX_ANALYSIS_DIM);
-        let luma = if width == frame.width && height == frame.height {
-            bgra_to_luma(&frame.pixels)
-        } else {
-            let full = bgra_to_luma(&frame.pixels);
-            resize(&full, frame.width, frame.height, width, height)
-        };
+        // 需要缩小时由 `resize` 消费 luma 缓冲，避免再复制一整帧。
+        let luma = resize(
+            bgra_to_luma(&frame.pixels),
+            frame.width,
+            frame.height,
+            width,
+            height,
+        );
 
         Some(Self {
             width,
@@ -76,18 +78,18 @@ pub fn bgra_to_luma(pixels: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-/// 双线性缩放。目标尺寸与源尺寸相同时直接返回拷贝。
+/// 双线性缩放。目标尺寸与源尺寸相同时直接返回原缓冲，避免一次整帧拷贝。
 pub fn resize(
-    src: &[u8],
+    src: Vec<u8>,
     src_width: u32,
     src_height: u32,
     dst_width: u32,
     dst_height: u32,
 ) -> Vec<u8> {
     if src_width == dst_width && src_height == dst_height {
-        return src.to_vec();
+        return src;
     }
-    let Some(image) = image::GrayImage::from_raw(src_width, src_height, src.to_vec()) else {
+    let Some(image) = image::GrayImage::from_raw(src_width, src_height, src) else {
         return Vec::new();
     };
     image::imageops::resize(
@@ -120,7 +122,7 @@ mod tests {
     #[test]
     fn resize_keeps_expected_length() {
         let src = [0u8, 100, 200, 255];
-        let out = resize(&src, 2, 2, 3, 3);
+        let out = resize(src.to_vec(), 2, 2, 3, 3);
         assert_eq!(out.len(), 9);
         assert!(out.iter().any(|v| *v > 0));
     }

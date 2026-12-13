@@ -5,6 +5,7 @@
 
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -19,6 +20,8 @@ use crate::domain::frame::Frame;
 struct Job {
     prepared: Prepared,
     formats: ScanFormats,
+    /// 提交时的代次；`clear` 后旧代次的结果会被丢弃。
+    epoch: u64,
 }
 
 /// 每分析多少帧触发一次“所有二值化器都试一遍”的深度扫描。
@@ -30,7 +33,8 @@ const DEEP_SCAN_INTERVAL: u64 = 60;
 pub struct VisionWorker {
     job: Arc<Mutex<Option<Job>>>,
     wake: Option<SyncSender<()>>,
-    latest: Arc<Mutex<Vec<Detection>>>,
+    latest: Arc<Mutex<Arc<Vec<Detection>>>>,
+    epoch: Arc<AtomicU64>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -39,16 +43,18 @@ impl VisionWorker {
     pub fn new(label: impl Into<String>) -> io::Result<Self> {
         let (wake_tx, wake_rx) = mpsc::sync_channel::<()>(1);
         let job = Arc::new(Mutex::new(None::<Job>));
-        let latest = Arc::new(Mutex::new(Vec::new()));
+        let latest = Arc::new(Mutex::new(Frame::empty_detections()));
+        let epoch = Arc::new(AtomicU64::new(0));
         let thread_job = Arc::clone(&job);
         let thread_latest = Arc::clone(&latest);
+        let thread_epoch = Arc::clone(&epoch);
         let label = label.into();
 
         let thread_label = label.clone();
         let join = thread::Builder::new()
             .name(format!("vision-{label}"))
             .spawn(move || {
-                let profile = crate::capture::profile::env_flag("CAM4U_PROFILE");
+                let profile = crate::util::env_flag("CAM4U_PROFILE");
                 let mut analyses = 0u64;
                 let mut sequence = 0u64;
                 let mut analysis_total = Duration::ZERO;
@@ -75,11 +81,7 @@ impl VisionWorker {
                             // 上游 C++ 检测器异常时只影响识别，不能让分析线程静默退出。
                             // 同一条错误只打印前几次，避免异常帧持续刷日志。
                             if panics <= 3 {
-                                let message = payload
-                                    .downcast_ref::<&str>()
-                                    .map(|message| (*message).to_string())
-                                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                                    .unwrap_or_else(|| "unknown panic".to_string());
+                                let message = crate::util::panic_message(payload.as_ref());
                                 log::error!(
                                     "vision worker [{thread_label}]: analysis panicked: {message}"
                                 );
@@ -103,7 +105,15 @@ impl VisionWorker {
                         }
                     }
 
-                    *thread_latest.lock().unwrap_or_else(PoisonError::into_inner) = detections;
+                    // 期间如果切换了码制（clear 提升代次），丢弃旧选择的结果。
+                    if thread_epoch.load(Ordering::Relaxed) == job.epoch {
+                        *thread_latest.lock().unwrap_or_else(PoisonError::into_inner) =
+                            if detections.is_empty() {
+                                Frame::empty_detections()
+                            } else {
+                                Arc::new(detections)
+                            };
+                    }
                 }
             })?;
 
@@ -111,6 +121,7 @@ impl VisionWorker {
             job,
             wake: Some(wake_tx),
             latest,
+            epoch,
             join: Some(join),
         })
     }
@@ -124,27 +135,30 @@ impl VisionWorker {
             return;
         };
         if formats.is_empty() {
-            *self.job.lock().unwrap_or_else(PoisonError::into_inner) = None;
             self.clear();
             return;
         }
         let Some(prepared) = Prepared::from_frame(frame) else {
             return;
         };
-        *self.job.lock().unwrap_or_else(PoisonError::into_inner) = Some(Job { prepared, formats });
+        let epoch = self.epoch.load(Ordering::Relaxed);
+        *self.job.lock().unwrap_or_else(PoisonError::into_inner) = Some(Job {
+            prepared,
+            formats,
+            epoch,
+        });
         let _ = wake.try_send(());
     }
 
-    /// 清空最近一次分析结果；切换扫码类型时立即生效。
+    /// 清空待分析任务和最近结果；切换扫码类型时立即生效。
     pub fn clear(&self) {
-        self.latest
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+        *self.job.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *self.latest.lock().unwrap_or_else(PoisonError::into_inner) = Frame::empty_detections();
     }
 
     /// 最近一次分析结果。坐标已归一化，可直接用于当前帧。
-    pub fn latest(&self) -> Vec<Detection> {
+    pub fn latest(&self) -> Arc<Vec<Detection>> {
         self.latest
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -181,7 +195,7 @@ mod tests {
             height,
             pixels,
             capture_fps: 30.0,
-            detections: Vec::new(),
+            detections: Default::default(),
         };
 
         let worker = VisionWorker::new("test").expect("vision worker thread");

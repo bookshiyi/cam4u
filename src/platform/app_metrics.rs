@@ -2,17 +2,23 @@
 //!
 //! - **FPS**：统计 `Cam4uApp::render` 的调用频率，表示应用实际的重绘帧率
 //!   （gpui-fps 的 HUD 会给出更细的帧时间和 present 帧率）。
-//! - **CPU / RAM**：用 [`sysinfo`] 读取当前进程及其子进程。CPU 是单核百分比，
-//!   多线程应用可能超过 100%；RAM 是进程 RSS（含 ffmpeg 等子进程）。
+//! - **CPU / RAM**：Linux 下用 [`sysinfo`] 读取当前进程及其子进程；其他平台只统计
+//!   主进程。CPU 是单核百分比，多线程应用可能超过 100%；RAM 是进程 RSS。
 //! - **GPU**：Linux 下直接读 DRM fdinfo 中最忙的引擎（与 nvtop / intel_gpu_top /
-//!   gpui-fps 的做法一致）；其他平台用 `sysinfo` 的 GPU Engine 计数器。
-//!   驱动不提供时返回 `None`，UI 显示 `N/A`。
+//!   gpui-fps 的做法一致）；Windows 用 `sysinfo` 的 GPU Engine 计数器，macOS 用
+//!   `sysinfo` 的 IORegistry/IOAccelerator 累计时间。驱动不提供时返回 `None`，
+//!   UI 显示 `N/A`。
 //!
 //! 子进程通过 Linux 的 `/proc/<pid>/task/<tid>/children` 递归发现，因此录像时
 //! ffmpeg 的 CPU / RSS 会一并算进「整个应用」。其他平台目前只统计主进程。
+//!
+//! 采样由 `spawn` 启动的独立线程每秒执行一次，UI 线程只接收结果。
 
-use std::time::Instant;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
+use async_channel::Sender;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 #[cfg(target_os = "linux")]
@@ -20,15 +26,7 @@ use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "linux")]
 use std::fs;
 
-/// 整个应用的一次采样。
-#[derive(Clone, Copy, Default)]
-pub struct AppSample {
-    pub fps: f32,
-    pub cpu: f32,
-    pub gpu: f32,
-    pub gpu_available: bool,
-    pub memory_bytes: u64,
-}
+use crate::platform::MetricsPoint;
 
 /// 整个应用的资源采样器。
 pub struct AppMetrics {
@@ -36,11 +34,11 @@ pub struct AppMetrics {
     pid: Pid,
     /// 当前进程及其全部子进程，用于把 ffmpeg 等算进「整个应用」。
     tree: Vec<Pid>,
-    frames: u64,
     last_frames: u64,
     last_sample: Instant,
-    /// 上一次成功读到的值；进程短暂不可读时继续沿用，避免 UI 掉到 0。
-    last: AppSample,
+    /// 上一次成功读到的 CPU / 内存；进程短暂不可读时继续沿用，避免 UI 掉到 0。
+    last_cpu: f32,
+    last_ram_bytes: u64,
     #[cfg(target_os = "linux")]
     gpu: Option<DrmGpuProbe>,
     #[cfg(not(target_os = "linux"))]
@@ -57,10 +55,10 @@ impl AppMetrics {
             system: system.ok(),
             pid,
             tree: Vec::new(),
-            frames: 0,
             last_frames: 0,
             last_sample: Instant::now(),
-            last: AppSample::default(),
+            last_cpu: 0.0,
+            last_ram_bytes: 0,
             #[cfg(target_os = "linux")]
             gpu: DrmGpuProbe::new(),
             #[cfg(not(target_os = "linux"))]
@@ -76,11 +74,6 @@ impl AppMetrics {
         metrics
     }
 
-    /// 每帧渲染时调用，用于计算应用 FPS。
-    pub fn record_frame(&mut self) {
-        self.frames = self.frames.wrapping_add(1);
-    }
-
     fn refresh(&mut self) {
         // 子进程可能由采集线程启动（ffmpeg），因此要扫描所有线程的 children。
         self.tree = process_tree(self.pid);
@@ -94,8 +87,8 @@ impl AppMetrics {
         system.refresh_processes_specifics(ProcessesToUpdate::Some(&self.tree), true, refresh_kind);
     }
 
-    /// 采样一次，建议每秒调用。
-    pub fn sample(&mut self) -> AppSample {
+    /// 采样一次，建议每秒调用。`frames_total` 是 UI 线程累计的渲染帧数。
+    pub fn sample(&mut self, frames_total: u64) -> MetricsPoint {
         self.refresh();
 
         let now = Instant::now();
@@ -103,8 +96,8 @@ impl AppMetrics {
             .duration_since(self.last_sample)
             .as_secs_f32()
             .max(0.001);
-        let frames = self.frames.saturating_sub(self.last_frames);
-        self.last_frames = self.frames;
+        let frames = frames_total.saturating_sub(self.last_frames);
+        self.last_frames = frames_total;
         self.last_sample = now;
 
         // 汇总主进程和所有子进程；ffmpeg 录像进程也在这里。
@@ -120,8 +113,8 @@ impl AppMetrics {
         }
         // 读取失败时沿用上次成功值，而不是显示 0。
         if !found {
-            cpu = self.last.cpu;
-            memory_bytes = self.last.memory_bytes;
+            cpu = self.last_cpu;
+            memory_bytes = self.last_ram_bytes;
         }
 
         #[cfg(target_os = "linux")]
@@ -148,15 +141,41 @@ impl AppMetrics {
             None => (0.0, false),
         };
 
-        let sample = AppSample {
+        let sample = MetricsPoint {
             fps: frames as f32 / elapsed,
             cpu,
             gpu,
             gpu_available,
-            memory_bytes,
+            ram_bytes: memory_bytes,
         };
-        self.last = sample;
+        self.last_cpu = cpu;
+        self.last_ram_bytes = memory_bytes;
         sample
+    }
+}
+
+/// 启动后台采样线程：每秒读取一次进程资源，通过 `sender` 交给 UI 应用。
+///
+/// `sysinfo` 刷新、进程树遍历和 DRM fdinfo 读取都不再占用 GPUI 主线程。
+/// UI 侧丢弃接收端后线程会在下一次发送失败时退出。
+pub(crate) fn spawn(sender: Sender<MetricsPoint>, frames: Arc<AtomicU64>) {
+    let spawn = std::thread::Builder::new()
+        .name("cam4u-metrics".to_string())
+        .spawn(move || {
+            let mut metrics = AppMetrics::new();
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let sample = metrics.sample(frames.load(Ordering::Relaxed));
+                match sender.try_send(sample) {
+                    Ok(()) => {}
+                    // UI 暂时忙：丢掉这一秒的采样，不阻塞后台线程。
+                    Err(async_channel::TrySendError::Full(_)) => {}
+                    Err(async_channel::TrySendError::Closed(_)) => break,
+                }
+            }
+        });
+    if let Err(error) = spawn {
+        log::warn!("app metrics: failed to spawn background sampler: {error}");
     }
 }
 
@@ -310,15 +329,11 @@ mod tests {
     #[test]
     fn samples_frames_and_process_memory() {
         let mut metrics = AppMetrics::new();
-        for _ in 0..10 {
-            metrics.record_frame();
-        }
-
         std::thread::sleep(Duration::from_millis(200));
-        let sample = metrics.sample();
+        let sample = metrics.sample(10);
 
         assert!(sample.fps > 0.0);
-        assert!(sample.memory_bytes > 0);
+        assert!(sample.ram_bytes > 0);
     }
 
     #[cfg(target_os = "linux")]

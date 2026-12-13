@@ -12,18 +12,21 @@ anyhow = "1"
 async-channel = "2"
 dirs = "7"
 env_logger = "0.11"
+# 使用 gpui-kit 的 gpui-fast 后端：它提供 ShapedLine::paint_transformed，
+# 用于让识别文字随条码绿框一起旋转。
 gpui-kit = { version = "0.13", default-features = false, features = [
-    "gpui-pre",
+    "gpui-fast",
     "component",
     "assets",
     "x11",
 ] }
 # GPUI 现成的性能 HUD：帧率、帧时间、进程 CPU/GPU/内存。
-gpui-fps = { version = "0.13", default-features = false, features = ["gpui-pre"] }
+gpui-fps = { version = "0.13", default-features = false, features = ["gpui-fast"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
 # 应用内更新：只读 GitHub Release 上的 latest.json，不经过 GitHub API。
-# 不启用 github 后端，避免误用 API 配额；签名/校验走 manifest digest。
+# 不启用 github 后端，避免误用 API 配额；当前只校验 manifest 里的 SHA-256 digest，
+# 签名（zipsign / macOS 公证 / Windows 代码签名）尚未接入。
 self_update = { version = "1.3", default-features = false, features = [
     "reqwest",
     "rustls",
@@ -40,7 +43,9 @@ nokhwa = { version = "0.10.11", default-features = false, features = [
 ] }
 # 条形码/二维码检测：使用 zxing-cpp 上游检测器，返回四角定位。
 zxing-cpp = { version = "0.5", features = ["bundled"] }
-# 进程级 GPU 占用（Linux 读 DRM fdinfo，Windows 读 GPU Engine 计数器）。
+# 进程 CPU / 内存；Windows 用 gpu feature 读取 GPU Engine 计数器，
+# macOS 用 IORegistry/IOAccelerator 累计时间。
+# Linux 的 GPU 占用直接读 DRM fdinfo（见 platform::app_metrics）。
 sysinfo = { version = "0.40", default-features = false, features = [
     "system",
     "gpu",
@@ -56,7 +61,8 @@ libc = "0.2"
 v4l = "0.14"
 
 # 开发阶段优先编译速度：业务代码轻量优化，依赖默认不优化。
-# 仅对 JPEG 解码热点保持满优化，保证预览可以实时验证。
+# 仅对 JPEG 解码、条形码检测等热点（zune-jpeg / zune-core / zxing-cpp）保持满优化，
+# 保证预览和识别可以实时验证。
 [profile.dev]
 opt-level = 1
 debug = 1

@@ -8,12 +8,9 @@ mod prepare;
 mod refine;
 mod worker;
 
-pub use crate::domain::detection::{
-    Detection, DetectionKind, NormalizedPoint, NormalizedQuad, NormalizedRect, ScanFormat,
-    ScanFormats,
-};
 pub use worker::VisionWorker;
 
+use crate::domain::detection::{Detection, ScanFormats};
 use crate::domain::frame::Frame;
 
 /// 同步分析一帧，默认检测全部码制（主要供测试使用）。

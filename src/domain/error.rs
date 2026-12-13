@@ -3,9 +3,9 @@
 //! 采集适配器负责把第三方错误（nokhwa、ffmpeg、io）转换成这里的类型；
 //! 应用层只需要处理稳定的领域错误。
 //!
-//! 界面和日志共用 [`Issue`]：同一条错误只描述一次，UI 用 `summary` /
-//! `detail` / `hint` 展示，日志使用 [`Issue::log_text`] 输出同样的内容，
-//! 避免“日志里一个说法、界面上另一个说法”。
+//! 界面和日志共用 [`Issue`]：同一条错误只描述一次。UI 用 `summary` /
+//! `detail` / `hint` 展示；日志使用 `summary` / `detail`（`hint` 仅 UI 展示），
+//! 并可按场景把日志级别降为 warning，避免“日志里一个说法、界面上另一个说法”。
 
 use std::io;
 
@@ -59,6 +59,23 @@ impl Issue {
             self.summary.clone()
         } else {
             format!("{}：{}", self.summary, self.detail)
+        }
+    }
+
+    /// 按级别输出日志，内容与 UI 展示完全一致。
+    pub fn log(&self) {
+        self.log_at(self.severity);
+    }
+
+    /// 用指定级别输出同一条文案。
+    ///
+    /// 用于“非致命但 Issue 本身是 Error”的场景，例如采集线程已退出的命令失败；
+    /// 界面仍按 `severity` 展示，日志可以降为 warning 避免误导。
+    pub fn log_at(&self, severity: Severity) {
+        match severity {
+            Severity::Error => log::error!("{}", self.log_text()),
+            Severity::Warning => log::warn!("{}", self.log_text()),
+            Severity::Info => log::info!("{}", self.log_text()),
         }
     }
 }
