@@ -16,6 +16,7 @@ use crate::domain::error::{CaptureError, CaptureResult, Issue};
 use crate::domain::frame::Frame;
 use crate::domain::recording::RecordingState;
 use crate::platform::CameraMetrics;
+use rust_i18n::t;
 
 /// UI 每次唤醒时取走的一份快照。
 ///
@@ -255,10 +256,7 @@ impl CaptureSession {
     /// 向采集线程发送命令；线程已退出时返回可展示的错误。
     fn send(&self, command: CameraCommand) -> CaptureResult<()> {
         self.command_tx.send(command).map_err(|_| {
-            CaptureError::camera(
-                self.camera.clone(),
-                "采集线程已经退出，命令未执行。请点击画面上的“重试”重新连接相机。",
-            )
+            CaptureError::camera(self.camera.clone(), t!("session.thread_exited").to_string())
         })
     }
 

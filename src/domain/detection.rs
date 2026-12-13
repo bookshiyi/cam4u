@@ -1,5 +1,9 @@
 //! 视觉检测结果的公共类型。
 
+use std::borrow::Cow;
+
+use rust_i18n::t;
+
 /// 归一化坐标点。
 ///
 /// `new` 会裁剪到画面内；内部拟合旋转框时使用 `unclamped` 保留画面外坐标，
@@ -264,18 +268,18 @@ impl ScanFormat {
         Self::Codabar,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> Cow<'static, str> {
         match self {
-            Self::Code128 => "Code 128",
-            Self::Code39 => "Code 39",
-            Self::Code93 => "Code 93",
-            Self::Ean13 => "EAN-13",
-            Self::Ean8 => "EAN-8",
-            Self::UpcA => "UPC-A",
-            Self::UpcE => "UPC-E",
-            Self::Itf => "ITF",
-            Self::Codabar => "Codabar",
-            Self::QrCode => "二维码",
+            Self::Code128 => Cow::Borrowed("Code 128"),
+            Self::Code39 => Cow::Borrowed("Code 39"),
+            Self::Code93 => Cow::Borrowed("Code 93"),
+            Self::Ean13 => Cow::Borrowed("EAN-13"),
+            Self::Ean8 => Cow::Borrowed("EAN-8"),
+            Self::UpcA => Cow::Borrowed("UPC-A"),
+            Self::UpcE => Cow::Borrowed("UPC-E"),
+            Self::Itf => Cow::Borrowed("ITF"),
+            Self::Codabar => Cow::Borrowed("Codabar"),
+            Self::QrCode => t!("scan.qr"),
         }
     }
 
@@ -357,20 +361,20 @@ impl ScanFormats {
     /// 侧栏按钮的摘要文字。
     pub fn summary(self) -> String {
         if self.is_empty() {
-            "关闭".to_string()
+            t!("scan.off").to_string()
         } else if self == Self::ALL {
-            "全部".to_string()
+            t!("scan.all").to_string()
         } else if self == Self::QR_ONLY {
-            "仅二维码".to_string()
+            t!("scan.only_qr").to_string()
         } else if self == Self::BARCODES_ONLY {
-            "仅一维码".to_string()
+            t!("scan.only_barcodes").to_string()
         } else if self.len() == 1 {
             self.iter()
                 .next()
                 .map(|format| format.label().to_string())
                 .unwrap_or_default()
         } else {
-            format!("{} 项", self.len())
+            t!("scan.items", count = self.len()).to_string()
         }
     }
 }
@@ -401,6 +405,7 @@ pub struct Detection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rust_i18n::t;
 
     #[test]
     fn normalized_rect_is_clamped_to_frame() {
@@ -557,12 +562,12 @@ mod tests {
         assert_eq!(formats.len(), ScanFormat::ALL.len() - 1);
         assert_eq!(
             formats.summary(),
-            format!("{} 项", ScanFormat::ALL.len() - 1)
+            t!("scan.items", count = ScanFormat::ALL.len() - 1).to_string()
         );
 
         formats.set(ScanFormat::Code128, true);
         assert_eq!(formats, ScanFormats::ALL);
-        assert_eq!(formats.summary(), "全部");
+        assert_eq!(formats.summary(), t!("scan.all").to_string());
     }
 
     #[test]
@@ -581,9 +586,15 @@ mod tests {
 
     #[test]
     fn scan_format_presets_have_readable_summaries() {
-        assert_eq!(ScanFormats::NONE.summary(), "关闭");
-        assert_eq!(ScanFormats::QR_ONLY.summary(), "仅二维码");
-        assert_eq!(ScanFormats::BARCODES_ONLY.summary(), "仅一维码");
+        assert_eq!(ScanFormats::NONE.summary(), t!("scan.off").to_string());
+        assert_eq!(
+            ScanFormats::QR_ONLY.summary(),
+            t!("scan.only_qr").to_string()
+        );
+        assert_eq!(
+            ScanFormats::BARCODES_ONLY.summary(),
+            t!("scan.only_barcodes").to_string()
+        );
         assert!(ScanFormats::NONE.is_empty());
         assert!(!ScanFormats::QR_ONLY.contains(ScanFormat::Code128));
         assert!(ScanFormats::BARCODES_ONLY.contains(ScanFormat::Codabar));

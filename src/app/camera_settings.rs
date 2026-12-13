@@ -13,6 +13,7 @@ use super::control_sliders::ControlSliders;
 use crate::domain::camera::CameraId;
 use crate::domain::control::{ControlInfo, ControlKind, ControlValue};
 use crate::ui::theme;
+use rust_i18n::t;
 
 /// 右侧设置栏：容器样式与左侧竖栏保持一致（整列、侧边框、surface 背景）。
 pub(crate) fn settings_view(
@@ -65,7 +66,7 @@ fn header(tile: &CameraTile, cx: &mut Context<Cam4uApp>) -> AnyElement {
                     div()
                         .text_sm()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .child("相机设置"),
+                        .child(t!("settings.title").to_string()),
                 )
                 .child(
                     div()
@@ -83,9 +84,9 @@ fn header(tile: &CameraTile, cx: &mut Context<Cam4uApp>) -> AnyElement {
                 .child(
                     Button::new(format!("settings-reset-{}", tile.info.id))
                         .xsmall()
-                        .label("重置")
+                        .label(t!("settings.reset"))
                         .disabled(!can_reset)
-                        .tooltip("将相机控制项恢复为默认值")
+                        .tooltip(t!("settings.reset_tooltip"))
                         .on_click(cx.listener(move |app, _, _, cx| {
                             app.reset_camera_controls(&device, cx);
                         })),
@@ -93,7 +94,7 @@ fn header(tile: &CameraTile, cx: &mut Context<Cam4uApp>) -> AnyElement {
                 .child(
                     Button::new("settings-close")
                         .xsmall()
-                        .label("关闭")
+                        .label(t!("settings.close"))
                         .on_click(cx.listener(|app, _, _, cx| app.close_settings(cx))),
                 ),
         )
@@ -107,17 +108,17 @@ fn content(
     cx: &mut Context<Cam4uApp>,
 ) -> AnyElement {
     let Some(capabilities) = tile.capabilities() else {
-        return section_text("等待相机能力信息…");
+        return section_text(t!("settings.waiting").to_string());
     };
 
     let mut element = div()
         .flex()
         .flex_col()
         .gap_4()
-        .child(section_title("控制项"));
+        .child(section_title(t!("settings.controls").to_string()));
 
     if capabilities.controls.is_empty() {
-        element = element.child(section_text("没有可调节的控制项"));
+        element = element.child(section_text(t!("settings.no_controls").to_string()));
     } else {
         for control in &capabilities.controls {
             let slider = sliders.entity(device, control.id);
@@ -237,7 +238,10 @@ fn control_row(
                             Button::new(format!("ctl-dec-{}-{id:?}", device))
                                 .xsmall()
                                 .label("-")
-                                .accessibility_label(format!("减小 {}", control.label()))
+                                .accessibility_label(t!(
+                                    "settings.decrease",
+                                    name = control.label()
+                                ))
                                 .on_click(cx.listener(move |app, _, _, cx| {
                                     if let Some(value) = decrease {
                                         app.set_camera_control(&decrease_device, id, value, cx);
@@ -249,7 +253,10 @@ fn control_row(
                             Button::new(format!("ctl-inc-{}-{id:?}", device))
                                 .xsmall()
                                 .label("+")
-                                .accessibility_label(format!("增大 {}", control.label()))
+                                .accessibility_label(t!(
+                                    "settings.increase",
+                                    name = control.label()
+                                ))
                                 .on_click(cx.listener(move |app, _, _, cx| {
                                     if let Some(value) = increase {
                                         app.set_camera_control(&increase_device, id, value, cx);
@@ -262,7 +269,7 @@ fn control_row(
     }
 }
 
-fn section_title(title: &'static str) -> AnyElement {
+fn section_title(title: String) -> AnyElement {
     div()
         .text_xs()
         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
@@ -271,7 +278,7 @@ fn section_title(title: &'static str) -> AnyElement {
         .into_any_element()
 }
 
-fn section_text(text: &'static str) -> AnyElement {
+fn section_text(text: String) -> AnyElement {
     div()
         .text_sm()
         .text_color(theme::muted())

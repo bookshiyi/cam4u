@@ -13,6 +13,7 @@ use crate::capture::{recording_path, snapshot_path};
 use crate::domain::camera::CameraId;
 use crate::domain::error::{Issue, io_hint};
 use crate::domain::frame::swap_red_blue;
+use rust_i18n::t;
 
 impl Cam4uApp {
     /// 对所有有画面的相机执行截图，只弹出一条汇总通知。
@@ -32,11 +33,12 @@ impl Cam4uApp {
 
         if failed.is_empty() {
             if saved == 0 {
-                window.push_notification(Notification::info("没有可保存的画面"), cx);
+                window.push_notification(Notification::info(t!("actions.no_frame")), cx);
             } else {
                 log::info!("saved {saved} snapshots");
                 window.push_notification(
-                    Notification::success(format!("已保存 {saved} 张截图")).title("截图已保存"),
+                    Notification::success(t!("actions.saved_count", saved = saved))
+                        .title(t!("actions.snapshot_saved_title")),
                     cx,
                 );
             }
@@ -47,13 +49,15 @@ impl Cam4uApp {
                 .collect::<Vec<_>>()
                 .join("; ");
             let summary = if saved > 0 {
-                format!("截图保存：{saved} 张成功，{} 张失败", failed.len())
+                t!(
+                    "actions.snapshot_result",
+                    saved = saved,
+                    failed = failed.len()
+                )
             } else {
-                format!("有 {} 张截图保存失败", failed.len())
+                t!("actions.snapshot_all_failed", failed = failed.len())
             };
-            let issue = Issue::error(summary, detail).with_hint(
-                "请检查系统图片目录下的 cam4u 文件夹是否存在且可写，并确认磁盘空间充足。",
-            );
+            let issue = Issue::error(summary, detail).with_hint(t!("actions.snapshot_hint"));
             // 失败统一走 GPUI Kit 通知；toast 只承载成功/信息类反馈。
             self.report_issue(issue);
             cx.notify();
@@ -75,11 +79,11 @@ impl Cam4uApp {
             }
             if failures.is_empty() {
                 window.push_notification(
-                    Notification::info(format!("正在停止 {recording_count} 路录像")),
+                    Notification::info(t!("actions.stopping_recordings", count = recording_count)),
                     cx,
                 );
             } else {
-                self.report_command_failures("停止录像", None, failures);
+                self.report_command_failures(&t!("actions.stop_recording"), None, failures);
             }
         } else {
             let mut started = 0usize;
@@ -96,12 +100,16 @@ impl Cam4uApp {
             }
 
             if !failures.is_empty() {
-                self.report_command_failures("开始录像", Some(started), failures);
+                self.report_command_failures(
+                    &t!("actions.start_recording"),
+                    Some(started),
+                    failures,
+                );
             } else if started == 0 {
-                window.push_notification(Notification::warning("没有正在出流的相机"), cx);
+                window.push_notification(Notification::warning(t!("actions.no_live_camera")), cx);
             } else {
                 window.push_notification(
-                    Notification::info(format!("正在录制 {started} 路相机")),
+                    Notification::info(t!("actions.recording_count", count = started)),
                     cx,
                 );
             }
@@ -123,13 +131,19 @@ impl Cam4uApp {
             .collect::<Vec<_>>()
             .join("; ");
         let summary = match completed {
-            Some(completed) if completed > 0 => {
-                format!("{action}：{completed} 个成功，{} 个失败", failures.len())
-            }
-            _ => format!("{action}失败（{} 个相机）", failures.len()),
+            Some(completed) if completed > 0 => t!(
+                "actions.command_result",
+                action = action,
+                completed = completed,
+                failed = failures.len()
+            ),
+            _ => t!(
+                "actions.command_failed",
+                action = action,
+                failed = failures.len()
+            ),
         };
-        let issue = Issue::error(summary, detail)
-            .with_hint("相机采集线程可能已退出；请点击画面上的“重试”重新连接后再试。");
+        let issue = Issue::error(summary, detail).with_hint(t!("actions.command_hint"));
         self.report_issue(issue);
     }
 
@@ -179,24 +193,24 @@ fn write_snapshot(tile: &CameraTile) -> Result<std::path::PathBuf, Issue> {
     let camera = tile.info.short_name();
     let no_frame = || {
         Issue::warning(
-            format!("相机 {camera} 当前没有可保存的画面"),
-            "尚未收到完整帧。".to_string(),
+            t!("actions.camera_no_frame", camera = camera),
+            t!("actions.frame_incomplete").to_string(),
         )
-        .with_hint("请等待画面出现后再截图。")
+        .with_hint(t!("actions.wait_for_frame"))
     };
 
     let image = tile.image().ok_or_else(no_frame)?;
     let size = image.size(0);
     let width = u32::try_from(size.width.0).map_err(|_| {
         Issue::error(
-            format!("相机 {camera} 的截图尺寸无效"),
-            format!("宽度 {}", size.width.0),
+            t!("actions.invalid_size", camera = camera),
+            t!("actions.width", width = size.width.0).to_string(),
         )
     })?;
     let height = u32::try_from(size.height.0).map_err(|_| {
         Issue::error(
-            format!("相机 {camera} 的截图尺寸无效"),
-            format!("高度 {}", size.height.0),
+            t!("actions.invalid_size", camera = camera),
+            t!("actions.height", height = size.height.0).to_string(),
         )
     })?;
     let mut pixels = image.as_bytes(0).ok_or_else(no_frame)?.to_vec();
@@ -207,10 +221,8 @@ fn write_snapshot(tile: &CameraTile) -> Result<std::path::PathBuf, Issue> {
     if let Some(parent) = path.parent()
         && let Err(error) = std::fs::create_dir_all(parent)
     {
-        let mut issue = Issue::error(
-            format!("无法创建截图目录 {}", parent.display()),
-            error.to_string(),
-        );
+        let parent = parent.display().to_string();
+        let mut issue = Issue::error(t!("actions.mkdir_failed", path = parent), error.to_string());
         if let Some(hint) = io_hint(error.kind()) {
             issue = issue.with_hint(hint);
         }
@@ -226,9 +238,10 @@ fn write_snapshot(tile: &CameraTile) -> Result<std::path::PathBuf, Issue> {
         image::ImageFormat::Png,
     )
     .map_err(|error| {
+        let path_text = path.display().to_string();
         let mut issue = Issue::error(
-            format!("相机 {camera} 的截图写入失败"),
-            format!("{}：{error}", path.display()),
+            t!("actions.write_failed", camera = camera),
+            t!("actions.write_detail", path = path_text, error = error).to_string(),
         );
         if let image::ImageError::IoError(error) = &error
             && let Some(hint) = io_hint(error.kind())

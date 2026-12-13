@@ -24,6 +24,10 @@ gpui-kit = { version = "0.13", default-features = false, features = [
 gpui-fps = { version = "0.13", default-features = false, features = ["gpui-fast"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
+# 界面文案国际化：编译期加载 locales/，运行时按系统语言切换。
+rust-i18n = "4"
+# 读取系统语言（Linux/macOS/Windows），只在启动时调用一次。
+sys-locale = "0.3"
 # 应用内更新：只读 GitHub Release 上的 latest.json，不经过 GitHub API。
 # 不启用 github 后端，避免误用 API 配额；当前只校验 manifest 里的 SHA-256 digest，
 # 签名（zipsign / macOS 公证 / Windows 代码签名）尚未接入。
@@ -59,6 +63,17 @@ zune-jpeg = "0.5.15"
 libc = "0.2"
 # 仅用于枚举阶段过滤 UVC metadata 节点，采集本身走 nokhwa。
 v4l = "0.14"
+
+# 开发工具：启用 gpui-kit / gpui-component 自带的元素检查器（div 拾取、
+# 布局与样式查看、临时样式编辑）。它是 gpui-devtools 在 gpui-fast 后端上的
+# 原生等价物，不引入第二份 GPUI 核心。
+# debug 构建默认已启用；此 feature 用于让 release 也保留检查器。
+# 运行后按 ctrl-shift-i（macOS 为 cmd-alt-i）开关。
+[features]
+default = ["profiler"]
+# UI 帧耗时采集，数据来自 GPUI 自己的 profiler 帧追踪。
+profiler = ["gpui-kit/profiler"]
+devtools = ["gpui-kit/inspector"]
 
 # 开发阶段优先编译速度：业务代码轻量优化，依赖默认不优化。
 # 仅对 JPEG 解码、条形码检测等热点（zune-jpeg / zune-core / zxing-cpp）保持满优化，

@@ -10,9 +10,13 @@
 //! - [`vision`]：帧分析入口；
 //! - `util`：跨层小工具（环境变量、字节格式化、panic 文案），不依赖任何业务模块。
 
+// 在 crate 根加载 `locales/`；`t!` 会展开成 `crate::_rust_i18n_t!`，所以必须放在根模块。
+rust_i18n::i18n!("locales", fallback = "en");
+
 pub mod app;
 pub mod capture;
 pub mod domain;
+pub mod i18n;
 pub mod platform;
 pub mod ui;
 pub mod update;

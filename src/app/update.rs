@@ -14,6 +14,7 @@ use super::Cam4uApp;
 use crate::ui::theme;
 use crate::update::{AvailableUpdate, UpdateEvent, manifest_url, spawn_check, spawn_install};
 use crate::util::format_bytes;
+use rust_i18n::t;
 
 /// 替换完成后留一点时间让界面显示“正在重启”。
 const RESTART_DELAY: Duration = Duration::from_millis(800);
@@ -73,9 +74,9 @@ impl Cam4uApp {
         // 默认不让 debug 构建覆盖自己；需要联调时设置 CAM4U_UPDATE_DEV=1。
         if cfg!(debug_assertions) && !crate::util::env_flag("CAM4U_UPDATE_DEV") {
             if manual {
-                let message = "开发构建不检查更新。设置 CAM4U_UPDATE_DEV=1 后可联调。";
+                let message = t!("update.dev_skip").to_string();
                 log::warn!("update check skipped: {message}");
-                self.update.status = UpdateStatus::CheckFailed(message.to_string());
+                self.update.status = UpdateStatus::CheckFailed(message);
                 self.update.dialog_open = true;
                 cx.notify();
             }
@@ -158,9 +159,9 @@ impl Cam4uApp {
                     let Err(error) = self_update::restart::restart();
                     log::error!("failed to restart after update: {error}");
                     let _ = this.update(cx, |app, cx| {
-                        app.update.status = UpdateStatus::InstallFailed(format!(
-                            "更新已完成，但自动重启失败：{error}。请手动重新打开 cam4u。"
-                        ));
+                        app.update.status = UpdateStatus::InstallFailed(
+                            t!("update.restart_failed", error = error).to_string(),
+                        );
                         cx.notify();
                     });
                 })
@@ -200,7 +201,7 @@ impl Cam4uApp {
         // 更新会重启应用，先让用户停止录像，避免丢帧或文件损坏。
         if self.recording_count() > 0 {
             self.update.status =
-                UpdateStatus::InstallFailed("请先停止所有录像，再开始更新。".to_string());
+                UpdateStatus::InstallFailed(t!("update.stop_recording_first").to_string());
             self.update.dialog_open = true;
             cx.notify();
             return;
@@ -225,9 +226,9 @@ pub(crate) fn sidebar_update_controls(
     cx: &mut Context<Cam4uApp>,
 ) -> AnyElement {
     let version_label = match &model.status {
-        UpdateStatus::Checking => "检查更新中…".to_string(),
-        UpdateStatus::Downloading { .. } => "正在更新…".to_string(),
-        UpdateStatus::Installed => "正在重启…".to_string(),
+        UpdateStatus::Checking => t!("update.checking").to_string(),
+        UpdateStatus::Downloading { .. } => t!("update.updating").to_string(),
+        UpdateStatus::Installed => t!("update.restarting").to_string(),
         _ => format!("v{}", env!("CARGO_PKG_VERSION")),
     };
 
@@ -235,7 +236,7 @@ pub(crate) fn sidebar_update_controls(
         .text()
         .xsmall()
         .label(version_label)
-        .tooltip("检查更新")
+        .tooltip(t!("update.check_button"))
         .disabled(model.is_busy())
         .on_click(cx.listener(|app, _, _, cx| {
             if app.update.has_known_update() {
@@ -253,8 +254,8 @@ pub(crate) fn sidebar_update_controls(
             Button::new("update-available")
                 .xsmall()
                 .primary()
-                .label("更新")
-                .tooltip(format!("更新到 v{}", info.version))
+                .label(t!("update.update_button"))
+                .tooltip(t!("update.update_to", version = info.version))
                 .on_click(cx.listener(|app, _, _, cx| app.open_update_dialog(cx)))
                 .into_any_element()
         });
@@ -283,7 +284,7 @@ pub(crate) fn update_dialog(model: &UpdateModel, cx: &mut Context<Cam4uApp>) -> 
         footer = footer.child(
             Button::new("update-notes")
                 .xsmall()
-                .label("查看更新内容")
+                .label(t!("update.view_changes"))
                 .on_click(cx.listener(move |_app, _, _, cx| cx.open_url(&url))),
         );
     }
@@ -292,27 +293,25 @@ pub(crate) fn update_dialog(model: &UpdateModel, cx: &mut Context<Cam4uApp>) -> 
         UpdateStatus::Checking => {
             body = body
                 .child(Progress::new("update-progress").loading(true).w_full())
-                .child(muted_text("正在检查更新…"));
+                .child(muted_text(&t!("update.checking_long")));
             footer = footer.child(close_button(cx));
         }
         UpdateStatus::Available => {
             body = body
-                .child(body_text(&format!(
-                    "当前版本 v{}，新版本 v{}。",
-                    env!("CARGO_PKG_VERSION"),
-                    version
+                .child(body_text(&t!(
+                    "update.available",
+                    current = env!("CARGO_PKG_VERSION"),
+                    latest = version
                 )))
                 .when_some(date, |element, date| {
-                    element.child(muted_text(&format!("发布时间：{date}")))
+                    element.child(muted_text(&t!("update.published_at", date = date)))
                 })
-                .child(muted_text(
-                    "更新内容请查看 Release 页面。点击更新后会下载、替换当前版本并自动重启。",
-                ));
+                .child(muted_text(&t!("update.release_hint")));
             footer = footer.child(close_button(cx)).child(
                 Button::new("update-install")
                     .xsmall()
                     .primary()
-                    .label("下载并更新")
+                    .label(t!("update.download_and_update"))
                     .on_click(cx.listener(|app, _, _, cx| app.install_update(cx))),
             );
         }
@@ -322,14 +321,20 @@ pub(crate) fn update_dialog(model: &UpdateModel, cx: &mut Context<Cam4uApp>) -> 
                 .map(|total| (*downloaded as f32 / total as f32) * 100.0)
                 .unwrap_or(0.0);
             let progress_text = match total {
-                Some(total) => format!(
-                    "已下载 {} / {}",
-                    format_bytes(*downloaded),
-                    format_bytes(*total)
-                ),
-                None => format!("已下载 {}", format_bytes(*downloaded)),
+                Some(total) => t!(
+                    "update.downloaded_of",
+                    done = format_bytes(*downloaded),
+                    total = format_bytes(*total)
+                )
+                .to_string(),
+                None => t!("update.downloaded", done = format_bytes(*downloaded)).to_string(),
             };
             let finished = total.is_some_and(|total| *downloaded >= total);
+            let status_text = if finished {
+                t!("update.download_done").to_string()
+            } else {
+                progress_text
+            };
 
             body = body
                 .child(if total.is_some() {
@@ -337,50 +342,44 @@ pub(crate) fn update_dialog(model: &UpdateModel, cx: &mut Context<Cam4uApp>) -> 
                 } else {
                     Progress::new("update-progress").loading(true).w_full()
                 })
-                .child(body_text(if finished {
-                    "下载完成，正在校验并安装…"
-                } else {
-                    &progress_text
-                }))
-                .child(muted_text("下载完成后会自动安装并重启，请不要关闭应用。"));
+                .child(body_text(&status_text))
+                .child(muted_text(&t!("update.download_hint")));
         }
         UpdateStatus::Installed => {
             body = body
                 .child(Progress::new("update-progress").loading(true).w_full())
-                .child(body_text("更新完成，正在重启…"));
+                .child(body_text(&t!("update.updated_restarting")));
         }
         UpdateStatus::CheckFailed(error) => {
             body = body
-                .child(body_text("检查更新失败"))
+                .child(body_text(&t!("update.check_failed")))
                 .child(muted_text(error))
-                .child(muted_text("可以重新检查，或稍后再试。"));
+                .child(muted_text(&t!("update.check_failed_hint")));
             footer = footer.child(close_button(cx)).child(
                 Button::new("update-recheck")
                     .xsmall()
                     .primary()
-                    .label("重新检查")
+                    .label(t!("update.recheck"))
                     .on_click(cx.listener(|app, _, _, cx| app.start_update_check(true, cx))),
             );
         }
         UpdateStatus::InstallFailed(error) => {
             body = body
-                .child(body_text("更新失败"))
+                .child(body_text(&t!("update.failed")))
                 .child(muted_text(error))
-                .child(muted_text(
-                    "可以重试，或者打开 Release 页面手动下载对应平台的压缩包。",
-                ));
+                .child(muted_text(&t!("update.failed_hint")));
             footer = footer.child(close_button(cx)).child(
                 Button::new("update-retry")
                     .xsmall()
                     .primary()
-                    .label("重试")
+                    .label(t!("update.retry"))
                     .on_click(cx.listener(|app, _, _, cx| app.install_update(cx))),
             );
         }
         UpdateStatus::UpToDate | UpdateStatus::Idle => {
-            body = body.child(body_text(&format!(
-                "当前已是最新版本 v{}。",
-                env!("CARGO_PKG_VERSION")
+            body = body.child(body_text(&t!(
+                "update.up_to_date",
+                version = env!("CARGO_PKG_VERSION")
             )));
             footer = footer.child(close_button(cx));
         }
@@ -407,7 +406,7 @@ pub(crate) fn update_dialog(model: &UpdateModel, cx: &mut Context<Cam4uApp>) -> 
                     div()
                         .text_lg()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .child("软件更新"),
+                        .child(t!("update.title").to_string()),
                 )
                 .child(muted_text(&format!("cam4u {}", env!("CARGO_PKG_VERSION")))),
         )
@@ -431,7 +430,7 @@ pub(crate) fn update_dialog(model: &UpdateModel, cx: &mut Context<Cam4uApp>) -> 
 fn close_button(cx: &mut Context<Cam4uApp>) -> AnyElement {
     Button::new("update-close")
         .xsmall()
-        .label("关闭")
+        .label(t!("update.close"))
         .on_click(cx.listener(|app, _, _, cx| app.close_update_dialog(cx)))
         .into_any_element()
 }
