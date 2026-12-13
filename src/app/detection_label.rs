@@ -40,13 +40,29 @@ pub(super) fn paint(
     let font = text_font(".SystemUIFont");
     let text_color: gpui_kit::Hsla = theme::text().into();
 
-    // 换行宽度跟随条码长边，并限制在画面内；文字不会被拉得很远。
+    // 只在文字会超出当前画面可用宽度时换行；短文本保持单行、贴着绿框。
+    // 标签会随条码旋转，所以同时考虑角度投影后的横/纵可用空间。
+    let angle = reading_angle(quad, frame);
+    let (sin, cos) = angle.sin_cos();
+    let (abs_sin, abs_cos) = (sin.abs(), cos.abs());
     let frame_width = frame.size.width.as_f32();
-    let max_content_width =
-        (frame_width * 0.9 - padding.as_f32() * 2.0).max(font_size.as_f32() * 2.0);
-    let min_content_width = (font_size.as_f32() * 6.0).min(max_content_width);
-    let reading_edge = reading_edge_length(quad, detection, frame);
-    let wrap_width = px(reading_edge.clamp(min_content_width, max_content_width));
+    let frame_height = frame.size.height.as_f32();
+    let margin = 8.0;
+    let estimated_label_height = font_size.as_f32() * 2.0 + padding.as_f32() * 2.0;
+    let available_width = if abs_cos > 1e-3 {
+        ((frame_width - margin * 2.0) - estimated_label_height * abs_sin) / abs_cos
+    } else {
+        f32::INFINITY
+    };
+    let available_height = if abs_sin > 1e-3 {
+        ((frame_height - margin * 2.0) - estimated_label_height * abs_cos) / abs_sin
+    } else {
+        f32::INFINITY
+    };
+    let max_content_width = available_width
+        .min(available_height)
+        .max(font_size.as_f32() * 2.0);
+    let wrap_width = px(max_content_width);
     let sanitized = payload.replace(['\n', '\r'], " ");
     if sanitized.trim().is_empty() {
         return;
@@ -222,21 +238,13 @@ fn quad_points(quad: &NormalizedQuad, frame: Bounds<Pixels>) -> [(f32, f32); 4] 
     })
 }
 
-/// 条码读取方向（本地宽度边）的长度；文字换行宽度跟随它。
-fn reading_edge_length(
-    quad: Option<NormalizedQuad>,
-    detection: Bounds<Pixels>,
-    frame: Bounds<Pixels>,
-) -> f32 {
+/// 条码读取方向（本地宽度边）的角度；没有四角时按水平处理。
+fn reading_angle(quad: Option<NormalizedQuad>, frame: Bounds<Pixels>) -> f32 {
     let Some(quad) = quad else {
-        return detection.size.width.as_f32();
+        return 0.0;
     };
-    let [top_left, top_right, bottom_right, bottom_left] = quad_points(&quad, frame);
-    distance(top_left, top_right).max(distance(bottom_left, bottom_right))
-}
-
-fn distance(a: (f32, f32), b: (f32, f32)) -> f32 {
-    ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
+    let [top_left, top_right, ..] = quad_points(&quad, frame);
+    upright_angle((top_right.1 - top_left.1).atan2(top_right.0 - top_left.0))
 }
 
 /// 根据检测框四角计算标签中心与旋转角。
@@ -516,20 +524,13 @@ mod tests {
     }
 
     #[test]
-    fn wrap_width_follows_the_reading_edge() {
+    fn reading_angle_follows_the_barcode_edge() {
         let frame = bounds(0.0, 0.0, 640.0, 480.0);
         let horizontal = quad((0.2, 0.2), (0.8, 0.2), (0.8, 0.3), (0.2, 0.3));
-        assert!(
-            (reading_edge_length(Some(horizontal), bounds(0.0, 0.0, 1.0, 1.0), frame) - 384.0)
-                .abs()
-                < 1e-3
-        );
+        assert!(reading_angle(Some(horizontal), frame).abs() < 1e-4);
 
         let vertical = quad((0.4, 0.2), (0.4, 0.8), (0.5, 0.8), (0.5, 0.2));
-        assert!(
-            (reading_edge_length(Some(vertical), bounds(0.0, 0.0, 1.0, 1.0), frame) - 288.0).abs()
-                < 1e-3
-        );
+        assert!((reading_angle(Some(vertical), frame) - FRAC_PI_2).abs() < 1e-4);
     }
 
     #[test]
