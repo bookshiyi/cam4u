@@ -191,7 +191,8 @@ git push origin v<version>
 
 产物覆盖 Linux / macOS / Windows 的 x86_64 与 arm64。
 Linux / Windows 解压后直接运行 `cam4u`（Windows 为 `cam4u.exe`）；macOS 解压后打开
-`cam4u.app`，首次启动会请求相机权限。
+`cam4u.app`，首次启动会请求相机权限。Linux 归档里的 `share/` 是桌面入口和图标，
+直接运行二进制时可以忽略，想装进菜单就复制到 `~/.local/share/`。
 
 Linux 还会额外生成发行版安装包，由 `release.yml` 里的 Linux job 自动构建：
 
@@ -208,6 +209,11 @@ Linux runner 上生成。两者共用 `assets/` 下的图标（`icon.svg` 是母
 导出的 256×256 位图，AppImage 的 `.DirIcon` 只能吃 PNG）和 `.github/packaging/linux/`
 下的 `.desktop`、`nfpm.yaml`；tar.gz 里也会带上 `share/` 下的桌面入口和图标，
 方便 AUR 直接安装。
+
+deb / rpm 的 `libc6` / `glibc` 依赖带版本下限，数值由 `build-packages.sh` 从二进制里
+实际用到的最高 `GLIBC_*` 符号版本推导（不是手写常量），所以构建机升级后不会出现
+"旧发行版装得上、启动报 GLIBC not found"。低于该下限的发行版会被 apt / dnf 直接拒绝
+安装。想支持更老的发行版，需要把 Linux 构建挪到固定的老基线镜像里，这是后续工作。
 
 ### AUR
 
@@ -226,6 +232,9 @@ AUR 上是 `cam4u-bin`：直接安装 Release 里的预编译二进制，由
 
 首次推送前需要在本地用 `ssh://aur@aur.archlinux.org/cam4u-bin.git` 建一次空仓库（clone
 不存在的包会直接创建），之后 workflow 才能往这个包里推。
+
+AUR job 只接受 `vX.Y.Z` 形式的 tag（版本号会直接进 `pkgver` 和 `source` URL）；
+预发布 tag（`v0.3.0-rc.1`）目前会被直接拒绝，需要等三个生态的版本号规则一起处理。
 
 发布完成后，workflow 会再通过客户端真正使用的
 `releases/latest/download/latest.json` 拉一次清单，并对每个资产发 HEAD 请求，

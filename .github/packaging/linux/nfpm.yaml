@@ -1,11 +1,13 @@
 # nFPM 配置：同一份文件生成 .deb 和 .rpm。
 # 由 .github/packaging/linux/build-packages.sh 调用；可变字段来自环境变量
-# （NFPM_ARCH / NFPM_VERSION / CAM4U_STAGE）。
+# （NFPM_ARCH / CAM4U_PKG_VERSION / CAM4U_STAGE / GLIBC_FLOOR）。
 name: cam4u
 arch: ${NFPM_ARCH}
 platform: linux
-version: ${NFPM_VERSION}
+version: ${CAM4U_PKG_VERSION}
 version_schema: semver
+# 不显式写 release：nfpm 对 rpm 默认 Release=1（文件名 ...-1.x86_64.rpm），
+# deb 则只用上游版本（cam4u_0.2.3_amd64.deb），和两个生态的命名习惯一致。
 section: video
 priority: optional
 maintainer: bookshiyi <bookshiyi@users.noreply.github.com>
@@ -32,8 +34,8 @@ contents:
     expand: true
   - src: ${CAM4U_STAGE}/LICENSE
     dst: /usr/share/licenses/cam4u/LICENSE
-    # nfpm 的 license 类型只在 rpm 里生效（标记 %license），deb 会整条忽略，
-    # 所以按 packager 拆成两条，两边都能装上许可证文件。
+    # nfpm 2.49 的 license 类型只对 rpm 生效（标记 %license），deb packager
+    # 会把整条 content 丢掉，所以按 packager 拆成两条。
     type: license
     packager: rpm
     expand: true
@@ -42,26 +44,33 @@ contents:
     packager: deb
     expand: true
 
-# deb / rpm 的依赖名不同，只能分别声明。直接依赖来自 `ldd`；
-# Vulkan 由 wgpu 在运行时 dlopen，因此不体现在 ELF 里但必须声明。
+# 依赖名按包管理器区分。libc 的下限由 build-packages.sh 从 ELF 里算出来，
+# 保证不会在 glibc 太旧的发行版上装完直接崩。
+# libxcb / libxkbcommon / Vulkan / Wayland / EGL 里，后三者是 wgpu 在运行时
+# dlopen 的，不会出现在 ldd 结果里，但必须声明。rpm 侧用 soname 依赖，
+# 这样 Fedora 和 openSUSE 的包名差异不影响解析。
 overrides:
   deb:
     depends:
-      - libc6
+      - "libc6 (>= ${GLIBC_FLOOR})"
       - libstdc++6
       - libxcb1
       - libxkbcommon0
       - libxkbcommon-x11-0
       - libvulkan1
-    recommends:
+      - libwayland-client0
+      - libegl1
+    suggests:
       - ffmpeg
   rpm:
     depends:
-      - glibc
+      - "glibc >= ${GLIBC_FLOOR}"
       - libstdc++
-      - libxcb
-      - libxkbcommon
-      - libxkbcommon-x11
-      - vulkan-loader
+      - "libxcb.so.1()(64bit)"
+      - "libxkbcommon.so.0()(64bit)"
+      - "libxkbcommon-x11.so.0()(64bit)"
+      - "libvulkan.so.1()(64bit)"
+      - "libwayland-client.so.0()(64bit)"
+      - "libEGL.so.1()(64bit)"
     suggests:
       - ffmpeg

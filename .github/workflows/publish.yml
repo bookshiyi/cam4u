@@ -8,16 +8,32 @@ on:
 permissions:
   contents: read
 
+# 同一个 tag 的发布串行执行：AUR/WinGet 都用固定包名，并发会互相覆盖。
+concurrency:
+  group: publish-${{ github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   # 发布前先跑和 CI 相同的完整检查；失败则不会进入构建/发布。
   integrity:
     name: integrity (linux-x86_64)
     uses: ./.github/workflows/integrity.yml
 
+  # 版本校验放在多平台构建之前：tag 写错时不要白跑 6 个平台的构建。
+  preflight:
+    name: verify tag
+    needs: integrity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify version matches tag
+        shell: bash
+        run: bash .github/packaging/release/check-version.sh
+
   # 发布用 release 模式做多平台编译，产物是裸二进制。
   build:
     name: build
-    needs: integrity
+    needs: [integrity, preflight]
     uses: ./.github/workflows/build.yml
     with:
       profile: release

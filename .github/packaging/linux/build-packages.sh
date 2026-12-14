@@ -11,7 +11,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
 cd "$root"
 
-version="${VERSION:-${GITHUB_REF_NAME:?VERSION or GITHUB_REF_NAME is required}}"
+version="${CAM4U_PKG_VERSION:-${GITHUB_REF_NAME:?CAM4U_PKG_VERSION or GITHUB_REF_NAME is required}}"
 version="${version#v}"
 mkdir -p dist
 
@@ -19,7 +19,34 @@ mkdir -p dist
 # deb 的 amd64/arm64 和 rpm 的 x86_64/aarch64。
 declare -A arch_of=([x86_64]=amd64 [aarch64]=arm64)
 
-stage="$root/dist/.stage"
+# 中间文件不放进 dist/（那里是要上传的内容），并在退出时清理。
+stage="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/cam4u-stage"
+rm -rf "$stage"
+trap 'rm -rf "$stage"' EXIT
+
+# 架构只信二进制本身：文件名和构建矩阵都可能张冠李戴。
+# 注意锚定 ", 机器名"：file 输出里的 interpreter 路径也可能带 x86-64。
+elf_arch() {
+    case "$(file -b "$1")" in
+        *", ARM aarch64"*) printf 'arm64' ;;
+        *", x86-64"*) printf 'amd64' ;;
+        *) return 1 ;;
+    esac
+}
+
+# 依赖里的 glibc 下限从二进制的动态版本需求里推导，避免在旧发行版上
+# "装得上、起不来"（dpkg 会直接拒绝安装，而不是运行时崩）。
+# 不用 objdump：宿主 binutils 通常只带本机架构，x86 runner 读 aarch64 ELF
+# 会拿不到符号表。直接扫描版本串与架构无关，且偏差方向安全（只会把下限抬高）。
+glibc_floor() {
+    local floor
+    floor="$(grep -aoE 'GLIBC_[0-9]+(\.[0-9]+)+' "$1" \
+        | sed 's/^GLIBC_//' \
+        | sort -Vu | tail -n1)"
+    [ -n "$floor" ] || return 1
+    printf '%s' "$floor"
+}
+
 found=0
 for bin in binaries/cam4u-*-unknown-linux-gnu; do
     if [ ! -f "$bin" ]; then
@@ -31,6 +58,17 @@ for bin in binaries/cam4u-*-unknown-linux-gnu; do
     cpu="${cpu#cam4u-}"
     cpu="${cpu%%-*}"
     arch="${arch_of[$cpu]:?unsupported cpu: $cpu}"
+
+    actual="$(elf_arch "$bin")" \
+        || { echo "::error::$bin is not an x86_64/aarch64 ELF"; exit 1; }
+    if [ "$actual" != "$arch" ]; then
+        echo "::error::$bin contains $actual code, expected $arch"
+        exit 1
+    fi
+
+    GLIBC_FLOOR="$(glibc_floor "$bin")" \
+        || { echo "::error::cannot read GLIBC symbol versions from $bin"; exit 1; }
+    export GLIBC_FLOOR
 
     # nfpm.yaml 用 ${CAM4U_STAGE} 读取静态文件，这里按架构重铺一次。
     rm -rf "$stage"
@@ -48,16 +86,17 @@ for bin in binaries/cam4u-*-unknown-linux-gnu; do
         else
             target="dist/cam4u-${version}-1.${cpu}.rpm"
         fi
-        NFPM_ARCH="$arch" NFPM_VERSION="$version" \
+        NFPM_ARCH="$arch" CAM4U_PKG_VERSION="$version" \
             nfpm package --config .github/packaging/linux/nfpm.yaml \
             --packager "$packager" --target "$target"
     done
+
+    echo "packaged $cpu (glibc >= $GLIBC_FLOOR)"
 done
 
-rm -rf "$stage"
-
-if [ "$found" -eq 0 ]; then
-    echo "::error::no linux binaries found in binaries/"
+# 少一个架构就少发一组包，必须在打包阶段炸，而不是等到汇总时才报错。
+if [ "$found" -ne 2 ]; then
+    echo "::error::expected 2 linux binaries (x86_64 + aarch64), got $found"
     exit 1
 fi
 

@@ -4,15 +4,13 @@ on:
   # 由 publish.yml 在 integrity + build(release) 通过后调用。
   workflow_call:
 
-permissions:
-  contents: write
-  id-token: write
-  attestations: write
-
+# 权限按 job 最小化：打包 job 只读仓库，只有真正发布/证明的 job 才需要写。
 env:
-  # 打包工具都钉版本（appimagetool 只有 continuous 通道，无法钉）。
+  # 工具版本钉死；checksums.txt 用于校验下载的 nfpm 归档。
   NFPM_VERSION: v2.49.2
-  APPIMAGETOOL_URL: https://github.com/AppImage/appimagetool/releases/download/continuous
+  # appimagetool 没有发布校验和，只能钉 tag（它构建时还会从 type2-runtime
+  # 的 continuous tag 取 runtime，这一步无法钉）。
+  APPIMAGETOOL_VERSION: 1.9.1
 
 jobs:
   # .deb / .rpm：nfpm 是纯 Go 的跨架构打包工具，一个 x86_64 runner 就能同时
@@ -21,6 +19,8 @@ jobs:
     name: linux packages
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
 
@@ -34,9 +34,14 @@ jobs:
       - name: Install nfpm
         shell: bash
         run: |
-          curl -fsSL \
-            "https://github.com/goreleaser/nfpm/releases/download/${NFPM_VERSION}/nfpm_${NFPM_VERSION#v}_Linux_x86_64.tar.gz" \
-            | sudo tar -xz -C /usr/local/bin nfpm
+          set -euo pipefail
+          tool="nfpm_${NFPM_VERSION#v}_Linux_x86_64.tar.gz"
+          base="https://github.com/goreleaser/nfpm/releases/download/${NFPM_VERSION}"
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/$tool" "$base/$tool"
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/checksums.txt" "$base/checksums.txt"
+          awk -v t="$tool" '$NF == t' "$RUNNER_TEMP/checksums.txt" \
+            | (cd "$RUNNER_TEMP" && sha256sum -c -)
+          sudo tar -xzf "$RUNNER_TEMP/$tool" -C /usr/local/bin nfpm
 
       - name: Build deb and rpm
         shell: bash
@@ -66,6 +71,8 @@ jobs:
             tool: appimagetool-aarch64.AppImage
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
 
@@ -78,7 +85,9 @@ jobs:
       - name: Install appimagetool
         shell: bash
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/appimagetool" "${APPIMAGETOOL_URL}/${{ matrix.tool }}"
+          set -euo pipefail
+          url="https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/${{ matrix.tool }}"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$RUNNER_TEMP/appimagetool" "$url"
           chmod +x "$RUNNER_TEMP/appimagetool"
           echo "APPIMAGETOOL=$RUNNER_TEMP/appimagetool" >> "$GITHUB_ENV"
           echo "ARCH=${{ matrix.name }}" >> "$GITHUB_ENV"
@@ -100,6 +109,10 @@ jobs:
     # macOS runner 才有 PlistBuddy 和 codesign，用来组装 .app。
     runs-on: macos-latest
     timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
 

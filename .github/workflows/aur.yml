@@ -33,18 +33,40 @@ jobs:
       - uses: actions/checkout@v7
 
       # cam4u-bin 直接安装 Release 里的预编译二进制，所以校验和取自最终资产，
-      # 而不是重新构建。先把占位符替换掉，再交给 AUR 发布 action。
+      # 而不是重新构建。PKGBUILD 依赖归档的固定布局，这里先逐项校验，
+      # 避免布局变动后在用户机器上才报 install: cannot stat。
       - name: Render PKGBUILD
         shell: bash
         env:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
+          # tag 同时进 URL 和 sed 表达式，必须是可预测的 vX.Y.Z。
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::unsupported tag '$TAG' (expected vX.Y.Z)"
+            exit 1
+          fi
+
           version="${TAG#v}"
           url="https://github.com/bookshiyi/cam4u/releases/download/${TAG}/cam4u-x86_64-unknown-linux-gnu.tar.gz"
+          tarball="$RUNNER_TEMP/cam4u-linux.tar.gz"
 
-          curl -fsSL -o "$RUNNER_TEMP/cam4u-linux.tar.gz" "$url"
-          sum="$(sha256sum "$RUNNER_TEMP/cam4u-linux.tar.gz" | cut -d' ' -f1)"
+          # Release 资产刚创建时可能短暂 404/503，和 verify-published.sh 一样重试。
+          curl -fsSL --retry 8 --retry-all-errors --retry-delay 5 -o "$tarball" "$url"
+          sum="$(sha256sum "$tarball" | cut -d' ' -f1)"
+
+          for member in ./cam4u ./LICENSE \
+                        ./share/applications/cam4u.desktop \
+                        ./share/icons/hicolor/scalable/apps/cam4u.svg \
+                        ./share/icons/hicolor/256x256/apps/cam4u.png; do
+              tar -tzf "$tarball" | grep -qxF "$member" \
+                  || { echo "::error::$member missing from the release tarball"; exit 1; }
+          done
+
+          # 归档里的二进制必须可执行：它也是自更新下载的那一份。
+          tar -tvzf "$tarball" \
+              | awk '$NF == "./cam4u" && $1 ~ /^-rwx/ { ok = 1 } END { exit ok ? 0 : 1 }' \
+              || { echo "::error::cam4u in the release tarball is not executable"; exit 1; }
 
           mkdir -p aur
           sed -e "s/@PKGVER@/${version}/" -e "s/@SHA256@/${sum}/" \
@@ -61,8 +83,10 @@ jobs:
         with:
           pkgname: cam4u-bin
           pkgbuild: ./aur/PKGBUILD
-          # 只发布打包好的二进制，不做构建验证（源码包才需要）。
+          # 不走 makepkg 构建：上面已逐项校验归档布局，-bin 包本身只做解包安装。
           test: false
+          # 同一 tag 重跑时 PKGBUILD 没变化，允许空提交，避免重跑必红。
+          allow_empty_commits: true
           commit_username: ${{ secrets.AUR_USERNAME }}
           commit_email: ${{ secrets.AUR_EMAIL }}
           ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}

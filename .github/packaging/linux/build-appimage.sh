@@ -1,20 +1,35 @@
 #!/usr/bin/env bash
 # 用 appimagetool 把 release 二进制打成 AppImage。
 #
-# 用法：build-appimage.sh <binary>
+# 用法：build-appimage.sh <binary>（相对仓库根目录或绝对路径）
 # 环境变量：
-#   VERSION / GITHUB_REF_NAME  必填其一，决定输出文件名
-#   APPIMAGETOOL               appimagetool 路径（默认从 PATH 查找）
-#   ARCH                       appimagetool 的架构名（x86_64 / aarch64），
-#                              不设置时由 appimagetool 从 ELF 头自动识别
+#   CAM4U_PKG_VERSION / GITHUB_REF_NAME  必填其一，决定输出文件名
+#   APPIMAGETOOL                         appimagetool 路径（默认从 PATH 查找）
+#   ARCH                                 可选断言：二进制必须匹配这个架构
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
 bin="${1:?usage: build-appimage.sh <binary>}"
+case "$bin" in
+    /*) ;;
+    *) bin="$root/$bin" ;;
+esac
 
-version="${VERSION:-${GITHUB_REF_NAME:?VERSION or GITHUB_REF_NAME is required}}"
+version="${CAM4U_PKG_VERSION:-${GITHUB_REF_NAME:?CAM4U_PKG_VERSION or GITHUB_REF_NAME is required}}"
 version="${version#v}"
 appimagetool="${APPIMAGETOOL:-appimagetool}"
+
+# 架构以 ELF 为准；输出文件名也用这里的结果，避免矩阵和实际内容错位。
+# 注意锚定 ", 机器名"：file 输出里的 interpreter 路径也可能带 x86-64。
+case "$(file -b "$bin")" in
+    *", ARM aarch64"*) elf=aarch64 ;;
+    *", x86-64"*) elf=x86_64 ;;
+    *) echo "::error::$bin is not an x86_64/aarch64 ELF"; exit 1 ;;
+esac
+if [ -n "${ARCH:-}" ] && [ "$ARCH" != "$elf" ]; then
+    echo "::error::$bin contains $elf code, expected $ARCH"
+    exit 1
+fi
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -39,6 +54,27 @@ ln -s usr/bin/cam4u "$appdir/AppRun"
 
 mkdir -p "$root/dist"
 # appimagetool 自己也是 AppImage；没有 FUSE 的 runner 用 extract-and-run 模式。
-APPIMAGE_EXTRACT_AND_RUN=1 "$appimagetool" --no-appstream "$appdir" \
-    "$root/dist/cam4u-${version}-${ARCH:-$(uname -m)}.AppImage"
+# --no-appstream 在旧版（1.9.x）和新版（continuous）都支持，但仍做一次探测，
+# 避免将来版本移除该参数时整个发布卡在最后一步。
+tool_args=()
+help_text="$(APPIMAGE_EXTRACT_AND_RUN=1 "$appimagetool" --help 2>&1 || true)"
+if printf '%s' "$help_text" | grep -q -- '--no-appstream'; then
+    tool_args+=(--no-appstream)
+fi
+
+# appimagetool 会自己去 type2-runtime 的 continuous tag 下载 runtime，
+# 那一步没有重试；网络抖动时整条发布都会卡在这里。
+output="$root/dist/cam4u-${version}-${elf}.AppImage"
+for attempt in 1 2 3; do
+    if APPIMAGE_EXTRACT_AND_RUN=1 "$appimagetool" "${tool_args[@]}" "$appdir" "$output"; then
+        break
+    fi
+    rm -f "$output"
+    if [ "$attempt" -eq 3 ]; then
+        echo "::error::appimagetool failed after ${attempt} attempts"
+        exit 1
+    fi
+    echo "appimagetool failed (attempt ${attempt}/3), retrying…"
+    sleep 5
+done
 ls -lh "$root/dist"
