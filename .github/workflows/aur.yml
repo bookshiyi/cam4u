@@ -1,0 +1,70 @@
+name: AUR
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "要发布到 AUR 的 release tag（例如 vX.Y.Z）"
+        required: true
+        type: string
+    secrets:
+      AUR_USERNAME:
+        required: true
+      AUR_EMAIL:
+        required: true
+      AUR_SSH_PRIVATE_KEY:
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布到 AUR 的 release tag（例如 vX.Y.Z）"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: submit to aur
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      # cam4u-bin 直接安装 Release 里的预编译二进制，所以校验和取自最终资产，
+      # 而不是重新构建。先把占位符替换掉，再交给 AUR 发布 action。
+      - name: Render PKGBUILD
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          url="https://github.com/bookshiyi/cam4u/releases/download/${TAG}/cam4u-x86_64-unknown-linux-gnu.tar.gz"
+
+          curl -fsSL -o "$RUNNER_TEMP/cam4u-linux.tar.gz" "$url"
+          sum="$(sha256sum "$RUNNER_TEMP/cam4u-linux.tar.gz" | cut -d' ' -f1)"
+
+          mkdir -p aur
+          sed -e "s/@PKGVER@/${version}/" -e "s/@SHA256@/${sum}/" \
+            .github/packaging/aur/PKGBUILD > aur/PKGBUILD
+
+          if grep -qE '@PKGVER@|@SHA256@' aur/PKGBUILD; then
+            echo "::error::PKGBUILD placeholders were not replaced"
+            exit 1
+          fi
+          grep -E '^(pkgver|sha256sums)=' aur/PKGBUILD
+
+      - name: Publish AUR package
+        uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
+        with:
+          pkgname: cam4u-bin
+          pkgbuild: ./aur/PKGBUILD
+          # 只发布打包好的二进制，不做构建验证（源码包才需要）。
+          test: false
+          commit_username: ${{ secrets.AUR_USERNAME }}
+          commit_email: ${{ secrets.AUR_EMAIL }}
+          ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          commit_message: Update to ${{ inputs.tag }}
+          ssh_keyscan_types: rsa,ecdsa,ed25519

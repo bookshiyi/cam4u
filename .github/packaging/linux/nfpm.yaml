@@ -1,0 +1,57 @@
+# nFPM 配置：同一份文件生成 .deb 和 .rpm。
+# 由 .github/packaging/linux/build-packages.sh 调用；可变字段来自环境变量
+# （NFPM_ARCH / NFPM_VERSION / CAM4U_STAGE）。
+name: cam4u
+arch: ${NFPM_ARCH}
+platform: linux
+version: ${NFPM_VERSION}
+version_schema: semver
+section: video
+priority: optional
+maintainer: bookshiyi <bookshiyi@users.noreply.github.com>
+vendor: bookshiyi
+homepage: https://github.com/bookshiyi/cam4u
+license: MIT
+description: |
+  Multi-camera USB camera preview built with Rust and GPUI.
+  Enumerates UVC cameras, previews them side by side and overlays
+  barcode / QR detection results in real time.
+contents:
+  # 用绝对路径 + expand，避免 nfpm 对相对路径解析基准的不确定性。
+  - src: ${CAM4U_STAGE}/cam4u
+    dst: /usr/bin/cam4u
+    expand: true
+  - src: ${CAM4U_STAGE}/cam4u.desktop
+    dst: /usr/share/applications/cam4u.desktop
+    expand: true
+  - src: ${CAM4U_STAGE}/cam4u.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/cam4u.svg
+    expand: true
+  - src: ${CAM4U_STAGE}/LICENSE
+    dst: /usr/share/licenses/cam4u/LICENSE
+    type: license
+    expand: true
+
+# deb / rpm 的依赖名不同，只能分别声明。直接依赖来自 `ldd`；
+# Vulkan 由 wgpu 在运行时 dlopen，因此不体现在 ELF 里但必须声明。
+overrides:
+  deb:
+    depends:
+      - libc6
+      - libstdc++6
+      - libxcb1
+      - libxkbcommon0
+      - libxkbcommon-x11-0
+      - libvulkan1
+    recommends:
+      - ffmpeg
+  rpm:
+    depends:
+      - glibc
+      - libstdc++
+      - libxcb
+      - libxkbcommon
+      - libxkbcommon-x11
+      - vulkan-loader
+    suggests:
+      - ffmpeg

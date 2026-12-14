@@ -193,6 +193,39 @@ git push origin v<version>
 Linux / Windows 解压后直接运行 `cam4u`（Windows 为 `cam4u.exe`）；macOS 解压后打开
 `cam4u.app`，首次启动会请求相机权限。
 
+Linux 还会额外生成发行版安装包，由 `release.yml` 里的 Linux job 自动构建：
+
+| 资产 | 适用 |
+| --- | --- |
+| `cam4u-<triple>.tar.gz` | 通用压缩包，也是自更新使用的资产 |
+| `cam4u_<version>_amd64.deb` / `cam4u_<version>_arm64.deb` | Debian / Ubuntu |
+| `cam4u-<version>-1.x86_64.rpm` / `cam4u-<version>-1.aarch64.rpm` | Fedora / openSUSE / RHEL |
+| `cam4u-<version>-x86_64.AppImage` / `cam4u-<version>-aarch64.AppImage` | 免安装，单文件运行 |
+
+`.deb` / `.rpm` 用 [nfpm](https://nfpm.goreleaser.com/) 生成（一个 x86_64 runner 跨架构
+出包），AppImage 用 [appimagetool](https://github.com/AppImage/appimagetool) 在对应架构的
+Linux runner 上生成。两者共用 `assets/icon.svg`（唯一一份品牌图标，后续 macOS `.icns`、
+Windows `.ico` 也用它派生）和 `.github/packaging/linux/` 下的 `.desktop`、`nfpm.yaml`；
+tar.gz 里也会带上 `share/` 下的桌面入口和图标，方便 AUR 直接安装。
+
+### AUR
+
+AUR 上是 `cam4u-bin`：直接安装 Release 里的预编译二进制，由
+`.github/workflows/aur.yml` 在 tag 发布后渲染 PKGBUILD（版本号 + 资产 SHA-256）并推送。
+只提供 `-bin` 不违反 AUR 规则（规则只要求预编译包必须带 `-bin` 后缀）；Arch 是滚动
+发行版，glibc 始终比构建机新，所以不需要再维护源码包。
+
+自动发布需要三个仓库 secret，缺任意一个时该 job 会像 WinGet 一样自动跳过：
+
+| Secret | 内容 |
+| --- | --- |
+| `AUR_USERNAME` | AUR 用户名（也是 PKGBUILD 的提交作者名） |
+| `AUR_EMAIL` | AUR 账号邮箱 |
+| `AUR_SSH_PRIVATE_KEY` | 添加到 AUR 账号 SSH Public Key 的那把私钥原文 |
+
+首次推送前需要在本地用 `ssh://aur@aur.archlinux.org/cam4u-bin.git` 建一次空仓库（clone
+不存在的包会直接创建），之后 workflow 才能往这个包里推。
+
 发布完成后，workflow 会再通过客户端真正使用的
 `releases/latest/download/latest.json` 拉一次清单，并对每个资产发 HEAD 请求，
 提前发现清单、命名或上传遗漏。

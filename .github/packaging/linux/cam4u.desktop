@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=cam4u
+GenericName=USB Camera Preview
+Comment=Preview multiple USB cameras and detect barcodes
+Exec=cam4u
+Icon=cam4u
+Terminal=false
+Categories=AudioVideo;
+Keywords=camera;webcam;usb;barcode;qr;
+StartupNotify=true

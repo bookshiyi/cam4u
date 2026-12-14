@@ -59,3 +59,33 @@ jobs:
     with:
       tag: ${{ github.ref_name }}
     secrets: inherit
+
+  aur-gate:
+    name: check AUR secrets
+    runs-on: ubuntu-latest
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+    steps:
+      - id: check
+        env:
+          AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+          AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [ -n "$AUR_USERNAME" ] && [ -n "$AUR_EMAIL" ] && [ -n "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  aur:
+    name: publish AUR
+    needs: [release, aur-gate]
+    # 配好 AUR_USERNAME / AUR_EMAIL / AUR_SSH_PRIVATE_KEY 后自动更新 cam4u-bin。
+    if: ${{ needs.aur-gate.outputs.enabled == 'true' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/aur.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets: inherit
