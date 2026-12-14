@@ -57,9 +57,6 @@ tile:
 
 metrics:
   app_resources: "App resources"
-  frame: "Frame"
-  phases: "layout %{layout} · prepaint %{prepaint} · paint %{paint} ms"
-  max_late: "max %{max} ms · late %{late}/%{frames}"
 
 update:
   dev_skip: "Development build does not check for updates. Set CAM4U_UPDATE_DEV=1 to test."
