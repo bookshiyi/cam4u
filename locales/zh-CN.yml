@@ -57,11 +57,6 @@ tile:
 
 metrics:
   app_resources: "应用资源"
-  # 帧耗时是开发者指标：Frame / layout / prepaint / paint 属于框架术语，
-  # 保持英文，既和 FPS / CPU / GPU / RAM 卡片一致，也避免硬造翻译。
-  frame: "Frame"
-  phases: "layout %{layout} · prepaint %{prepaint} · paint %{paint} ms"
-  max_late: "max %{max} ms · late %{late}/%{frames}"
 
 update:
   dev_skip: "开发构建不检查更新。设置 CAM4U_UPDATE_DEV=1 后可联调。"

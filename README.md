@@ -55,8 +55,7 @@ macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app
   - FPS：应用重绘帧率；CPU：进程 CPU（单核百分比，可超过 100%）
   - RAM：进程 RSS（Linux 含 ffmpeg 等子进程，其他平台目前只统计主进程）；GPU：进程 GPU，依赖驱动暴露 DRM fdinfo / GPU Engine 计数，不可用时显示 `N/A`
 - 指标实现尽量复用上游：GPU 在非 Linux 用 [sysinfo](https://crates.io/crates/sysinfo)（Windows GPU Engine / macOS IOAccelerator）、Linux 直接读 DRM fdinfo，堆内存用 [tracking-allocator](https://crates.io/crates/tracking-allocator)，图表用 gpui-kit 的 `LineChart`，性能 HUD 用 `gpui-fps`
-- `gpui-fps` HUD 固定在整个窗口右上角，始终显示；HUD 自身支持展开/最小化，不再提供单独的显示/隐藏按钮
-- 帧耗时：左侧「应用资源」面板从 GPUI profiler 的帧追踪读取最近一秒的平均 draw、单帧最长和 layout / prepaint / paint 拆分，并统计超出刷新率预算的帧数（`gpui-kit/profiler`，默认开启）
+- `gpui-fps` HUD 固定在整个窗口右上角，始终显示；展开时显示 FPS / INTERVAL / FRAME / P95 / DROP / GPU / CPU / MEM 和滚动帧曲线，保留 240 帧历史和 250ms 资源刷新；点击折叠，右键切换 MAX / Observed
 - 设备自动检测：每 2 秒检查插拔；左侧栏上方的相机列表复选框选择启用哪些相机，未启用的相机不采集、不显示
 - 左侧栏：上方相机列表、相机列表下方的扫码检测码制选择（可逐项勾选 Code 128 / Code 39 / Code 93 / EAN / UPC / ITF / Codabar / 二维码，也可一键全部 / 一维码 / 二维码 / 关闭）、中间截图/录像/返回网格操作、下方应用资源图表
 - 单相机异常可在磁贴内点击“重试”，禁用其他相机释放带宽后会自动重试失败相机

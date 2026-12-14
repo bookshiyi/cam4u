@@ -1,7 +1,9 @@
 //! 根视图、左侧栏、相机选择器和 Render。
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
+use gpui_fps::{FpsMonitor, FpsOverlay};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
@@ -9,8 +11,8 @@ use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitl
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::{
-    AnyElement, Context, Entity, IntoElement, Pixels, Render, SharedString, StyleRefinement,
-    TextRun, Window, div, font as text_font, prelude::*, px,
+    Anchor, AnyElement, Context, Entity, IntoElement, Pixels, Render, SharedString,
+    StyleRefinement, TextRun, Window, div, font as text_font, prelude::*, px,
 };
 
 use super::Cam4uApp;
@@ -306,7 +308,6 @@ fn camera_canvas_size(
 impl Render for Cam4uApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frames.fetch_add(1, Ordering::Relaxed);
-        self.frame_profiler.tick(window.window_handle().window_id());
         self.flush_notices(window, cx);
 
         // 侧栏宽度跟随最长的设备名，并给勾选框、内边距和操作按钮留出余量。
@@ -391,7 +392,6 @@ impl Render for Cam4uApp {
             .child(metrics::metrics_column(
                 self.summary(),
                 &self.summary_history,
-                self.frame_stats,
             ))
             .child(update::sidebar_update_controls(&self.update, cx));
 
@@ -409,6 +409,20 @@ impl Render for Cam4uApp {
             .child(camera_group)
             .child(actions_group)
             .child(metrics_group);
+
+        // 复用同一个 HUD，并展开 gpui-fps 的完整能力：更长的帧曲线、
+        // 资源占用、250ms 资源刷新；点击折叠、右键切换 MAX/Observed。
+        let fps_hud = {
+            let monitor = self.fps_monitor.get_or_insert_with(|| {
+                cx.new(|cx| {
+                    FpsMonitor::new(window, cx)
+                        .capacity(240)
+                        .show_resources(true)
+                        .resource_interval(Duration::from_millis(250))
+                })
+            });
+            FpsOverlay::new(monitor).anchor(Anchor::TopRight)
+        };
 
         div()
             .flex()
@@ -429,7 +443,7 @@ impl Render for Cam4uApp {
             .when_some(settings_sidebar, |element, settings| {
                 element.child(settings)
             })
-            .child(gpui_fps::fps_monitor(window, cx))
+            .child(fps_hud)
             .when_some(update_overlay, |element, overlay| element.child(overlay))
     }
 }
