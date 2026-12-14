@@ -25,9 +25,11 @@ for f in "${linux_bins[@]}"; do
     cp README.md LICENSE "$tmp/"
     # 桌面入口和图标一起放进 tar.gz：AUR 的 cam4u-bin 只从 Release 资产装包，
     # 这样它不需要额外从仓库再拉文件。
-    mkdir -p "$tmp/share/applications" "$tmp/share/icons/hicolor/scalable/apps"
+    mkdir -p "$tmp/share/applications" "$tmp/share/icons/hicolor/scalable/apps" \
+        "$tmp/share/icons/hicolor/256x256/apps"
     cp .github/packaging/linux/cam4u.desktop "$tmp/share/applications/"
     cp assets/icon.svg "$tmp/share/icons/hicolor/scalable/apps/cam4u.svg"
+    cp assets/icon.png "$tmp/share/icons/hicolor/256x256/apps/cam4u.png"
     tar -czf "dist/${name}.tar.gz" -C "$tmp" .
 done
 

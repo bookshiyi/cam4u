@@ -24,5 +24,7 @@ package() {
         "$pkgdir/usr/share/applications/cam4u.desktop"
     install -Dm644 "$srcdir/share/icons/hicolor/scalable/apps/cam4u.svg" \
         "$pkgdir/usr/share/icons/hicolor/scalable/apps/cam4u.svg"
+    install -Dm644 "$srcdir/share/icons/hicolor/256x256/apps/cam4u.png" \
+        "$pkgdir/usr/share/icons/hicolor/256x256/apps/cam4u.png"
     install -Dm644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

@@ -26,11 +26,15 @@ install -Dm644 "$root/.github/packaging/linux/cam4u.desktop" \
     "$appdir/usr/share/applications/cam4u.desktop"
 install -Dm644 "$root/assets/icon.svg" \
     "$appdir/usr/share/icons/hicolor/scalable/apps/cam4u.svg"
+install -Dm644 "$root/assets/icon.png" \
+    "$appdir/usr/share/icons/hicolor/256x256/apps/cam4u.png"
 install -Dm644 "$root/LICENSE" "$appdir/usr/share/licenses/cam4u/LICENSE"
 
 # AppImage 规范要求 AppDir 根目录有 .desktop、与 Icon= 同名的图标和 AppRun。
+# .DirIcon 只能从 PNG 生成，所以根目录放 PNG，SVG 保留给桌面环境。
 cp "$appdir/usr/share/applications/cam4u.desktop" "$appdir/cam4u.desktop"
 cp "$appdir/usr/share/icons/hicolor/scalable/apps/cam4u.svg" "$appdir/cam4u.svg"
+cp "$appdir/usr/share/icons/hicolor/256x256/apps/cam4u.png" "$appdir/cam4u.png"
 ln -s usr/bin/cam4u "$appdir/AppRun"
 
 mkdir -p "$root/dist"

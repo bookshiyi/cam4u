@@ -27,9 +27,19 @@ contents:
   - src: ${CAM4U_STAGE}/cam4u.svg
     dst: /usr/share/icons/hicolor/scalable/apps/cam4u.svg
     expand: true
+  - src: ${CAM4U_STAGE}/cam4u.png
+    dst: /usr/share/icons/hicolor/256x256/apps/cam4u.png
+    expand: true
   - src: ${CAM4U_STAGE}/LICENSE
     dst: /usr/share/licenses/cam4u/LICENSE
+    # nfpm 的 license 类型只在 rpm 里生效（标记 %license），deb 会整条忽略，
+    # 所以按 packager 拆成两条，两边都能装上许可证文件。
     type: license
+    packager: rpm
+    expand: true
+  - src: ${CAM4U_STAGE}/LICENSE
+    dst: /usr/share/licenses/cam4u/LICENSE
+    packager: deb
     expand: true
 
 # deb / rpm 的依赖名不同，只能分别声明。直接依赖来自 `ldd`；

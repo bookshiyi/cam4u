@@ -204,9 +204,10 @@ Linux 还会额外生成发行版安装包，由 `release.yml` 里的 Linux job 
 
 `.deb` / `.rpm` 用 [nfpm](https://nfpm.goreleaser.com/) 生成（一个 x86_64 runner 跨架构
 出包），AppImage 用 [appimagetool](https://github.com/AppImage/appimagetool) 在对应架构的
-Linux runner 上生成。两者共用 `assets/icon.svg`（唯一一份品牌图标，后续 macOS `.icns`、
-Windows `.ico` 也用它派生）和 `.github/packaging/linux/` 下的 `.desktop`、`nfpm.yaml`；
-tar.gz 里也会带上 `share/` 下的桌面入口和图标，方便 AUR 直接安装。
+Linux runner 上生成。两者共用 `assets/` 下的图标（`icon.svg` 是母版，`icon.png` 是从它
+导出的 256×256 位图，AppImage 的 `.DirIcon` 只能吃 PNG）和 `.github/packaging/linux/`
+下的 `.desktop`、`nfpm.yaml`；tar.gz 里也会带上 `share/` 下的桌面入口和图标，
+方便 AUR 直接安装。
 
 ### AUR
 

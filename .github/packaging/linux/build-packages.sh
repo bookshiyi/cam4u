@@ -39,6 +39,7 @@ for bin in binaries/cam4u-*-unknown-linux-gnu; do
     install -m755 "$bin" "$stage/cam4u"
     install -m644 .github/packaging/linux/cam4u.desktop "$stage/cam4u.desktop"
     install -m644 assets/icon.svg "$stage/cam4u.svg"
+    install -m644 assets/icon.png "$stage/cam4u.png"
     install -m644 LICENSE "$stage/LICENSE"
 
     for packager in deb rpm; do
