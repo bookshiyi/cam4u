@@ -7,10 +7,13 @@
 //! 更新说明不单独维护文件：`latest.json` 的 `notes_url` 指向该版本的
 //! Release 页面，由发布流水线生成。
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 use async_channel::Sender;
 use rust_i18n::t;
+
+use crate::util::panic_message;
 
 /// 发布流水线可以用 `CAM4U_UPDATE_MANIFEST` 覆盖，方便本地联调。
 const DEFAULT_MANIFEST_URL: &str =
@@ -18,6 +21,14 @@ const DEFAULT_MANIFEST_URL: &str =
 
 /// 启动后延迟多久再检查，避免和相机枚举、首帧渲染抢资源。
 const STARTUP_DELAY: Duration = Duration::from_secs(3);
+
+/// 清单很小，10 秒足够；超时用于避免启动检查长期挂起。
+const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 更新包是几十 MB 的归档，慢网络下 10 秒会必然失败；
+/// 下载/替换使用独立的、更宽松的超时。注意这是整个请求的总超时
+/// （连接 + 下载），下载期间更新对话框会锁定，用户不能取消。
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// 解析更新清单地址。
 ///
@@ -95,13 +106,16 @@ fn describe_error(error: &self_update::Error) -> String {
     }
 }
 
-fn updater_builder(manifest_url: &str) -> self_update::backends::manifest::UpdateBuilder {
+fn updater_builder(
+    manifest_url: &str,
+    timeout: Duration,
+) -> self_update::backends::manifest::UpdateBuilder {
     let mut builder = self_update::backends::manifest::Update::configure();
     builder
         .manifest_url(manifest_url)
         .bin_name("cam4u")
         .current_version(env!("CARGO_PKG_VERSION"))
-        .timeout(Duration::from_secs(10))
+        .timeout(timeout)
         .unattended();
 
     // macOS 的发布包是 cam4u.app 目录，必须整包替换；
@@ -113,59 +127,93 @@ fn updater_builder(manifest_url: &str) -> self_update::backends::manifest::Updat
 }
 
 pub(crate) fn spawn_check(tx: Sender<UpdateEvent>, manifest_url: String, delayed: bool) {
-    std::thread::spawn(move || {
-        if delayed {
-            std::thread::sleep(STARTUP_DELAY);
-        }
+    let thread_tx = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("update-check".to_string())
+        .spawn(move || {
+            if delayed {
+                std::thread::sleep(STARTUP_DELAY);
+            }
 
-        let result = (|| -> Result<Option<AvailableUpdate>, String> {
-            let updater = updater_builder(&manifest_url)
-                .build()
-                .map_err(|error| describe_error(&error))?;
-            let release = updater
-                .is_update_available()
-                .map_err(|error| describe_error(&error))?;
+            let result = catch_unwind(AssertUnwindSafe(
+                || -> Result<Option<AvailableUpdate>, String> {
+                    let updater = updater_builder(&manifest_url, CHECK_TIMEOUT)
+                        .build()
+                        .map_err(|error| describe_error(&error))?;
+                    let release = updater
+                        .is_update_available()
+                        .map_err(|error| describe_error(&error))?;
 
-            Ok(release.map(|release| AvailableUpdate {
-                version: release.version().to_string(),
-                date: (!release.date().is_empty()).then(|| release.date().to_string()),
-                notes_url: release.release_notes_url().map(str::to_string),
-            }))
-        })();
+                    Ok(release.map(|release| AvailableUpdate {
+                        version: release.version().to_string(),
+                        date: (!release.date().is_empty()).then(|| release.date().to_string()),
+                        notes_url: release.release_notes_url().map(str::to_string),
+                    }))
+                },
+            ));
 
-        let event = match result {
-            Ok(Some(info)) => UpdateEvent::Available(info),
-            Ok(None) => UpdateEvent::UpToDate,
-            Err(error) => UpdateEvent::CheckFailed(error),
-        };
-        let _ = tx.send_blocking(event);
-    });
+            let event = match result {
+                Ok(Ok(Some(info))) => UpdateEvent::Available(info),
+                Ok(Ok(None)) => UpdateEvent::UpToDate,
+                Ok(Err(error)) => UpdateEvent::CheckFailed(error),
+                // 后台线程 panic 时也要给出终态，否则 UI 会永远停在 Checking。
+                Err(payload) => UpdateEvent::CheckFailed(
+                    t!(
+                        "update_err.worker_panicked",
+                        detail = panic_message(payload.as_ref())
+                    )
+                    .to_string(),
+                ),
+            };
+            let _ = thread_tx.send_blocking(event);
+        });
+
+    if let Err(error) = spawned {
+        // 线程都没起来时也必须让 UI 离开 Checking，而不是把 panic 抛回 UI 线程。
+        let _ = tx.send_blocking(UpdateEvent::CheckFailed(
+            t!("update_err.worker_start_failed", error = error).to_string(),
+        ));
+    }
 }
 
 pub(crate) fn spawn_install(tx: Sender<UpdateEvent>, manifest_url: String) {
-    std::thread::spawn(move || {
-        let result = (|| -> Result<(), String> {
-            let progress_tx = tx.clone();
-            let mut builder = updater_builder(&manifest_url);
-            builder.progress_callback(move |downloaded, total| {
-                let _ = progress_tx.try_send(UpdateEvent::Progress { downloaded, total });
-            });
+    let thread_tx = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("update-install".to_string())
+        .spawn(move || {
+            let result = catch_unwind(AssertUnwindSafe(|| -> Result<bool, String> {
+                let progress_tx = thread_tx.clone();
+                let mut builder = updater_builder(&manifest_url, INSTALL_TIMEOUT);
+                builder.progress_callback(move |downloaded, total| {
+                    let _ = progress_tx.try_send(UpdateEvent::Progress { downloaded, total });
+                });
 
-            let updater = builder.build().map_err(|error| describe_error(&error))?;
-            let status = updater.update().map_err(|error| describe_error(&error))?;
+                let updater = builder.build().map_err(|error| describe_error(&error))?;
+                let status = updater.update().map_err(|error| describe_error(&error))?;
+                Ok(status.is_updated())
+            }));
 
-            if status.is_updated() {
-                let _ = tx.send_blocking(UpdateEvent::Installed);
-            } else {
-                let _ = tx.send_blocking(UpdateEvent::UpToDate);
-            }
-            Ok(())
-        })();
+            let event = match result {
+                Ok(Ok(true)) => UpdateEvent::Installed,
+                Ok(Ok(false)) => UpdateEvent::UpToDate,
+                Ok(Err(error)) => UpdateEvent::InstallFailed(error),
+                // 同 check：panic 不能把下载对话框永久锁在 Downloading。
+                Err(payload) => UpdateEvent::InstallFailed(
+                    t!(
+                        "update_err.worker_panicked",
+                        detail = panic_message(payload.as_ref())
+                    )
+                    .to_string(),
+                ),
+            };
+            let _ = thread_tx.send_blocking(event);
+        });
 
-        if let Err(error) = result {
-            let _ = tx.send_blocking(UpdateEvent::InstallFailed(error));
-        }
-    });
+    if let Err(error) = spawned {
+        let _ = tx.send_blocking(UpdateEvent::InstallFailed(
+            t!("update_err.worker_start_failed", error = error).to_string(),
+        ));
+    }
 }
 
 #[cfg(test)]

@@ -164,12 +164,18 @@ impl SessionReaper {
             // reaper 线程已退出（应用销毁中）：把阻塞的 Drop 移到临时线程，
             // 并在真正关闭后再通知调用方。
             let (session, done) = error.0;
-            let _ = thread::Builder::new()
+            if let Err(error) = thread::Builder::new()
                 .name("camera-reaper-fallback".to_string())
                 .spawn(move || {
                     drop(session);
                     let _ = done.send_blocking(());
-                });
+                })
+            {
+                // spawn 失败时闭包（连同 session 和 done）已经被丢弃：设备会在
+                // 调用方线程同步关闭，done 关闭会让等待方立即继续。记录原因，
+                // 不把这个极少见的失败伪装成成功；这是可能短暂阻塞调用方的例外。
+                log::error!("camera reaper fallback failed to spawn: {error}");
+            }
         }
         done_rx
     }

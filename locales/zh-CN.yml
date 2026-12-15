@@ -99,6 +99,8 @@ update_err:
   no_package_for_target: "没有找到适用于 %{target} 的发布包。请打开 Release 页面手动下载。"
   no_package: "没有找到可用的发布包。请打开 Release 页面手动下载。"
   io: "更新文件读写失败：%{error}"
+  worker_start_failed: "无法启动更新线程：%{error}"
+  worker_panicked: "更新线程异常退出：%{detail}"
 
 control:
   brightness: "亮度"

@@ -3,9 +3,13 @@
 //! 这些方法只处理「用户意图 → 会话命令 / 文件写入 → 通知」，
 //! 不参与布局，便于和视图代码分开维护。
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::{Context, Window};
+use gpui_kit::{Context, RenderImage, Window};
 
 use super::Cam4uApp;
 use super::camera_tile::CameraTile;
@@ -13,55 +17,124 @@ use crate::capture::{recording_path, snapshot_path};
 use crate::domain::camera::CameraId;
 use crate::domain::error::{Issue, io_hint};
 use crate::domain::frame::swap_red_blue;
+use crate::util::panic_message;
 use rust_i18n::t;
 
-impl Cam4uApp {
-    /// 对所有有画面的相机执行截图，只弹出一条汇总通知。
-    pub(crate) fn save_all_snapshots(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut saved = 0usize;
-        let mut failed = Vec::new();
+/// 一次「保存全部截图」的后台结果。
+///
+/// PNG 编码和磁盘写入在后台线程完成，UI 线程只移交只读图像引用并展示结果，
+/// 避免多台 4K 相机同时截图时卡住 GPUI 主线程。
+pub(crate) struct SnapshotReport {
+    pub(crate) saved: usize,
+    pub(crate) failed: Vec<Issue>,
+}
 
-        for tile in &self.cameras {
-            if !tile.has_image() {
-                continue;
-            }
-            match write_snapshot(tile) {
-                Ok(_) => saved += 1,
-                Err(issue) => failed.push(issue),
-            }
+/// 已从 UI 线程移交给后台线程的截图任务。
+///
+/// `RenderImage` 的像素缓冲是只读的，且实现了 `Send + Sync`；后台线程持有
+/// `Arc` 即可读取，不需要在 UI 线程先复制整帧。
+struct SnapshotJob {
+    camera: String,
+    index: u32,
+    image: Arc<RenderImage>,
+}
+
+impl Cam4uApp {
+    /// 对所有有画面的相机执行截图；编码/写入交给后台线程，结果回到 UI 后通知一次。
+    pub(crate) fn save_all_snapshots(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 截图期间禁用入口，避免重复点击产生多个 writer 和重复通知。
+        if self.snapshot_in_flight {
+            return;
         }
 
-        if failed.is_empty() {
-            if saved == 0 {
-                window.push_notification(Notification::info(t!("actions.no_frame")), cx);
-            } else {
-                log::info!("saved {saved} snapshots");
-                window.push_notification(
-                    Notification::success(t!("actions.saved_count", saved = saved))
-                        .title(t!("actions.snapshot_saved_title")),
-                    cx,
-                );
-            }
-        } else {
-            let detail = failed
-                .iter()
-                .map(|issue| issue.log_text())
-                .collect::<Vec<_>>()
-                .join("; ");
-            let summary = if saved > 0 {
-                t!(
-                    "actions.snapshot_result",
-                    saved = saved,
-                    failed = failed.len()
-                )
-            } else {
-                t!("actions.snapshot_all_failed", failed = failed.len())
-            };
-            let issue = Issue::error(summary, detail).with_hint(t!("actions.snapshot_hint"));
-            // 失败统一走 GPUI Kit 通知；toast 只承载成功/信息类反馈。
+        let jobs: Vec<SnapshotJob> = self.cameras.iter().filter_map(snapshot_job).collect();
+
+        if jobs.is_empty() {
+            window.push_notification(Notification::info(t!("actions.no_frame")), cx);
+            return;
+        }
+
+        let (tx, rx) = async_channel::bounded(1);
+        let job_count = jobs.len();
+        self.snapshot_in_flight = true;
+        let spawned = std::thread::Builder::new()
+            .name("snapshot-writer".to_string())
+            .spawn(move || {
+                // panic 也要变成一份失败报告，否则 UI 会一直停在“截图进行中”。
+                let report = catch_unwind(AssertUnwindSafe(|| write_snapshots(jobs)))
+                    .unwrap_or_else(|payload| SnapshotReport {
+                        saved: 0,
+                        failed: vec![
+                            Issue::error(
+                                t!("actions.snapshot_all_failed", failed = 1),
+                                panic_message(payload.as_ref()),
+                            )
+                            .with_hint(t!("actions.snapshot_hint")),
+                        ],
+                    });
+                let _ = tx.send_blocking(report);
+            });
+        if let Err(error) = spawned {
+            self.snapshot_in_flight = false;
+            // 线程创建失败时任务已经丢失，只能明确报告；不要在 UI 线程退回同步编码。
+            let issue = Issue::error(
+                t!("actions.snapshot_all_failed", failed = job_count),
+                error.to_string(),
+            )
+            .with_hint(t!("actions.snapshot_hint"));
             self.report_issue(issue);
             cx.notify();
+            return;
         }
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(report) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.pending_snapshot_reports.push_back(report);
+                    cx.notify();
+                });
+            } else {
+                log::error!("snapshot writer exited without sending a report");
+                let _ = this.update(cx, |app, cx| {
+                    app.snapshot_in_flight = false;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// 在渲染时把后台截图结果转成通知；成功分支用 defer，失败分支先入队再立即 flush。
+    /// 不依赖 `Render::render` 中其他 flush 调用的顺序。
+    pub(crate) fn flush_snapshot_reports(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_snapshot_reports.is_empty() {
+            return;
+        }
+
+        self.snapshot_in_flight = false;
+        let reports: Vec<SnapshotReport> = self.pending_snapshot_reports.drain(..).collect();
+        for report in reports {
+            if report.failed.is_empty() {
+                let saved = report.saved;
+                window.defer(cx, move |window, cx| {
+                    if saved == 0 {
+                        window.push_notification(Notification::info(t!("actions.no_frame")), cx);
+                    } else {
+                        log::info!("saved {saved} snapshots");
+                        window.push_notification(
+                            Notification::success(t!("actions.saved_count", saved = saved))
+                                .title(t!("actions.snapshot_saved_title")),
+                            cx,
+                        );
+                    }
+                });
+            } else {
+                self.report_issue(snapshot_issue(report.saved, report.failed));
+            }
+        }
+
+        // 失败分支只负责入队；这里立即交给通知系统，避免依赖调用顺序。
+        self.flush_notices(window, cx);
     }
 
     /// 对全部相机统一开始/停止录像。
@@ -189,17 +262,43 @@ impl Cam4uApp {
     }
 }
 
-fn write_snapshot(tile: &CameraTile) -> Result<std::path::PathBuf, Issue> {
-    let camera = tile.info.short_name();
-    let no_frame = || {
-        Issue::warning(
-            t!("actions.camera_no_frame", camera = camera),
-            t!("actions.frame_incomplete").to_string(),
-        )
-        .with_hint(t!("actions.wait_for_frame"))
-    };
+/// 把磁贴当前画面移交给后台截图线程；没有画面时跳过。
+fn snapshot_job(tile: &CameraTile) -> Option<SnapshotJob> {
+    Some(SnapshotJob {
+        camera: tile.info.short_name().to_string(),
+        index: tile.info.index,
+        image: tile.image()?,
+    })
+}
 
-    let image = tile.image().ok_or_else(no_frame)?;
+fn no_frame_issue(camera: &str) -> Issue {
+    Issue::warning(
+        t!("actions.camera_no_frame", camera = camera),
+        t!("actions.frame_incomplete").to_string(),
+    )
+    .with_hint(t!("actions.wait_for_frame"))
+}
+
+fn write_snapshots(jobs: Vec<SnapshotJob>) -> SnapshotReport {
+    let mut saved = 0;
+    let mut failed = Vec::new();
+
+    for job in jobs {
+        match write_snapshot_job(job) {
+            Ok(_) => saved += 1,
+            Err(issue) => failed.push(issue),
+        }
+    }
+
+    SnapshotReport { saved, failed }
+}
+
+fn write_snapshot_job(job: SnapshotJob) -> Result<PathBuf, Issue> {
+    let SnapshotJob {
+        camera,
+        index,
+        image,
+    } = job;
     let size = image.size(0);
     let width = u32::try_from(size.width.0).map_err(|_| {
         Issue::error(
@@ -213,11 +312,26 @@ fn write_snapshot(tile: &CameraTile) -> Result<std::path::PathBuf, Issue> {
             t!("actions.height", height = size.height.0).to_string(),
         )
     })?;
-    let mut pixels = image.as_bytes(0).ok_or_else(no_frame)?.to_vec();
-    // RenderImage 内部是 BGRA；PNG 需要 RGBA。
-    swap_red_blue(&mut pixels);
+    let Some(bytes) = image.as_bytes(0) else {
+        return Err(no_frame_issue(&camera));
+    };
 
-    let path = snapshot_path(tile.info.index);
+    // 只保留编码需要的 RGBA 副本，尽早释放上一帧的 Arc。
+    let mut pixels = bytes.to_vec();
+    drop(image);
+
+    let path = snapshot_path(index);
+    write_snapshot_png(&camera, width, height, &mut pixels, &path)?;
+    Ok(path)
+}
+
+fn write_snapshot_png(
+    camera: &str,
+    width: u32,
+    height: u32,
+    pixels: &mut [u8],
+    path: &Path,
+) -> Result<(), Issue> {
     if let Some(parent) = path.parent()
         && let Err(error) = std::fs::create_dir_all(parent)
     {
@@ -229,27 +343,96 @@ fn write_snapshot(tile: &CameraTile) -> Result<std::path::PathBuf, Issue> {
         return Err(issue);
     }
 
-    image::save_buffer_with_format(
-        &path,
-        &pixels,
+    // RenderImage 内部是 BGRA；PNG 需要 RGBA。交换在后台线程完成。
+    swap_red_blue(pixels);
+
+    // 先写临时文件再改名：进程在编码中途退出时不会留下截断的最终 PNG。
+    let temp_path = path.with_extension("png.tmp");
+    let save_result = image::save_buffer_with_format(
+        &temp_path,
+        pixels,
         width,
         height,
         image::ColorType::Rgba8,
         image::ImageFormat::Png,
-    )
-    .map_err(|error| {
+    );
+    if let Err(error) = save_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(image_write_issue(camera, path, error));
+    }
+
+    if let Err(error) = std::fs::rename(&temp_path, path) {
+        let _ = std::fs::remove_file(&temp_path);
         let path_text = path.display().to_string();
         let mut issue = Issue::error(
             t!("actions.write_failed", camera = camera),
             t!("actions.write_detail", path = path_text, error = error).to_string(),
         );
-        if let image::ImageError::IoError(error) = &error
-            && let Some(hint) = io_hint(error.kind())
-        {
+        if let Some(hint) = io_hint(error.kind()) {
             issue = issue.with_hint(hint);
         }
-        issue
-    })?;
+        return Err(issue);
+    }
 
-    Ok(path)
+    Ok(())
+}
+
+fn image_write_issue(camera: &str, path: &Path, error: image::ImageError) -> Issue {
+    let path_text = path.display().to_string();
+    let mut issue = Issue::error(
+        t!("actions.write_failed", camera = camera),
+        t!("actions.write_detail", path = path_text, error = error).to_string(),
+    );
+    if let image::ImageError::IoError(error) = &error
+        && let Some(hint) = io_hint(error.kind())
+    {
+        issue = issue.with_hint(hint);
+    }
+    issue
+}
+
+fn snapshot_issue(saved: usize, failed: Vec<Issue>) -> Issue {
+    let detail = failed
+        .iter()
+        .map(Issue::log_text)
+        .collect::<Vec<_>>()
+        .join("; ");
+    let summary = if saved > 0 {
+        t!(
+            "actions.snapshot_result",
+            saved = saved,
+            failed = failed.len()
+        )
+    } else {
+        t!("actions.snapshot_all_failed", failed = failed.len())
+    };
+    Issue::error(summary, detail).with_hint(t!("actions.snapshot_hint"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_image_can_move_to_the_snapshot_writer() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<gpui_kit::RenderImage>();
+    }
+
+    #[test]
+    fn writes_bgra_pixels_as_rgba_png() {
+        let path = std::env::temp_dir().join(format!(
+            "cam4u-snapshot-test-{}-{:?}.png",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        // BGRA 红色（B=0, G=0, R=255）；R/B 交换后仍是 RGBA 红色。
+        let mut pixels = vec![0, 0, 255, 255];
+
+        write_snapshot_png("test", 1, 1, &mut pixels, &path).expect("write snapshot");
+        let image = image::open(&path).expect("open snapshot").to_rgba8();
+        assert_eq!(image.get_pixel(0, 0).0, [255, 0, 0, 255]);
+
+        let _ = std::fs::remove_file(path);
+    }
 }

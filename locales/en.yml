@@ -99,6 +99,8 @@ update_err:
   no_package_for_target: "No package found for %{target}. Open the Release page to download manually."
   no_package: "No package found. Open the Release page to download manually."
   io: "Failed to read or write the update file: %{error}"
+  worker_start_failed: "Could not start the update worker: %{error}"
+  worker_panicked: "The update worker stopped unexpectedly: %{detail}"
 
 control:
   brightness: "Brightness"

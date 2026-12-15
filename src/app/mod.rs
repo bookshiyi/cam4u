@@ -28,6 +28,7 @@ use std::time::Duration;
 use gpui_fps::FpsMonitor;
 use gpui_kit::{Context, Entity};
 
+use self::actions::SnapshotReport;
 use self::camera_tile::CameraTile;
 use self::control_sliders::ControlSliders;
 use self::registry::CameraRegistry;
@@ -74,6 +75,10 @@ pub struct Cam4uApp {
     pub(crate) update: update::UpdateModel,
     /// 等待在渲染时交给 GPUI Kit 通知系统的后台错误。
     pub(crate) pending_notices: VecDeque<Issue>,
+    /// 后台截图线程完成后的汇总结果；渲染时统一转成通知。
+    pub(crate) pending_snapshot_reports: VecDeque<SnapshotReport>,
+    /// 截图写入进行中；用于禁用入口，避免重复点击产生多个 writer。
+    pub(crate) snapshot_in_flight: bool,
     /// 上一次设备枚举是否失败；只在状态变化时提示，避免每 2 秒重复弹出。
     enumeration_failed: bool,
 }
@@ -98,6 +103,8 @@ impl Cam4uApp {
             control_sliders: ControlSliders::default(),
             update: update::UpdateModel::default(),
             pending_notices: VecDeque::new(),
+            pending_snapshot_reports: VecDeque::new(),
+            snapshot_in_flight: false,
             enumeration_failed: false,
         };
 
