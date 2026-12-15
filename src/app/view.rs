@@ -34,6 +34,7 @@ pub struct SidebarStats {
     pub recording_count: usize,
     pub has_frames: bool,
     pub focused: bool,
+    pub snapshotting: bool,
 }
 
 pub fn sidebar_actions(stats: SidebarStats, cx: &mut Context<Cam4uApp>) -> AnyElement {
@@ -45,7 +46,7 @@ pub fn sidebar_actions(stats: SidebarStats, cx: &mut Context<Cam4uApp>) -> AnyEl
     };
 
     let snapshot_all = action_button("snapshot-all", IconName::Camera)
-        .disabled(!stats.has_frames)
+        .disabled(!stats.has_frames || stats.snapshotting)
         .accessibility_label(t!("sidebar.save_all_snapshots"))
         .tooltip(t!("sidebar.save_all_tooltip"))
         .on_click(cx.listener(|app, _, window, cx| app.save_all_snapshots(window, cx)));
@@ -308,6 +309,7 @@ fn camera_canvas_size(
 impl Render for Cam4uApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frames.fetch_add(1, Ordering::Relaxed);
+        self.flush_snapshot_reports(window, cx);
         self.flush_notices(window, cx);
 
         // 侧栏宽度跟随最长的设备名，并给勾选框、内边距和操作按钮留出余量。
@@ -371,6 +373,7 @@ impl Render for Cam4uApp {
                 recording_count,
                 has_frames: self.has_frames(),
                 focused,
+                snapshotting: self.snapshot_in_flight,
             },
             cx,
         );
