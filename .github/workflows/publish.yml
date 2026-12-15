@@ -8,16 +8,32 @@ on:
 permissions:
   contents: read
 
+# 同一个 tag 的发布串行执行：AUR/WinGet 都用固定包名，并发会互相覆盖。
+concurrency:
+  group: publish-${{ github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   # 发布前先跑和 CI 相同的完整检查；失败则不会进入构建/发布。
   integrity:
     name: integrity (linux-x86_64)
     uses: ./.github/workflows/integrity.yml
 
+  # 版本校验放在多平台构建之前：tag 写错时不要白跑 6 个平台的构建。
+  preflight:
+    name: verify tag
+    needs: integrity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify version matches tag
+        shell: bash
+        run: bash .github/packaging/release/check-version.sh
+
   # 发布用 release 模式做多平台编译，产物是裸二进制。
   build:
     name: build
-    needs: integrity
+    needs: [integrity, preflight]
     uses: ./.github/workflows/build.yml
     with:
       profile: release
@@ -56,6 +72,36 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/winget.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets: inherit
+
+  aur-gate:
+    name: check AUR secrets
+    runs-on: ubuntu-latest
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+    steps:
+      - id: check
+        env:
+          AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+          AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [ -n "$AUR_USERNAME" ] && [ -n "$AUR_EMAIL" ] && [ -n "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  aur:
+    name: publish AUR
+    needs: [release, aur-gate]
+    # 配好 AUR_USERNAME / AUR_EMAIL / AUR_SSH_PRIVATE_KEY 后自动更新 cam4u-bin。
+    if: ${{ needs.aur-gate.outputs.enabled == 'true' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/aur.yml
     with:
       tag: ${{ github.ref_name }}
     secrets: inherit
