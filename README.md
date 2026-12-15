@@ -81,7 +81,8 @@ macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app
 ## 快速开始
 
 Linux 需要 V4L2、Vulkan，以及 Wayland 或 X11；macOS / Windows 通过 nokhwa 使用系统相机后端。
-录像需要系统安装 `ffmpeg`（在 `PATH` 中）。Rust 版本要求 1.100+。
+录像需要系统安装 `ffmpeg`（在 `PATH` 中）；非 MJPEG 录像使用 `-fps_mode`，需要 ffmpeg 5.0+。
+Rust 版本要求 1.100+。
 条形码检测使用 `zxing-cpp` 的 bundled 构建，首次编译会同时编译 C++ 源码，时间会比之前长。
 
 ```bash
@@ -222,16 +223,35 @@ AUR 上是 `cam4u-bin`：直接安装 Release 里的预编译二进制，由
 只提供 `-bin` 不违反 AUR 规则（规则只要求预编译包必须带 `-bin` 后缀）；Arch 是滚动
 发行版，glibc 始终比构建机新，所以不需要再维护源码包。
 
-自动发布需要三个仓库 secret，缺任意一个时该 job 会像 WinGet 一样自动跳过：
+自动发布需要三个**仓库 secret**（不是 Variables），缺任意一个时该 job 会像 WinGet 一样
+自动跳过。入口：仓库 `Settings → Secrets and variables → Actions → New repository secret`，
+或者用 `gh`：
+
+```bash
+gh secret set AUR_USERNAME        --body '<你的 AUR 用户名>'   --repo bookshiyi/cam4u
+gh secret set AUR_EMAIL           --body '<你的 AUR 邮箱>'     --repo bookshiyi/cam4u
+gh secret set AUR_SSH_PRIVATE_KEY --repo bookshiyi/cam4u < ~/.ssh/aur
+```
 
 | Secret | 内容 |
 | --- | --- |
-| `AUR_USERNAME` | AUR 用户名（也是 PKGBUILD 的提交作者名） |
+| `AUR_USERNAME` | AUR 用户名（也作为 PKGBUILD 的提交作者名） |
 | `AUR_EMAIL` | AUR 账号邮箱 |
-| `AUR_SSH_PRIVATE_KEY` | 添加到 AUR 账号 SSH Public Key 的那把私钥原文 |
+| `AUR_SSH_PRIVATE_KEY` | 与 AUR 账号里登记的**公钥**配对的私钥全文，必须无 passphrase |
 
-首次推送前需要在本地用 `ssh://aur@aur.archlinux.org/cam4u-bin.git` 建一次空仓库（clone
-不存在的包会直接创建），之后 workflow 才能往这个包里推。
+私钥不需要在开发机上，也不要求和注册 AUR 用的是同一台机器：CI 只拿 secret 里的私钥去
+连 AUR，账号归属由 AUR 上的公钥决定。建议给 CI 单独生成一把，
+`ssh-keygen -t ed25519 -f aur_ci -N ''`，把 `aur_ci.pub` 追加到 AUR 账号的
+*My Account → SSH Public Key*（该字段支持多把公钥、换行分隔），然后把 `aur_ci` 私钥
+整份内容存进 secret。这样以后单独吊销 CI 的密钥即可。
+
+配好后不需要在本地做任何事：下一次 tag 发布会自动更新 `cam4u-bin`。想提前确认密钥是否配对，
+可以在任意有私钥的机器上跑 `ssh -i aur_ci aur@aur.archlinux.org help`，能打印 AUR 命令列表
+就说明认证通过（只读，不会推送）。
+
+首次推送时 AUR 上还没有 `cam4u-bin` 这个包仓库；`git clone ssh://aur@aur.archlinux.org/cam4u-bin.git`
+会在克隆时创建它（提示 "You appear to have cloned an empty repository" 属正常），
+发布 action 内部就是这么做的。之后 workflow 才能往这个包里推。
 
 AUR job 只接受 `vX.Y.Z` 形式的 tag（版本号会直接进 `pkgver` 和 `source` URL）；
 预发布 tag（`v0.3.0-rc.1`）目前会被直接拒绝，需要等三个生态的版本号规则一起处理。
@@ -276,6 +296,7 @@ macOS 首次运行请先把 `cam4u.app` 放进 `/Applications` 等可写目录�
 src/
 ├── lib.rs                  # 库入口：模块分层 + 全局 allocator
 ├── main.rs                 # 应用入口：gpui-kit 初始化、主题、窗口、panic 日志
+├── i18n.rs                 # 启动时读取系统语言；编译期加载 locales/ 文案
 ├── domain/                 # 纯领域模型，不依赖 nokhwa / GPUI / ffmpeg
 │   ├── camera.rs           # CameraId / CameraInfo / StreamFormat / CameraStatus
 │   ├── control.rs          # ControlId / ControlValue / ControlInfo
@@ -387,7 +408,8 @@ Canvas 绘制图像 + 绿色旋转框 + 随框旋转的识别文字
 - 把条码缩小后嵌入 1280×720 画面，验证小目标识别；
 - 旋转 90° 后验证返回四角框是倾斜的，而不是横平竖直；
 - 极小/模糊条码不产生覆盖大半画面的假 ROI；
-- `domain/camera.rs` 的单元测试覆盖格式组合规则；`tests/domain_rules.rs` / `tests/camera_registry.rs` 覆盖控制裁剪、帧校验和设备发现差量，不依赖硬件或 UI。
+- `domain/camera.rs` 的单元测试覆盖格式组合规则；`tests/domain_rules.rs` 覆盖控制值裁剪和帧校验，`tests/camera_registry.rs` 覆盖设备发现差量，不依赖硬件或 UI。
+- `tests/consistency.rs` 校验中英文文案 key 树、代码里的字面量 `t!` key、README 架构树和模块依赖方向是否一致，防止文档、文案与分层漂移。
 
 > 低分辨率/强模糊的条码可能完全检测不到。这时优先提高相机分辨率、缩短曝光、改善对焦或让条码占画面更大比例，而不是继续堆图像算法。
 
