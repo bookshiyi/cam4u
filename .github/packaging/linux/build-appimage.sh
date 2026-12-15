@@ -58,9 +58,10 @@ mkdir -p "$root/dist"
 # 避免将来版本移除该参数时整个发布卡在最后一步。
 tool_args=()
 help_text="$(APPIMAGE_EXTRACT_AND_RUN=1 "$appimagetool" --help 2>&1 || true)"
-if printf '%s' "$help_text" | grep -q -- '--no-appstream'; then
-    tool_args+=(--no-appstream)
-fi
+# 用 case 而不是 `printf | grep -q`：后者命中即退出，可能让 printf 收到 SIGPIPE。
+case "$help_text" in
+    *--no-appstream*) tool_args+=(--no-appstream) ;;
+esac
 
 # appimagetool 会自己去 type2-runtime 的 continuous tag 下载 runtime，
 # 那一步没有重试；网络抖动时整条发布都会卡在这里。
