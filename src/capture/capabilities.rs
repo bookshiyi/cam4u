@@ -19,9 +19,45 @@ pub fn normalize_formats(candidates: impl IntoIterator<Item = StreamFormat>) -> 
     formats
 }
 
+/// 过滤掉后端实际无法设置的帧率组合。
+///
+/// nokhwa 0.10 的 macOS（AVFoundation）后端会把每个帧率区间的上下限都展开成
+/// 独立格式，例如内置 FaceTime 相机的 1080p 区间是 15–30，就会同时列出
+/// 15 和 30；但 `set_all` 只接受区间上限，区间下限必然被拒绝。这里在同一
+/// 「分辨率 + 像素格式」内只保留最高帧率。其他平台按离散帧率上报，保持原样。
+pub fn settable_formats(candidates: impl IntoIterator<Item = StreamFormat>) -> Vec<StreamFormat> {
+    let formats: Vec<StreamFormat> = candidates.into_iter().collect();
+    if cfg!(target_os = "macos") {
+        keep_highest_frame_rate(formats)
+    } else {
+        formats
+    }
+}
+
+/// 按「分辨率 + 像素格式」只保留最高帧率。
+fn keep_highest_frame_rate(formats: Vec<StreamFormat>) -> Vec<StreamFormat> {
+    formats
+        .iter()
+        .copied()
+        .filter(|format| {
+            let highest = formats
+                .iter()
+                .filter(|other| {
+                    other.width == format.width
+                        && other.height == format.height
+                        && other.pixel_format == format.pixel_format
+                })
+                .map(|other| other.frame_rate)
+                .max()
+                .unwrap_or(format.frame_rate);
+            format.frame_rate == highest
+        })
+        .collect()
+}
+
 /// 相机打开时的候选顺序：过滤过小/无帧率格式，再按吞吐量和 MJPEG 偏好排序。
 pub fn rank_formats(candidates: impl IntoIterator<Item = StreamFormat>) -> Vec<StreamFormat> {
-    let mut formats = normalize_formats(candidates);
+    let mut formats = settable_formats(normalize_formats(candidates));
     formats.retain(|format| format.width >= 320 && format.height >= 240 && format.frame_rate > 0);
 
     // 有可用的 1080p 及以下格式时不默认拉满 4K；避免打开时直接把 CPU/带宽吃满。
@@ -168,5 +204,41 @@ mod tests {
     fn empty_input_is_empty_output() {
         assert!(normalize_formats([]).is_empty());
         assert!(rank_formats([]).is_empty());
+    }
+
+    #[test]
+    fn keeps_only_the_highest_frame_rate_per_mode() {
+        let formats = keep_highest_frame_rate(vec![
+            format(1920, 1080, PixelFormat::Yuyv, 15),
+            format(1920, 1080, PixelFormat::Yuyv, 30),
+            format(1920, 1080, PixelFormat::Mjpeg, 15),
+            format(1920, 1080, PixelFormat::Mjpeg, 30),
+            format(1280, 720, PixelFormat::Yuyv, 60),
+        ]);
+
+        assert_eq!(
+            formats,
+            vec![
+                format(1920, 1080, PixelFormat::Yuyv, 30),
+                format(1920, 1080, PixelFormat::Mjpeg, 30),
+                format(1280, 720, PixelFormat::Yuyv, 60),
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_a_mode_with_a_single_frame_rate() {
+        let formats = keep_highest_frame_rate(vec![format(1920, 1080, PixelFormat::Yuyv, 15)]);
+        assert_eq!(formats, vec![format(1920, 1080, PixelFormat::Yuyv, 15)]);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn other_platforms_keep_every_listed_frame_rate() {
+        let input = [
+            format(1920, 1080, PixelFormat::Yuyv, 15),
+            format(1920, 1080, PixelFormat::Yuyv, 30),
+        ];
+        assert_eq!(settable_formats(input), input);
     }
 }

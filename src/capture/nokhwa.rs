@@ -10,7 +10,7 @@ use nokhwa::utils::{
 };
 use nokhwa::{Camera, utils::RequestedFormat, utils::RequestedFormatType};
 
-use crate::capture::capabilities::{normalize_formats, rank_formats};
+use crate::capture::capabilities::{normalize_formats, rank_formats, settable_formats};
 use crate::domain::camera::{CameraCapabilities, CameraId, CameraInfo, PixelFormat, StreamFormat};
 use crate::domain::control::{ControlId, ControlInfo, ControlKind, ControlValue};
 use crate::domain::error::{CaptureError, CaptureResult};
@@ -152,9 +152,12 @@ fn is_capture_device(_camera: &CameraInfo) -> bool {
 /// 相机没有请求的精确分辨率时会返回 “Failed to Fufill”（例如只支持
 /// 640x480 YUYV 的 UVC 相机）。这里先枚举设备真实支持的格式，再逐个尝试
 /// `Exact`，这样旧版手搓 V4L2 能打开的相机也能打开。
+///
+/// 注意 macOS 的初格式由 [`open_device`] 决定：nokhwa 的 AVFoundation 后端
+/// 在构造时就会应用一个格式，而它会把帧率区间的下限也当成可设置的格式。
 pub(super) fn open_camera(info: &CameraInfo) -> CaptureResult<(Camera, StreamFormat)> {
     let index = decode_backend_id(&info.backend_id)?;
-    let mut camera = Camera::new(index.clone(), any_request()).map_err(|error| {
+    let mut camera = open_device(index.clone()).map_err(|error| {
         CaptureError::camera(info.name.clone(), format!("open camera: {error}"))
     })?;
 
@@ -239,13 +242,10 @@ pub(super) fn open_camera(info: &CameraInfo) -> CaptureResult<(Camera, StreamFor
     };
     let mut camera = match camera.take() {
         Some(camera) => camera,
-        None => Camera::new(index, any_request()).map_err(|error| {
+        None => open_device(index).map_err(|error| {
             CaptureError::camera(
                 info.name.clone(),
-                format!(
-                    "no supported camera format: {}",
-                    describe_failure(error.to_string())
-                ),
+                format!("no supported camera format: {}", describe_failure(error)),
             )
         })?,
     };
@@ -271,6 +271,27 @@ pub(super) fn open_camera(info: &CameraInfo) -> CaptureResult<(Camera, StreamFor
             ),
         )),
     }
+}
+
+/// 创建相机并应用一个初始格式。
+///
+/// nokhwa 0.10 的 macOS（AVFoundation）后端在构造函数里就会立即应用一个格式；
+/// 它的 `RequestedFormatType::None` 取设备格式列表的第一项，而该后端把每个
+/// 帧率区间的下限也当成独立格式列出，设置时却只接受区间上限。内置 FaceTime
+/// 相机的 1080p 区间是 15–30，第一项就是 1920x1080@15，构造因此失败。
+/// 先请求最高帧率（一定落在某个区间的上限）再退回 `None`，同时保留其他
+/// 后端原有的行为。
+fn open_device(index: CameraIndex) -> Result<Camera, String> {
+    if cfg!(target_os = "macos") {
+        match Camera::new(index.clone(), highest_frame_rate_request()) {
+            Ok(camera) => return Ok(camera),
+            Err(error) => {
+                log::debug!("camera {index}: highest frame rate request failed: {error}");
+            }
+        }
+    }
+
+    Camera::new(index, any_request()).map_err(|error| error.to_string())
 }
 
 pub(super) fn to_camera_format(format: &StreamFormat) -> CameraFormat {
@@ -299,6 +320,14 @@ pub(super) fn exact_request(format: CameraFormat) -> RequestedFormat<'static> {
 /// 不限制具体格式，只允许能解码的格式；让驱动选择默认组合。
 fn any_request() -> RequestedFormat<'static> {
     RequestedFormat::with_formats(RequestedFormatType::None, &DECODABLE_FORMATS)
+}
+
+/// 请求设备支持的最高帧率；见 [`open_device`]。
+fn highest_frame_rate_request() -> RequestedFormat<'static> {
+    RequestedFormat::with_formats(
+        RequestedFormatType::AbsoluteHighestFrameRate,
+        &DECODABLE_FORMATS,
+    )
 }
 
 pub(super) fn from_camera_format(format: CameraFormat) -> StreamFormat {
@@ -342,7 +371,8 @@ pub(super) fn read_capabilities(camera: &mut Camera, camera_name: &str) -> Camer
             Vec::new()
         }
     };
-    let formats = normalize_formats(formats);
+    // macOS 上剔除帧率区间下限，避免下拉框提供后端必然拒绝的组合。
+    let formats = settable_formats(normalize_formats(formats));
 
     let mut controls = Vec::new();
     match camera.supported_camera_controls() {
