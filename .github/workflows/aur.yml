@@ -55,17 +55,21 @@ jobs:
           curl -fsSL --retry 8 --retry-all-errors --retry-delay 5 -o "$tarball" "$url"
           sum="$(sha256sum "$tarball" | cut -d' ' -f1)"
 
+          # 先把清单落到文件再匹配：`tar | grep -q` 会在命中后提前退出，
+          # tar 收到 SIGPIPE，配合 pipefail 会把"校验通过"判成失败。
+          tar -tzf "$tarball" > "$RUNNER_TEMP/members.txt"
           for member in ./cam4u ./LICENSE \
                         ./share/applications/cam4u.desktop \
                         ./share/icons/hicolor/scalable/apps/cam4u.svg \
                         ./share/icons/hicolor/256x256/apps/cam4u.png; do
-              tar -tzf "$tarball" | grep -qxF "$member" \
+              grep -qxF "$member" "$RUNNER_TEMP/members.txt" \
                   || { echo "::error::$member missing from the release tarball"; exit 1; }
           done
 
           # 归档里的二进制必须可执行：它也是自更新下载的那一份。
-          tar -tvzf "$tarball" \
-              | awk '$NF == "./cam4u" && $1 ~ /^-rwx/ { ok = 1 } END { exit ok ? 0 : 1 }' \
+          tar -tvzf "$tarball" > "$RUNNER_TEMP/members-verbose.txt"
+          awk '$NF == "./cam4u" && $1 ~ /^-rwx/ { ok = 1 } END { exit ok ? 0 : 1 }' \
+              "$RUNNER_TEMP/members-verbose.txt" \
               || { echo "::error::cam4u in the release tarball is not executable"; exit 1; }
 
           mkdir -p aur
