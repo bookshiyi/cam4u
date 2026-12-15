@@ -94,10 +94,11 @@ opt-level = 3
 [profile.dev.package.zune-core]
 opt-level = 3
 
-# 发布阶段使用最高优化，构建慢一些，但运行时性能最好。
+# 发布阶段使用最高优化。thin LTO 与 fat 的运行时差异对本应用可忽略，
+# 但构建时间差距在小核 runner 上非常明显（macos-x86_64 曾占整条发布流水线的 90%）。
 [profile.release]
 opt-level = 3
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 
 # zxing-cpp 的 CMake 构建类型由 Cargo 的 OPT_LEVEL/DEBUG 推导。
