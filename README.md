@@ -78,7 +78,7 @@ macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app
   - 4K 相机最多降到 2560 长边分析，保留小条码细节；EAN/UPC 附加码也会尝试读取
   - 左侧栏相机列表下方的扫码设置面板可以逐个勾选码制，并提供全部 / 一维码 / 二维码 / 关闭快捷项；选择会实时同步到所有相机的分析线程，取消全部勾选时只停止识别与绿框绘制
 - UI 使用 [gpui-kit](https://github.com/longbridge/gpui-kit) 的 `Button` / `Tag` / `Empty` / `Checkbox` / `Popover` / `Slider` / `Switch` 组件
-- 界面文案跟随系统语言自动切换：中文系统用简体中文，其他语言回退英文；文案集中在 `locales/*.yml`，启动时用 `sys-locale` 检测一次，`gpui-kit` / `gpui-component` 自带的组件文案也会一起切换；码制名称、`ffmpeg` / `PATH` / `Release` 等专有名词保持原样，不强行翻译
+- 界面文案跟随系统语言自动切换：中文系统用简体中文，其他语言回退英文；文案按语言/领域拆分在 `locales/<locale>/*.yml`，启动时用 `sys-locale` 检测一次，`gpui-kit` / `gpui-component` 自带的组件文案也会一起切换；驱动报告的相机控制项名称会映射到 `control.*`，macOS/Linux 的专有名称同样有中文文案；码制名称、`ffmpeg` / `PATH` / `Release` 等专有名词保持原样，不强行翻译
 
 ## 快速开始
 
@@ -398,7 +398,7 @@ macOS 首次运行请先把 `cam4u.app` 放进 `/Applications` 等可写目录�
 src/
 ├── lib.rs                  # 库入口：模块分层 + 全局 allocator
 ├── main.rs                 # 应用入口：gpui-kit 初始化、主题、窗口、panic 日志
-├── i18n.rs                 # 启动时读取系统语言；编译期加载 locales/ 文案
+├── i18n.rs                 # 系统语言检测；编译期加载 locales/<locale>/ 文案
 ├── domain/                 # 纯领域模型，不依赖 nokhwa / GPUI / ffmpeg
 │   ├── camera.rs           # CameraId / CameraInfo / StreamFormat / CameraStatus
 │   ├── control.rs          # ControlId / ControlValue / ControlInfo

@@ -1,10 +1,14 @@
 //! Repository consistency checks that do not need hardware or UI.
 //!
 //! These are fitness functions for invariants that are otherwise only documented:
-//! - `locales/en.yml` and `locales/zh-CN.yml` expose the same key tree;
+//! - `locales/en/` and `locales/zh-CN/` expose the same key tree;
 //! - every literal `t!("...")` key used by the code exists in the locale files;
 //! - `README.md`'s architecture section lists every top-level module in `src/lib.rs`;
 //! - module dependencies follow the layering documented in `src/lib.rs`.
+//!
+//! Locale files are split by language directory and domain
+//! (`locales/en/control.en.yml`, ...), so the checks merge every file in a
+//! language directory before comparing keys.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -23,7 +27,7 @@ struct LocaleKeys {
     leaves: BTreeSet<String>,
 }
 
-/// Parse the flat dotted key tree from the two-level YAML files in `locales/`.
+/// Parse the flat dotted key tree from one YAML file in `locales/<locale>/`.
 ///
 /// The files only contain nested mappings, so indentation is enough: a line whose
 /// value is empty opens a child mapping, any other line is a leaf key.
@@ -86,6 +90,60 @@ fn locale_keys(path: &Path) -> LocaleKeys {
     }
 
     keys
+}
+
+fn locale_files(directory: &Path) -> Vec<PathBuf> {
+    let locale = directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_else(|| panic!("locale directory has no name: {}", directory.display()));
+    let suffix = format!(".{locale}");
+    let mut files: Vec<PathBuf> = fs::read_dir(directory)
+        .unwrap_or_else(|error| panic!("read {}: {error}", directory.display()))
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "yml"))
+        .collect();
+    files.sort();
+    assert!(
+        !files.is_empty(),
+        "{} contains no locale files",
+        directory.display()
+    );
+    for file in &files {
+        let stem = file
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or_else(|| panic!("locale file has no stem: {}", file.display()));
+        assert!(
+            stem.ends_with(&suffix),
+            "{} must be named <domain>{suffix}.yml so rust-i18n loads it as {locale}",
+            file.display()
+        );
+    }
+    files
+}
+
+/// Merge every `locales/<locale>/*.yml` file into one key tree.
+fn locale_tree(directory: &Path) -> LocaleKeys {
+    let mut merged = LocaleKeys {
+        all: BTreeSet::new(),
+        leaves: BTreeSet::new(),
+    };
+
+    for file in locale_files(directory) {
+        let keys = locale_keys(&file);
+        for key in keys.all {
+            assert!(
+                merged.all.insert(key.clone()),
+                "duplicate locale key {key} in {}",
+                file.display()
+            );
+        }
+        merged.leaves.extend(keys.leaves);
+    }
+
+    merged
 }
 
 /// Collect literal keys from `t!("...")`; dynamic `t!(key)` calls, comments and
@@ -408,29 +466,36 @@ fn architecture_entries(architecture: &str) -> BTreeSet<&str> {
 #[test]
 fn locale_files_have_matching_key_trees() {
     let root = repo_root();
-    let english = locale_keys(&root.join("locales/en.yml"));
-    let chinese = locale_keys(&root.join("locales/zh-CN.yml"));
+    let english = locale_tree(&root.join("locales/en"));
+    let chinese = locale_tree(&root.join("locales/zh-CN"));
 
     assert_eq!(
         english.all, chinese.all,
-        "locales/en.yml and locales/zh-CN.yml must keep the same key tree"
+        "locales/en/ and locales/zh-CN/ must keep the same key tree"
     );
     assert_eq!(
         english.leaves, chinese.leaves,
-        "locales/en.yml and locales/zh-CN.yml must keep the same string keys"
+        "locales/en/ and locales/zh-CN/ must keep the same string keys"
     );
 }
 
 #[test]
-fn every_language_has_a_locale_file() {
+fn every_language_has_a_locale_directory() {
     let root = repo_root();
     for language in [Language::En, Language::ZhCn] {
-        let path = root
-            .join("locales")
-            .join(format!("{}.yml", language.locale()));
+        let path = root.join("locales").join(language.locale());
         assert!(
-            path.is_file(),
-            "Language::{:?} has no locale file: {}",
+            path.is_dir(),
+            "Language::{:?} has no locale directory: {}",
+            language,
+            path.display()
+        );
+        // `locale_files` also asserts that the directory is not empty and that
+        // every file name carries the matching `.locale` suffix.
+        let files = locale_files(&path);
+        assert!(
+            !files.is_empty(),
+            "Language::{:?} has no locale files: {}",
             language,
             path.display()
         );
@@ -440,8 +505,8 @@ fn every_language_has_a_locale_file() {
 #[test]
 fn every_control_label_key_exists_in_both_locales() {
     let root = repo_root();
-    let english = locale_keys(&root.join("locales/en.yml"));
-    let chinese = locale_keys(&root.join("locales/zh-CN.yml"));
+    let english = locale_tree(&root.join("locales/en"));
+    let chinese = locale_tree(&root.join("locales/zh-CN"));
 
     for id in ControlId::ALL {
         let key = id
@@ -449,11 +514,11 @@ fn every_control_label_key_exists_in_both_locales() {
             .unwrap_or_else(|| panic!("{id:?} is missing a label key"));
         assert!(
             english.leaves.contains(key),
-            "control label key {key} missing from locales/en.yml"
+            "control label key {key} missing from locales/en/"
         );
         assert!(
             chinese.leaves.contains(key),
-            "control label key {key} missing from locales/zh-CN.yml"
+            "control label key {key} missing from locales/zh-CN/"
         );
     }
     assert!(ControlId::Other(1).label_key().is_none());
@@ -462,7 +527,7 @@ fn every_control_label_key_exists_in_both_locales() {
 #[test]
 fn every_literal_translation_key_exists() {
     let root = repo_root();
-    let english = locale_keys(&root.join("locales/en.yml"));
+    let english = locale_tree(&root.join("locales/en"));
 
     let mut files = Vec::new();
     for directory in ["src", "tests", "examples"] {
@@ -482,7 +547,7 @@ fn every_literal_translation_key_exists() {
 
     assert!(
         missing.is_empty(),
-        "literal translation keys missing from locales/en.yml: {missing:?}"
+        "literal translation keys missing from locales/en/: {missing:?}"
     );
 }
 

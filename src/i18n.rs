@@ -1,12 +1,28 @@
 //! 界面文案国际化。
 //!
 //! 文案放在仓库根目录的 `locales/`，由 `rust_i18n::i18n!` 在编译期打包。
+//! 目录按语言组织，每个语言再按领域拆分（`ui`、`control`、`update`）：
+//!
+//! ```text
+//! locales/en/ui.en.yml
+//! locales/en/control.en.yml
+//! locales/en/update.en.yml
+//! locales/zh-CN/ui.zh-CN.yml
+//! ...
+//! ```
+//!
+//! 文件名必须是 `<领域>.<locale>.yml`：rust-i18n 从文件名的最后一段识别 locale，
+//! 并递归合并同一个 `locales/` 下的全部文件。新增领域时同时添加两种语言的文件，
+//! key 结构必须保持一致（`tests/consistency.rs` 会检查）。
+//!
 //! 启动时读取一次系统语言：中文（`zh*`）用简体中文，其余语言回退到英文。
 //! 这样 `gpui-kit` / `gpui-component` 自带的组件文案也会跟着切换。
 //!
 //! 组件自己的文案（例如 gpui-component 内置的 `ui.yml`）由其自身的 rust-i18n
 //! 后端负责，这里只设置一次全局 locale，不重复手写；码制名称、`ffmpeg`、
-//! `PATH`、`Release` 等专有/技术名词也保持原样。
+//! `PATH`、`Release` 等专有/技术名词也保持原样。驱动报告的控制项名称在
+//! `domain::control` 中映射到 `control.*`，因此 mac/Linux 驱动的专有名称也会
+//! 跟随当前语言。
 //!
 //! 注意：`i18n!` 在编译期读取 `locales/`，但 Cargo 不会把该目录当作宏输入。
 //! 修改文案后如果增量构建没生效，`touch src/lib.rs` 或 `cargo clean -p cam4u`。
@@ -19,7 +35,7 @@ pub enum Language {
 }
 
 impl Language {
-    /// rust-i18n 的 locale 名称，同时也是 `locales/<name>.yml` 的文件名。
+    /// rust-i18n 的 locale 名称，同时也是 `locales/<name>/` 目录名。
     pub fn locale(self) -> &'static str {
         match self {
             Self::En => "en",

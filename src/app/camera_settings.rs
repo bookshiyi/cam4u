@@ -1,6 +1,7 @@
 //! 相机参数面板：nokhwa 相机控制（滑动条 / Switch / 重置）。
 
-use gpui_kit::component::button::Button;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::slider::{Slider, SliderState};
 use gpui_kit::component::switch::Switch;
@@ -52,16 +53,17 @@ fn header(tile: &CameraTile, cx: &mut Context<Cam4uApp>) -> AnyElement {
 
     div()
         .flex()
-        .flex_col()
+        .items_start()
         .gap_2()
         .p_3()
         .border_b_1()
         .border_color(theme::border())
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
-                .min_w_0()
                 .child(
                     div()
                         .text_sm()
@@ -80,12 +82,14 @@ fn header(tile: &CameraTile, cx: &mut Context<Cam4uApp>) -> AnyElement {
             div()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap_1()
                 .child(
                     Button::new(format!("settings-reset-{}", tile.info.id))
                         .xsmall()
-                        .label(t!("settings.reset"))
+                        .ghost()
+                        .icon(IconName::RotateCcw)
                         .disabled(!can_reset)
+                        .accessibility_label(t!("settings.reset"))
                         .tooltip(t!("settings.reset_tooltip"))
                         .on_click(cx.listener(move |app, _, _, cx| {
                             app.reset_camera_controls(&device, cx);
@@ -94,7 +98,10 @@ fn header(tile: &CameraTile, cx: &mut Context<Cam4uApp>) -> AnyElement {
                 .child(
                     Button::new("settings-close")
                         .xsmall()
-                        .label(t!("settings.close"))
+                        .ghost()
+                        .icon(IconName::X)
+                        .accessibility_label(t!("settings.close"))
+                        .tooltip(t!("settings.close"))
                         .on_click(cx.listener(|app, _, _, cx| app.close_settings(cx))),
                 ),
         )
@@ -135,65 +142,22 @@ fn control_row(
     slider: Option<Entity<SliderState>>,
     cx: &mut Context<Cam4uApp>,
 ) -> AnyElement {
-    let id = control.id;
-    let name = div()
-        .flex_1()
-        .min_w_0()
-        .truncate()
-        .text_sm()
-        .child(SharedString::from(control.label().to_string()));
-    let value_text = |text: String| {
-        div()
-            .flex_none()
-            .min_w(px(56.0))
-            .text_right()
-            .text_sm()
-            .text_color(theme::text())
-            .child(SharedString::from(text))
-    };
+    let label = control.label();
+    let description = control.description();
+    let name = label_with_info(control, device, &label, description);
 
     match &control.kind {
-        ControlKind::Integer {
-            min,
-            max,
-            value: current,
-            ..
-        } => {
-            let Some(slider) = slider.filter(|_| max > min) else {
-                return div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(name)
-                    .child(value_text(current.to_string()))
-                    .into_any_element();
+        ControlKind::Integer { value: current, .. } => {
+            let Some(slider) = slider else {
+                return static_row(name, control.integer_value_label(*current));
             };
 
             let current = slider.read(cx).value().end().round() as i64;
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(name)
-                        .child(value_text(current.to_string())),
-                )
-                .child(
-                    div().flex_1().min_w_0().child(
-                        Slider::new(&slider)
-                            .horizontal()
-                            .w_full()
-                            .accessibility_label(control.label().to_string()),
-                    ),
-                )
-                .into_any_element()
+            slider_row(name, control.integer_value_label(current), slider, &label)
         }
         ControlKind::Boolean { value } => {
             let device = device.clone();
+            let id = control.id;
             let app = cx.entity();
             div()
                 .flex()
@@ -203,7 +167,7 @@ fn control_row(
                 .child(
                     Switch::new(format!("ctl-switch-{device}-{id:?}"))
                         .checked(*value)
-                        .accessibility_label(control.label().to_string())
+                        .accessibility_label(label)
                         .on_click(move |checked: &bool, _, cx| {
                             app.update(cx, |app, cx| {
                                 app.set_camera_control(
@@ -217,56 +181,104 @@ fn control_row(
                 )
                 .into_any_element()
         }
-        ControlKind::Enum { .. } => {
-            let decrease = control.adjust(false);
-            let increase = control.adjust(true);
-            let device = device.clone();
-            let decrease_device = device.clone();
-            let increase_device = device.clone();
+        ControlKind::Enum {
+            value: current,
+            possible,
+        } => {
+            let Some(slider) = slider else {
+                return static_row(name, control.value_label());
+            };
+
+            // 枚举滑块使用候选值下标；拖动时显示当前下标对应的模式名称。
+            let index = slider.read(cx).value().end().round() as usize;
+            let value = possible.get(index).copied().unwrap_or(*current);
+            slider_row(name, control.enum_value_label(value), slider, &label)
+        }
+    }
+}
+
+/// 标题行：控制项名称 + 信息按钮；信息按钮的 tooltip 使用当前语言。
+fn label_with_info(
+    control: &ControlInfo,
+    device: &CameraId,
+    label: &str,
+    description: String,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_sm()
+                .child(SharedString::from(label.to_string())),
+        )
+        .child(
+            Button::new(format!("ctl-info-{device}-{:?}", control.id))
+                .xsmall()
+                .ghost()
+                .flex_none()
+                .tab_stop(false)
+                .icon(IconName::Info)
+                .accessibility_label(description.clone())
+                .tooltip(description),
+        )
+        .into_any_element()
+}
+
+fn slider_row(
+    name: AnyElement,
+    value: String,
+    slider: Entity<SliderState>,
+    label: &str,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
             div()
                 .flex()
                 .items_center()
                 .gap_2()
                 .child(name)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .flex_none()
-                        .child(
-                            Button::new(format!("ctl-dec-{}-{id:?}", device))
-                                .xsmall()
-                                .label("-")
-                                .accessibility_label(t!(
-                                    "settings.decrease",
-                                    name = control.label()
-                                ))
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    if let Some(value) = decrease {
-                                        app.set_camera_control(&decrease_device, id, value, cx);
-                                    }
-                                })),
-                        )
-                        .child(value_text(control.value_label()))
-                        .child(
-                            Button::new(format!("ctl-inc-{}-{id:?}", device))
-                                .xsmall()
-                                .label("+")
-                                .accessibility_label(t!(
-                                    "settings.increase",
-                                    name = control.label()
-                                ))
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    if let Some(value) = increase {
-                                        app.set_camera_control(&increase_device, id, value, cx);
-                                    }
-                                })),
-                        ),
-                )
-                .into_any_element()
-        }
-    }
+                .child(value_text(value)),
+        )
+        .child(
+            div().flex_1().min_w_0().child(
+                Slider::new(&slider)
+                    .horizontal()
+                    .w_full()
+                    .accessibility_label(label.to_string()),
+            ),
+        )
+        .into_any_element()
+}
+
+fn static_row(name: AnyElement, value: String) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(name)
+        .child(value_text(value))
+        .into_any_element()
+}
+
+fn value_text(text: String) -> AnyElement {
+    div()
+        .flex_none()
+        .min_w(px(64.0))
+        .text_right()
+        .truncate()
+        .text_sm()
+        .text_color(theme::text())
+        .child(SharedString::from(text))
+        .into_any_element()
 }
 
 fn section_title(title: String) -> AnyElement {
