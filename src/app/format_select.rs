@@ -124,3 +124,71 @@ pub(crate) fn dropdown(
         })
         .into_any_element()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::camera::{CameraCapabilities, PixelFormat};
+
+    fn capabilities() -> CameraCapabilities {
+        CameraCapabilities {
+            current: StreamFormat::new(640, 480, PixelFormat::Mjpeg, 30),
+            formats: vec![
+                StreamFormat::new(640, 480, PixelFormat::Mjpeg, 15),
+                StreamFormat::new(640, 480, PixelFormat::Mjpeg, 30),
+                StreamFormat::new(640, 480, PixelFormat::Yuyv, 30),
+                StreamFormat::new(1280, 720, PixelFormat::Mjpeg, 30),
+                StreamFormat::new(1280, 720, PixelFormat::Yuyv, 10),
+            ],
+            controls: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn every_option_resolves_to_a_supported_combination() {
+        let capabilities = capabilities();
+        let options = options_for(&capabilities, &capabilities.current);
+
+        for (_, format) in options
+            .resolutions
+            .iter()
+            .chain(&options.formats)
+            .chain(&options.frame_rates)
+        {
+            assert!(
+                capabilities.formats.contains(format),
+                "dropdown option is not supported: {format:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn option_labels_match_the_target_format() {
+        let capabilities = capabilities();
+        let options = options_for(&capabilities, &capabilities.current);
+
+        for (label, format) in &options.formats {
+            assert_eq!(label, &format.pixel_format.to_string());
+        }
+        for (label, format) in &options.frame_rates {
+            assert_eq!(label, &format!("{} fps", format.frame_rate));
+        }
+        for (label, format) in &options.resolutions {
+            assert_eq!(label, &format!("{}×{}", format.width, format.height));
+        }
+    }
+
+    #[test]
+    fn empty_capabilities_produce_empty_options() {
+        let capabilities = CameraCapabilities {
+            current: StreamFormat::new(640, 480, PixelFormat::Mjpeg, 30),
+            formats: Vec::new(),
+            controls: Vec::new(),
+        };
+        let options = options_for(&capabilities, &capabilities.current);
+
+        assert!(options.resolutions.is_empty());
+        assert!(options.formats.is_empty());
+        assert!(options.frame_rates.is_empty());
+    }
+}
