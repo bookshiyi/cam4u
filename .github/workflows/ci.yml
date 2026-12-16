@@ -12,11 +12,12 @@ on:
 # 同一分支/PR 只保留最新一次运行；用 head_ref || ref_name 把
 # “向分支 push”和“该分支的 PR”归到同一个组，避免同一次提交跑两遍。
 #
-# 组名里带上事件名和 head 仓库：fork PR 的分支名是外部可控的，
-# 只按分支名分组时，一个叫 main 的 fork 分支会取消 main 上正在跑的 CI。
+# 组名里带上 head 仓库：fork PR 的分支名是外部可控的，只按分支名分组时，
+# 一个叫 main 的 fork 分支会取消 main 上正在跑的 CI。
+# 注意不要加 event_name——同仓库的 push 与该分支的 PR 必须落进同一个组才能去重。
 concurrency:
   group: >-
-    ci-${{ github.workflow }}-${{ github.event_name }}-${{
+    ci-${{ github.workflow }}-${{
     github.event.pull_request.head.repo.full_name || github.repository }}-${{
     github.head_ref || github.ref_name }}
   cancel-in-progress: true
