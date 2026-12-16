@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.100"
 description = "Multi-camera USB preview app built with Rust and GPUI"
 repository = "https://github.com/bookshiyi/cam4u"
-license = "MIT"
+license = "Apache-2.0"
 
 [dependencies]
 anyhow = "1"

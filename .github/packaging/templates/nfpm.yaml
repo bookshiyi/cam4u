@@ -13,7 +13,7 @@ priority: optional
 maintainer: bookshiyi <bookshiyi@users.noreply.github.com>
 vendor: bookshiyi
 homepage: https://github.com/bookshiyi/cam4u
-license: MIT
+license: Apache-2.0
 description: |
   Multi-camera USB camera preview built with Rust and GPUI.
   Enumerates UVC cameras, previews them side by side and overlays

@@ -76,7 +76,7 @@ PublisherUrl: https://github.com/${publisher}
 PublisherSupportUrl: https://github.com/${repo}/issues
 PackageName: cam4u
 PackageUrl: https://github.com/${repo}
-License: MIT
+License: Apache-2.0
 LicenseUrl: https://github.com/${repo}/blob/main/LICENSE
 ShortDescription: Multi-camera USB preview app built with Rust and GPUI
 Description: Multi-camera preview app for USB/UVC cameras with live metrics, screenshots and recording.
