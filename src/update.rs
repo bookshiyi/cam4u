@@ -126,38 +126,25 @@ fn updater_builder(
     builder
 }
 
-pub(crate) fn spawn_check(tx: Sender<UpdateEvent>, manifest_url: String, delayed: bool) {
+/// 在后台线程执行一次更新动作，并保证 UI 一定能收到终态事件。
+///
+/// 检查/下载共用同一套线程、panic 和启动失败处理，避免两条路径各自兜底。
+fn spawn_worker(
+    name: &'static str,
+    tx: Sender<UpdateEvent>,
+    failure: fn(String) -> UpdateEvent,
+    task: impl FnOnce() -> Result<UpdateEvent, String> + Send + 'static,
+) {
     let thread_tx = tx.clone();
     let spawned = std::thread::Builder::new()
-        .name("update-check".to_string())
+        .name(name.to_string())
         .spawn(move || {
-            if delayed {
-                std::thread::sleep(STARTUP_DELAY);
-            }
-
-            let result = catch_unwind(AssertUnwindSafe(
-                || -> Result<Option<AvailableUpdate>, String> {
-                    let updater = updater_builder(&manifest_url, CHECK_TIMEOUT)
-                        .build()
-                        .map_err(|error| describe_error(&error))?;
-                    let release = updater
-                        .is_update_available()
-                        .map_err(|error| describe_error(&error))?;
-
-                    Ok(release.map(|release| AvailableUpdate {
-                        version: release.version().to_string(),
-                        date: (!release.date().is_empty()).then(|| release.date().to_string()),
-                        notes_url: release.release_notes_url().map(str::to_string),
-                    }))
-                },
-            ));
-
-            let event = match result {
-                Ok(Ok(Some(info))) => UpdateEvent::Available(info),
-                Ok(Ok(None)) => UpdateEvent::UpToDate,
-                Ok(Err(error)) => UpdateEvent::CheckFailed(error),
-                // 后台线程 panic 时也要给出终态，否则 UI 会永远停在 Checking。
-                Err(payload) => UpdateEvent::CheckFailed(
+            let event = match catch_unwind(AssertUnwindSafe(task)) {
+                Ok(Ok(event)) => event,
+                Ok(Err(message)) => failure(message),
+                // 后台线程 panic 时也要给出终态，否则 UI 会永远停在 Checking /
+                // Downloading。
+                Err(payload) => failure(
                     t!(
                         "update_err.worker_panicked",
                         detail = panic_message(payload.as_ref())
@@ -169,55 +156,64 @@ pub(crate) fn spawn_check(tx: Sender<UpdateEvent>, manifest_url: String, delayed
         });
 
     if let Err(error) = spawned {
-        // 线程都没起来时也必须让 UI 离开 Checking，而不是把 panic 抛回 UI 线程。
-        let _ = tx.send_blocking(UpdateEvent::CheckFailed(
+        // 线程都没起来时也必须让 UI 离开进行中状态，而不是把错误抛回 UI 线程。
+        let _ = tx.send_blocking(failure(
             t!("update_err.worker_start_failed", error = error).to_string(),
         ));
     }
 }
 
+pub(crate) fn spawn_check(tx: Sender<UpdateEvent>, manifest_url: String, delayed: bool) {
+    spawn_worker("update-check", tx, UpdateEvent::CheckFailed, move || {
+        if delayed {
+            std::thread::sleep(STARTUP_DELAY);
+        }
+
+        let updater = updater_builder(&manifest_url, CHECK_TIMEOUT)
+            .build()
+            .map_err(|error| describe_error(&error))?;
+        let release = updater
+            .is_update_available()
+            .map_err(|error| describe_error(&error))?;
+
+        Ok(match release {
+            Some(release) => UpdateEvent::Available(AvailableUpdate {
+                version: release.version().to_string(),
+                date: (!release.date().is_empty()).then(|| release.date().to_string()),
+                notes_url: release.release_notes_url().map(str::to_string),
+            }),
+            None => UpdateEvent::UpToDate,
+        })
+    });
+}
+
 pub(crate) fn spawn_install(tx: Sender<UpdateEvent>, manifest_url: String) {
-    let thread_tx = tx.clone();
-    let spawned = std::thread::Builder::new()
-        .name("update-install".to_string())
-        .spawn(move || {
-            let result = catch_unwind(AssertUnwindSafe(|| -> Result<bool, String> {
-                let progress_tx = thread_tx.clone();
-                let mut builder = updater_builder(&manifest_url, INSTALL_TIMEOUT);
-                builder.progress_callback(move |downloaded, total| {
-                    let _ = progress_tx.try_send(UpdateEvent::Progress { downloaded, total });
-                });
+    let progress_tx = tx.clone();
+    spawn_worker(
+        "update-install",
+        tx,
+        UpdateEvent::InstallFailed,
+        move || {
+            let mut builder = updater_builder(&manifest_url, INSTALL_TIMEOUT);
+            builder.progress_callback(move |downloaded, total| {
+                let _ = progress_tx.try_send(UpdateEvent::Progress { downloaded, total });
+            });
 
-                let updater = builder.build().map_err(|error| describe_error(&error))?;
-                let status = updater.update().map_err(|error| describe_error(&error))?;
-                Ok(status.is_updated())
-            }));
-
-            let event = match result {
-                Ok(Ok(true)) => UpdateEvent::Installed,
-                Ok(Ok(false)) => UpdateEvent::UpToDate,
-                Ok(Err(error)) => UpdateEvent::InstallFailed(error),
-                // 同 check：panic 不能把下载对话框永久锁在 Downloading。
-                Err(payload) => UpdateEvent::InstallFailed(
-                    t!(
-                        "update_err.worker_panicked",
-                        detail = panic_message(payload.as_ref())
-                    )
-                    .to_string(),
-                ),
-            };
-            let _ = thread_tx.send_blocking(event);
-        });
-
-    if let Err(error) = spawned {
-        let _ = tx.send_blocking(UpdateEvent::InstallFailed(
-            t!("update_err.worker_start_failed", error = error).to_string(),
-        ));
-    }
+            let updater = builder.build().map_err(|error| describe_error(&error))?;
+            let status = updater.update().map_err(|error| describe_error(&error))?;
+            Ok(if status.is_updated() {
+                UpdateEvent::Installed
+            } else {
+                UpdateEvent::UpToDate
+            })
+        },
+    );
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     const MANIFEST: &str = r#"{
       "schema": 1,
       "releases": [
@@ -236,6 +232,23 @@ mod tests {
         }
       ]
     }"#;
+
+    #[test]
+    fn worker_panic_becomes_a_terminal_failure_event() {
+        let (tx, rx) = async_channel::bounded(1);
+        spawn_worker(
+            "update-worker-test",
+            tx,
+            UpdateEvent::CheckFailed,
+            || -> Result<UpdateEvent, String> { panic!("boom") },
+        );
+
+        let event = rx.recv_blocking().expect("worker sends a terminal event");
+        assert!(
+            matches!(event, UpdateEvent::CheckFailed(ref message) if message.contains("boom")),
+            "unexpected event: {event:?}"
+        );
+    }
 
     #[test]
     fn manifest_selects_the_asset_for_each_platform() {
