@@ -55,9 +55,10 @@ awk '$NF == "./cam4u" && $1 ~ /^-rwx/ { ok = 1 } END { exit ok ? 0 : 1 }' \
     || die "cam4u in the release tarball is not executable"
 
 sed -e "s/@PKGVER@/${version}/" -e "s/@SHA256@/${sum}/" \
+    -e "s|@REPO@|${repo}|g" \
     "$root/.github/packaging/templates/aur/PKGBUILD" > "$out_dir/PKGBUILD"
 
-if grep -qE '@PKGVER@|@SHA256@' "$out_dir/PKGBUILD"; then
+if grep -qE '@PKGVER@|@SHA256@|@REPO@' "$out_dir/PKGBUILD"; then
     die "PKGBUILD placeholders were not replaced"
 fi
 # 显式断言替换结果，而不是靠日志输出来"看起来对"。

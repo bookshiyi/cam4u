@@ -100,13 +100,22 @@ case "$code" in
             echo "release $tag exists as a draft; uploading assets and publishing it" >&2
             publish_existing
         else
+            # latest.json 必须最后上传：客户端只读这个 manifest，提前上传会让
+            # 它短暂指向尚未上传完的归档。先建 draft、传归档、再传 manifest，
+            # 最后一次性发布，和上面“修补已有 release”的顺序保持一致。
+            assets=()
+            for file in "${files[@]}"; do
+                [ "$(basename "$file")" = "latest.json" ] || assets+=("$file")
+            done
             # 说明完全交给 GitHub 生成（What's Changed / New Contributors /
             # Full Changelog），不手写任何正文。
-            gh release create "$tag" "${files[@]}" \
+            gh release create "$tag" ${assets[@]+"${assets[@]}"} \
+                --draft \
                 --title "$tag" \
                 --generate-notes \
-                --verify-tag \
-                ${marker[@]+"${marker[@]}"}
+                --verify-tag
+            gh release upload "$tag" "$dist/latest.json" --clobber
+            gh release edit "$tag" --title "$tag" --draft=false ${marker[@]+"${marker[@]}"}
         fi
         ;;
     *)
