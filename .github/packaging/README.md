@@ -9,8 +9,8 @@ CI 和发布相关的脚本、模板。运行时业务代码不依赖这里。
 | --- | --- | --- |
 | `verify/` | `verify.yml` | 只读校验：tag、版本、静态输入、发布状态、分发凭据 |
 | `archive/` | `package.yml` | 把二进制打成交付归档（tar.gz / zip / .app） |
-| `package/` | `package.yml` | 把二进制打成安装包（deb / rpm / AppImage） |
-| `publish/` | `publish.yml`、`publish-aur.yml`、`publish-winget.yml`、`publish-msstore.yml` | 对外不可逆动作：创建 Release、渲染 PKGBUILD |
+| `package/` | `package.yml` | 把二进制打成安装包（deb / rpm / AppImage / MSIX） |
+| `publish/` | `publish.yml`、`publish-aur.yml`、`publish-winget.yml`、`publish-msstore.yml` | 生成更新清单、创建 Release、渲染 PKGBUILD 等对外动作 |
 | `templates/` | 上面多个环节 | 静态输入：nfpm.yaml、desktop 文件、Info.plist、PKGBUILD、winget 清单模板、MSIX 清单模板 |
 
 ## targets.json 是唯一真源
@@ -35,8 +35,9 @@ CI 和发布相关的脚本、模板。运行时业务代码不依赖这里。
 - **stdout 是数据，stderr 是日志**。需要给 workflow 传值的脚本（`verify-tag.sh`、
   `verify-release-state.sh`、`is-latest.sh`、`resolve-publishers.sh`）只在 stdout
   输出结果。
-- 每个脚本只断言"至少拿到一个输入"；**确切的架构集合由 `expected-assets.py`
-  按 `targets.json` 校验**，避免数量写在两处。
+- `archive/` / `package/` 脚本只断言"至少拿到一个输入"；**确切的架构集合由
+  `expected-assets.py` 按 `targets.json` 校验**，避免数量写在两处。`verify/`
+  脚本会额外校验 tag、版本和发布状态等完整契约。
 - 所有脚本都会被 `verify/verify-inputs.sh` 做 `bash -n`，Python 会被 `compile()` 检查，
   workflow 内联的 PowerShell 和 `.ps1` 交给 PowerShell 自己的 parser 检查。
   缺 `pwsh` 或 PyYAML 时这两项会跳过——结论行会明确写出 `SKIPPED`，不会伪装成通过。

@@ -128,6 +128,9 @@ jobs:
           PRODUCT_ID: ${{ vars.MSSTORE_PRODUCT_ID }}
         run: |
           $version = if ($env:VERSION) { $env:VERSION } else { $env:TAG -replace '^v', '' }
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+              throw "invalid version '$version' (expected X.Y.Z)"
+          }
           $bundle = Join-Path $env:GITHUB_WORKSPACE "msix/cam4u_$version.msixbundle"
           if (-not (Test-Path $bundle -PathType Leaf)) { throw "msixbundle not found: $bundle" }
           if (-not $env:PRODUCT_ID) { throw 'MSSTORE_PRODUCT_ID is not configured' }

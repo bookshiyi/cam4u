@@ -7,6 +7,10 @@
 set -euo pipefail
 
 tag="${1:?usage: .github/packaging/templates/winget/generate-manifests.sh <tag, e.g. vX.Y.Z>}"
+if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "invalid tag '$tag' (expected vX.Y.Z)" >&2
+    exit 1
+fi
 version="${tag#v}"
 repo="${GITHUB_REPOSITORY:-bookshiyi/cam4u}"
 identifier="Bookshiyi.Cam4u"
