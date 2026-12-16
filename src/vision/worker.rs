@@ -24,11 +24,12 @@ struct Job {
     epoch: u64,
 }
 
-/// 每分析多少帧触发一次“所有二值化器都试一遍”的深度扫描。
+/// 两次“所有二值化器都试一遍”的深度扫描之间的最小间隔。
 ///
 /// 普通帧只在出现候选但解码失败时回退；深度扫描额外覆盖“默认二值化器
-/// 完全没看到码”的极端情况。默认 10Hz 提交时约 2 秒一次。
-const DEEP_SCAN_INTERVAL: u64 = 20;
+/// 完全没看到码”的极端情况。用时间而不是分析次数，避免分析变慢或提交
+/// 频率调整后深度扫描周期一起漂移。
+const DEEP_SCAN_INTERVAL: Duration = Duration::from_secs(2);
 
 /// 默认每秒最多提交多少次分析。
 ///
@@ -91,7 +92,7 @@ impl VisionWorker {
             .spawn(move || {
                 let profile = crate::util::env_flag("CAM4U_PROFILE");
                 let mut analyses = 0u64;
-                let mut sequence = 0u64;
+                let mut last_deep_scan: Option<Instant> = None;
                 let mut analysis_total = Duration::ZERO;
                 let mut report_started = Instant::now();
                 let mut panics = 0u64;
@@ -111,8 +112,11 @@ impl VisionWorker {
                         continue;
                     };
                     let started = Instant::now();
-                    let exhaustive = sequence.is_multiple_of(DEEP_SCAN_INTERVAL);
-                    sequence = sequence.wrapping_add(1);
+                    let exhaustive =
+                        last_deep_scan.is_none_or(|at| at.elapsed() >= DEEP_SCAN_INTERVAL);
+                    if exhaustive {
+                        last_deep_scan = Some(Instant::now());
+                    }
                     let detections = match catch_unwind(AssertUnwindSafe(|| {
                         super::analyze_prepared(&prepared, formats, exhaustive)
                     })) {

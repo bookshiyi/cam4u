@@ -127,9 +127,27 @@ impl Cam4uApp {
         match std::thread::Builder::new()
             .name("cam4u-scan".to_string())
             .spawn(move || {
+                let mut panics = 0u64;
                 loop {
                     std::thread::sleep(Duration::from_secs(2));
-                    match scan_tx.try_send(list_cameras()) {
+                    // 后端枚举在异常驱动上可能 panic；不能让热插拔检测静默停止。
+                    let result = match std::panic::catch_unwind(list_cameras) {
+                        Ok(result) => {
+                            panics = 0;
+                            result
+                        }
+                        Err(payload) => {
+                            panics += 1;
+                            if panics <= 3 {
+                                log::error!(
+                                    "camera scan panicked: {}",
+                                    crate::util::panic_message(payload.as_ref())
+                                );
+                            }
+                            continue;
+                        }
+                    };
+                    match scan_tx.try_send(result) {
                         Ok(()) => {}
                         // UI 暂时忙：丢掉这一轮扫描，不阻塞后台线程。
                         Err(async_channel::TrySendError::Full(_)) => {}
@@ -151,6 +169,7 @@ impl Cam4uApp {
                     break;
                 }
             }
+            log::debug!("camera scan task stopped");
         })
         .detach();
 

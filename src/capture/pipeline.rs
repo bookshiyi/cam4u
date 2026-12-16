@@ -463,8 +463,8 @@ fn capture_loop(
             recorder = None;
         }
 
-        // 分析走独立线程，队列容量为 1；每帧都提交，工作线程忙时自然丢弃旧请求，
-        // 保证尽量用最新画面识别，同时不拖慢取帧。
+        // 分析走独立线程，队列容量为 1；采集线程按 10Hz 提交，工作线程忙时直接
+        // 跳过准备，保证尽量用最新画面识别，同时不拖慢取帧。
         let vision_started = Instant::now();
         if let Some(vision) = &vision
             && !scan_formats.is_empty()

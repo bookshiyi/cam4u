@@ -237,19 +237,31 @@ impl CameraTile {
         self.invalid_frame_reported = false;
 
         // 次要画面只显示成 220×160 左右，没必要每帧上传整张 4K/1080p 纹理。
-        // 缩略图用最近邻采样即可，视觉上够用且几乎不占 UI 时间。
-        if self.thumbnail_mode
+        // 缩略图用最近邻采样即可，视觉上够用；单张 4K→480 约 0.5ms，
+        // 单路 10Hz 可忽略，多路同时刷新时需要留意。
+        let thumbnail_due = self.thumbnail_mode
             && self
                 .last_thumbnail_at
-                .is_none_or(|at| at.elapsed() >= THUMBNAIL_INTERVAL)
-        {
-            if let Some(thumbnail) = make_thumbnail(&frame.pixels, frame.width, frame.height)
-                && let Some(previous) = self
+                .is_none_or(|at| at.elapsed() >= THUMBNAIL_INTERVAL);
+        match thumbnail_refresh(&frame.pixels, frame.width, frame.height, thumbnail_due) {
+            ThumbnailRefresh::Skip => {}
+            ThumbnailRefresh::Replace(thumbnail) => {
+                if let Some(previous) = self
                     .thumbnail
                     .replace(Arc::new(RenderImage::new(vec![ImageFrame::new(thumbnail)])))
-            {
-                cx.drop_image(previous, None);
+                {
+                    cx.drop_image(previous, None);
+                }
             }
+            ThumbnailRefresh::Clear => {
+                // 源帧已经不超过缩略图上限（例如切到 480×360）：丢掉旧缩略图，
+                // 让渲染回退到逐帧更新的完整画面，避免冻结在切换前的一帧。
+                if let Some(previous) = self.thumbnail.take() {
+                    cx.drop_image(previous, None);
+                }
+            }
+        }
+        if thumbnail_due {
             self.last_thumbnail_at = Some(Instant::now());
         }
 
@@ -661,10 +673,30 @@ impl CameraTile {
     }
 }
 
+/// 一次缩略图刷新决策。
+enum ThumbnailRefresh {
+    /// 本次不刷新。
+    Skip,
+    /// 用新缩略图替换旧图。
+    Replace(RgbaImage),
+    /// 源画面已经足够小，清掉旧缩略图并回退到完整画面。
+    Clear,
+}
+
+fn thumbnail_refresh(pixels: &[u8], width: u32, height: u32, due: bool) -> ThumbnailRefresh {
+    if !due {
+        return ThumbnailRefresh::Skip;
+    }
+    match make_thumbnail(pixels, width, height) {
+        Some(thumbnail) => ThumbnailRefresh::Replace(thumbnail),
+        None => ThumbnailRefresh::Clear,
+    }
+}
+
 /// 生成缩略图：按最长边缩到 [`THUMBNAIL_MAX_DIM`]，使用最近邻采样。
 ///
 /// 缩略图只用于预览，不参与扫码，因此不需要双线性/面积平均；最近邻的
-/// 随机读取量只有输出像素数，4K 帧也几乎不占 UI 时间。
+/// 随机读取量只有输出像素数，单张 4K→480 约 0.5ms。
 fn make_thumbnail(pixels: &[u8], width: u32, height: u32) -> Option<RgbaImage> {
     let longest = width.max(height);
     if width == 0 || height == 0 || longest <= THUMBNAIL_MAX_DIM {
@@ -718,5 +750,24 @@ mod tests {
         assert_eq!(thumbnail.as_raw().len(), 480 * 270 * 4);
 
         assert!(make_thumbnail(&pixels, 320, 240).is_none());
+    }
+
+    #[test]
+    fn thumbnail_refresh_clears_after_the_frame_shrinks() {
+        let pixels = vec![9u8; 960 * 540 * 4];
+        assert!(matches!(
+            thumbnail_refresh(&pixels, 960, 540, true),
+            ThumbnailRefresh::Replace(_)
+        ));
+        // 已有大图缩略图后切到小分辨率：必须清空，不能继续渲染旧图。
+        assert!(matches!(
+            thumbnail_refresh(&pixels, 320, 240, true),
+            ThumbnailRefresh::Clear
+        ));
+        // 未到刷新时间时不做任何事。
+        assert!(matches!(
+            thumbnail_refresh(&pixels, 960, 540, false),
+            ThumbnailRefresh::Skip
+        ));
     }
 }

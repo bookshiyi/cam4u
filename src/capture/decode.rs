@@ -51,13 +51,14 @@ pub fn decode_mjpeg(data: &[u8]) -> Result<DecodedFrame> {
 }
 
 /// nokhwa 的 Linux MJPEG buffer 可能按设备 buffer 容量返回（例如固定 1 MiB），
-/// 这里截断到 JPEG 的 EOI 标记，避免录像文件被尾部填充撑大。
+/// 这里截断到 JPEG 的第一个 EOI 标记，避免录像文件被尾部填充撑大。
 ///
-/// 必须从尾部找最后一个 EOI：JPEG 的 EXIF 缩略图本身也以 `FF D9` 结尾，
-/// 从头找会把数据截断在缩略图上。
+/// 不能从尾部找最后一个 EOI：V4L2 的 mmap buffer 会复用，`bytesused` 之后
+/// 可能残留上一帧的数据（其中也含 `FF D9`），反向查找会越过当前帧的真正结尾。
+/// 代价是带 EXIF 缩略图的 MJPEG 会在缩略图 EOI 处截断；UVC 帧通常不带缩略图。
 pub fn mjpeg_payload(data: &[u8]) -> &[u8] {
     data.windows(2)
-        .rposition(|window| window == [0xFF, 0xD9])
+        .position(|window| window == [0xFF, 0xD9])
         .map_or(data, |end| &data[..end + 2])
 }
 
@@ -103,6 +104,8 @@ pub fn decode_yuyv(data: &[u8], width: u32, height: u32) -> Result<DecodedFrame>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::frame::swap_red_blue;
+    use yuvutils_rs::yuyv422_to_rgba;
 
     #[test]
     fn trims_mjpeg_padding() {
@@ -111,10 +114,10 @@ mod tests {
     }
 
     #[test]
-    fn keeps_data_after_an_embedded_eoi_marker() {
-        // 前一个 FF D9 可能来自 EXIF 缩略图；只有最后一个才是整张 JPEG 的结尾。
+    fn keeps_the_first_eoi_for_reused_uvc_buffers() {
+        // 尾部可能残留上一帧的数据；必须停在当前帧的第一个 EOI。
         let data = [0xFF, 0xD8, 0xFF, 0xD9, 1, 2, 0xFF, 0xD9, 0, 0];
-        assert_eq!(mjpeg_payload(&data), &data[..8]);
+        assert_eq!(mjpeg_payload(&data), &data[..4]);
     }
 
     #[test]
@@ -145,5 +148,30 @@ mod tests {
             assert!(g < 80 && b < 80, "expected low green/blue: {pixel:?}");
             assert_eq!(a, 255);
         }
+    }
+
+    #[test]
+    fn yuyv_bgra_matches_rgba_then_swap() {
+        let data = [81, 90, 81, 240, 145, 54, 145, 34];
+        let bgra = decode_yuyv(&data, 2, 2).unwrap();
+
+        let source = YuvPackedImage {
+            yuy: &data,
+            yuy_stride: 4,
+            width: 2,
+            height: 2,
+        };
+        let mut rgba = vec![0u8; 2 * 2 * 4];
+        yuyv422_to_rgba(
+            &source,
+            &mut rgba,
+            8,
+            YuvRange::Limited,
+            YuvStandardMatrix::Bt601,
+        )
+        .unwrap();
+        swap_red_blue(&mut rgba);
+
+        assert_eq!(bgra.pixels, rgba);
     }
 }
