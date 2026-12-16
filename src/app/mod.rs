@@ -36,7 +36,7 @@ use crate::capture::{CameraSnapshot, CaptureSession, SessionReaper, list_cameras
 use crate::domain::camera::{CameraId, CameraInfo, StreamFormat};
 use crate::domain::control::{ControlId, ControlValue};
 use crate::domain::detection::{ScanFormat, ScanFormats};
-use crate::domain::error::{Issue, Severity};
+use crate::domain::error::{CaptureResult, Issue, Severity};
 use crate::platform::{MetricsHistory, MetricsPoint, app_metrics};
 use crate::ui::metrics::format_gpu;
 use crate::util::{env_flag, format_bytes};
@@ -119,10 +119,35 @@ impl Cam4uApp {
         app.apply_scan(infos, true, cx);
 
         // 定时检查热插拔/异常相机；设备集合或元信息变化时才重建。
+        //
+        // 枚举会打开/查询 V4L2、Media Foundation、AVFoundation 设备，不能放在
+        // GPUI 主线程：设备多或驱动慢时，每 2 秒同步枚举会造成可见卡顿。
+        // 这里和 app_metrics 一样使用独立线程，结果通过容量 1 的通道交给 UI。
+        let (scan_tx, scan_rx) = async_channel::bounded(1);
+        match std::thread::Builder::new()
+            .name("cam4u-scan".to_string())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_secs(2));
+                    match scan_tx.try_send(list_cameras()) {
+                        Ok(()) => {}
+                        // UI 暂时忙：丢掉这一轮扫描，不阻塞后台线程。
+                        Err(async_channel::TrySendError::Full(_)) => {}
+                        Err(async_channel::TrySendError::Closed(_)) => break,
+                    }
+                }
+            }) {
+            Ok(_) => {}
+            Err(error) => {
+                log::warn!("camera scan: failed to spawn background thread: {error}");
+            }
+        }
         cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(2)).await;
-                if this.update(cx, |app, cx| app.auto_refresh(cx)).is_err() {
+            while let Ok(result) = scan_rx.recv().await {
+                if this
+                    .update(cx, |app, cx| app.auto_refresh(result, cx))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -192,6 +217,8 @@ impl Cam4uApp {
                 self.cameras.push(CameraTile::failed(info, issue));
             }
         }
+        // 新相机可能作为焦点布局的次要画面加入。
+        self.sync_thumbnail_modes(cx);
     }
 
     fn apply_snapshot(
@@ -331,7 +358,19 @@ impl Cam4uApp {
         self.layout_previous_focus = self.focused.take();
         self.focused = focused;
         self.layout_animation = self.layout_animation.wrapping_add(1);
+        self.sync_thumbnail_modes(cx);
         cx.notify();
+    }
+
+    /// 把“当前哪些相机是次要缩略画面”同步给磁贴。
+    ///
+    /// 缩略图只在焦点布局下生成；回到网格时释放，避免常驻小图。
+    fn sync_thumbnail_modes(&mut self, cx: &mut Context<Self>) {
+        let focused = self.focused.clone();
+        for tile in &mut self.cameras {
+            let secondary = focused.as_ref().is_some_and(|id| id != &tile.info.id);
+            tile.set_thumbnail_mode(secondary, cx);
+        }
     }
 
     /// 用户勾选/取消勾选相机。取消勾选会立即停止采集并从网格移除。
@@ -484,8 +523,8 @@ impl Cam4uApp {
     ///
     /// 自动扫描不会移除仍在出流的相机，避免一次枚举抖动导致预览被中断；
     /// 相机真正掉线后采集线程会进入 Error，下一轮扫描再清理。
-    fn auto_refresh(&mut self, cx: &mut Context<Self>) {
-        let infos = match list_cameras() {
+    fn auto_refresh(&mut self, result: CaptureResult<Vec<CameraInfo>>, cx: &mut Context<Self>) {
+        let infos = match result {
             Ok(infos) => {
                 self.enumeration_failed = false;
                 infos

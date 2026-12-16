@@ -34,8 +34,13 @@ impl Frame {
 
     /// 从 RGBA8 像素构造帧，并转换成 GPUI 需要的 BGRA 字节序。
     pub fn from_rgba(width: u32, height: u32, mut pixels: Vec<u8>, capture_fps: f32) -> Self {
-        debug_assert_eq!(Self::expected_pixel_len(width, height), Some(pixels.len()));
         swap_red_blue(&mut pixels);
+        Self::from_bgra(width, height, pixels, capture_fps)
+    }
+
+    /// 从已经是 BGRA8 的像素构造帧（例如 YUYV 的 SIMD 转换器直接输出 BGRA）。
+    pub fn from_bgra(width: u32, height: u32, pixels: Vec<u8>, capture_fps: f32) -> Self {
+        debug_assert_eq!(Self::expected_pixel_len(width, height), Some(pixels.len()));
         Self {
             width,
             height,
@@ -120,5 +125,12 @@ mod tests {
         assert_eq!(frame.pixels, vec![0, 0, 255, 255]);
         assert!(frame.has_valid_pixels());
         assert!(frame.detections.is_empty());
+    }
+
+    #[test]
+    fn bgra_frames_are_kept_as_is() {
+        let frame = Frame::from_bgra(1, 1, vec![0, 0, 255, 255], 30.0);
+        assert_eq!(frame.pixels, vec![0, 0, 255, 255]);
+        assert!(frame.has_valid_pixels());
     }
 }

@@ -5,6 +5,7 @@
 
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -26,8 +27,24 @@ struct Job {
 /// 每分析多少帧触发一次“所有二值化器都试一遍”的深度扫描。
 ///
 /// 普通帧只在出现候选但解码失败时回退；深度扫描额外覆盖“默认二值化器
-/// 完全没看到码”的极端情况。按 30fps 估算约 2 秒一次。
-const DEEP_SCAN_INTERVAL: u64 = 60;
+/// 完全没看到码”的极端情况。默认 10Hz 提交时约 2 秒一次。
+const DEEP_SCAN_INTERVAL: u64 = 20;
+
+/// 默认每秒最多提交多少次分析。
+///
+/// 扫码不需要跟随预览帧率；30fps 下逐帧准备 luma 会让采集线程做大量无用功。
+/// 100ms 对应 10Hz，识别延迟增加约 0~100ms，但对扫码体验影响很小。
+const DEFAULT_ANALYSIS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// 允许通过环境变量调整分析频率，便于在低端/高端机器上实测。
+fn analysis_interval() -> Duration {
+    std::env::var("CAM4U_VISION_INTERVAL_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_ANALYSIS_INTERVAL)
+}
 
 /// 最近结果与代次放在同一把锁里，保证 `clear` 之后不会写回旧结果。
 struct Latest {
@@ -41,6 +58,12 @@ pub struct VisionWorker {
     latest: Arc<Mutex<Latest>>,
     /// 分析线程归还的 luma 缓冲；只复用于没有发生缩放的分辨率。
     recycled: Arc<Mutex<Option<Vec<u8>>>>,
+    /// 工作线程是否正在分析；忙时采集线程不再准备新请求。
+    busy: Arc<AtomicBool>,
+    /// 两次提交分析之间的最小间隔，避免逐帧做整帧 luma 准备。
+    interval: Duration,
+    /// 上一次真正提交分析的时间；只由采集线程写入。
+    last_submit: Mutex<Option<Instant>>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -54,9 +77,12 @@ impl VisionWorker {
             detections: Frame::empty_detections(),
         }));
         let recycled = Arc::new(Mutex::new(None::<Vec<u8>>));
+        let busy = Arc::new(AtomicBool::new(false));
         let thread_job = Arc::clone(&job);
         let thread_latest = Arc::clone(&latest);
         let thread_recycled = Arc::clone(&recycled);
+        let thread_busy = Arc::clone(&busy);
+        let interval = analysis_interval();
         let label = label.into();
 
         let thread_label = label.clone();
@@ -80,6 +106,8 @@ impl VisionWorker {
                         .unwrap_or_else(PoisonError::into_inner)
                         .take()
                     else {
+                        // 提交后在唤醒前被 clear 掉，或收到的是旧唤醒通知。
+                        thread_busy.store(false, Ordering::Relaxed);
                         continue;
                     };
                     let started = Instant::now();
@@ -125,14 +153,19 @@ impl VisionWorker {
                     }
 
                     // 期间如果切换了码制（clear 提升代次），丢弃旧选择的结果。
-                    let mut latest = thread_latest.lock().unwrap_or_else(PoisonError::into_inner);
-                    if latest.epoch == epoch {
-                        latest.detections = if detections.is_empty() {
-                            Frame::empty_detections()
-                        } else {
-                            Arc::new(detections)
-                        };
+                    {
+                        let mut latest =
+                            thread_latest.lock().unwrap_or_else(PoisonError::into_inner);
+                        if latest.epoch == epoch {
+                            latest.detections = if detections.is_empty() {
+                                Frame::empty_detections()
+                            } else {
+                                Arc::new(detections)
+                            };
+                        }
                     }
+                    // 结果已经发布（或按代次丢弃），允许采集线程准备下一帧。
+                    thread_busy.store(false, Ordering::Relaxed);
                 }
             })?;
 
@@ -141,6 +174,9 @@ impl VisionWorker {
             wake: Some(wake_tx),
             latest,
             recycled,
+            busy,
+            interval,
+            last_submit: Mutex::new(None),
             join: Some(join),
         })
     }
@@ -157,11 +193,40 @@ impl VisionWorker {
             self.clear();
             return;
         }
-        let recycled = self
-            .recycled
+
+        // 分析线程还在处理上一帧时，不再准备新帧：否则采集线程会做完整帧
+        // 的 BGRA→luma（4K 下可能超过 30ms），最后却被直接覆盖丢弃。
+        if self.busy.load(Ordering::Relaxed) {
+            return;
+        }
+
+        // 扫码不要求跟随预览帧率；限制提交频率，进一步减少采集线程负载。
+        {
+            let mut last = self
+                .last_submit
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if last.is_some_and(|at| at.elapsed() < self.interval) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+
+        // 上一份任务如果还没被工作线程取走，可以把它已经转换好的 luma 缓冲
+        // 回收给这次准备，避免重新分配。
+        let previous = self
+            .job
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
+        let recycled = previous
+            .and_then(|job| job.prepared.is_reusable().then(|| job.prepared.into_luma()))
+            .or_else(|| {
+                self.recycled
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+            });
         let Some(prepared) = Prepared::from_frame_with(frame, recycled) else {
             // 当前帧无法准备分析（例如像素长度异常）时清掉旧结果，
             // 避免上一帧的框继续套在新画面上。
@@ -173,6 +238,8 @@ impl VisionWorker {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .epoch;
+        // 先置忙再发布任务，保证下一帧提交时一定能看到 busy=true。
+        self.busy.store(true, Ordering::Relaxed);
         *self.job.lock().unwrap_or_else(PoisonError::into_inner) = Some(Job {
             prepared,
             formats,

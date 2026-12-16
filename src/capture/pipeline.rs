@@ -430,17 +430,19 @@ fn capture_loop(
                     width,
                     height,
                     pixels: image.into_raw(),
+                    is_bgra: false,
                 }
             }
         };
         let decode_elapsed = decode_started.elapsed();
-        // 解码器输出 RGBA；`Frame::from_rgba` 统一转换为 GPUI/录像使用的 BGRA。
-        let mut frame = Frame::from_rgba(
-            decoded.width,
-            decoded.height,
-            decoded.pixels,
-            fps_meter.tick(),
-        );
+        // MJPEG 等路径输出 RGBA，需要统一转换为 GPUI/录像使用的 BGRA；
+        // YUYV 的 SIMD 转换器已经直接输出 BGRA，跳过整帧交换。
+        let capture_fps = fps_meter.tick();
+        let mut frame = if decoded.is_bgra {
+            Frame::from_bgra(decoded.width, decoded.height, decoded.pixels, capture_fps)
+        } else {
+            Frame::from_rgba(decoded.width, decoded.height, decoded.pixels, capture_fps)
+        };
         frame_count += 1;
 
         if let Some(active) = recorder.as_mut()

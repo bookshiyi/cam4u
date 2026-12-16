@@ -3,6 +3,7 @@
 //! 画面和检测框的绘制在 [`super::camera_overlay`]。
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable;
@@ -26,6 +27,11 @@ use crate::ui::metrics::{format_gpu, metrics_row};
 use crate::ui::theme;
 use rust_i18n::t;
 
+/// 次要画面缩略图的最长边。220×160 的显示区域在 2x DPI 下也够用。
+const THUMBNAIL_MAX_DIM: u32 = 480;
+/// 缩略图刷新间隔；缩略图不需要跟随采集帧率。
+const THUMBNAIL_INTERVAL: Duration = Duration::from_millis(100);
+
 /// 相机磁贴的显示状态。
 ///
 /// 采集会话由 [`Cam4uApp`] 持有，这里只保存 UI 需要的镜像数据。
@@ -33,6 +39,12 @@ pub struct CameraTile {
     pub info: CameraInfo,
     status: CameraStatus,
     image: Option<Arc<RenderImage>>,
+    /// 焦点模式下给次要画面使用的缩小图；避免为 220×160 的缩略图上传整张
+    /// 4K/1080p 纹理。未生成时回退到 `image`。
+    thumbnail: Option<Arc<RenderImage>>,
+    /// 是否作为焦点布局的次要画面显示；由应用层在焦点变化时同步。
+    thumbnail_mode: bool,
+    last_thumbnail_at: Option<Instant>,
     /// 用 `Arc` 保存，渲染时克隆指针而不是整个检测结果。
     detections: Arc<Vec<Detection>>,
     recording: RecordingState,
@@ -64,6 +76,9 @@ impl CameraTile {
             info,
             status: CameraStatus::Connecting,
             image: None,
+            thumbnail: None,
+            thumbnail_mode: false,
+            last_thumbnail_at: None,
             detections: Frame::empty_detections(),
             recording: RecordingState::Idle,
             capabilities: None,
@@ -142,6 +157,22 @@ impl CameraTile {
         self.image.is_some()
     }
 
+    /// 切换“次要缩略画面”模式。
+    ///
+    /// 进入网格/主画面时释放缩略图；进入焦点布局的次要画面时，下一次
+    /// `apply` 会按 `THUMBNAIL_INTERVAL` 生成并刷新缩小图。切换时直接丢掉
+    /// 旧缩略图，避免重新进入焦点时短暂显示过期画面。
+    pub fn set_thumbnail_mode(&mut self, enabled: bool, cx: &mut App) {
+        if self.thumbnail_mode == enabled {
+            return;
+        }
+        self.thumbnail_mode = enabled;
+        self.last_thumbnail_at = None;
+        if let Some(thumbnail) = self.thumbnail.take() {
+            cx.drop_image(thumbnail, None);
+        }
+    }
+
     pub fn capabilities(&self) -> Option<&Arc<CameraCapabilities>> {
         self.capabilities.as_ref()
     }
@@ -205,6 +236,23 @@ impl CameraTile {
         }
         self.invalid_frame_reported = false;
 
+        // 次要画面只显示成 220×160 左右，没必要每帧上传整张 4K/1080p 纹理。
+        // 缩略图用最近邻采样即可，视觉上够用且几乎不占 UI 时间。
+        if self.thumbnail_mode
+            && self
+                .last_thumbnail_at
+                .is_none_or(|at| at.elapsed() >= THUMBNAIL_INTERVAL)
+        {
+            if let Some(thumbnail) = make_thumbnail(&frame.pixels, frame.width, frame.height)
+                && let Some(previous) = self
+                    .thumbnail
+                    .replace(Arc::new(RenderImage::new(vec![ImageFrame::new(thumbnail)])))
+            {
+                cx.drop_image(previous, None);
+            }
+            self.last_thumbnail_at = Some(Instant::now());
+        }
+
         // `has_valid_pixels` 已保证长度匹配；这里仍保留可展示的错误分支，
         // 避免 UI 线程因未来不变量漂移直接 panic。
         let Some(buffer) = RgbaImage::from_raw(frame.width, frame.height, frame.pixels) else {
@@ -256,11 +304,16 @@ impl CameraTile {
         if let Some(image) = self.image.take() {
             cx.drop_image(image, None);
         }
+        if let Some(thumbnail) = self.thumbnail.take() {
+            cx.drop_image(thumbnail, None);
+        }
+        self.thumbnail_mode = false;
+        self.last_thumbnail_at = None;
         self.detections = Frame::empty_detections();
     }
 
     pub fn render(&self, cx: &mut Context<Cam4uApp>) -> AnyElement {
-        self.render_tile_shell(format!("surface-{}", self.info.id), None, cx)
+        self.render_tile_shell(format!("surface-{}", self.info.id), None, false, cx)
             .child(self.render_footer(cx))
             .into_any_element()
     }
@@ -272,6 +325,7 @@ impl CameraTile {
         self.render_tile_shell(
             format!("thumb-surface-{}", self.info.id),
             Some(SharedString::from(self.info.short_name().to_string())),
+            true,
             cx,
         )
         .into_any_element()
@@ -282,6 +336,7 @@ impl CameraTile {
         &self,
         surface_id: String,
         name_overlay: Option<SharedString>,
+        thumbnail: bool,
         cx: &mut Context<Cam4uApp>,
     ) -> Div {
         // 出流后即可点击聚焦；首帧到达前只是额外显示等待遮罩。
@@ -314,7 +369,11 @@ impl CameraTile {
                             },
                         ))
                     })
-                    .child(self.render_surface())
+                    .child(if thumbnail {
+                        self.render_thumbnail_surface()
+                    } else {
+                        self.render_surface()
+                    })
                     .child(self.render_badges())
                     .when(show_overlay, |element| {
                         element.child(self.render_overlay(cx))
@@ -361,6 +420,12 @@ impl CameraTile {
 
     fn render_surface(&self) -> AnyElement {
         super::camera_overlay::render_surface(self.image.clone(), self.detections.clone())
+    }
+
+    /// 次要画面优先使用缩小图；首帧缩略图还没生成时回退到完整画面。
+    fn render_thumbnail_surface(&self) -> AnyElement {
+        let image = self.thumbnail.clone().or_else(|| self.image.clone());
+        super::camera_overlay::render_surface(image, self.detections.clone())
     }
 
     fn render_badges(&self) -> AnyElement {
@@ -596,6 +661,38 @@ impl CameraTile {
     }
 }
 
+/// 生成缩略图：按最长边缩到 [`THUMBNAIL_MAX_DIM`]，使用最近邻采样。
+///
+/// 缩略图只用于预览，不参与扫码，因此不需要双线性/面积平均；最近邻的
+/// 随机读取量只有输出像素数，4K 帧也几乎不占 UI 时间。
+fn make_thumbnail(pixels: &[u8], width: u32, height: u32) -> Option<RgbaImage> {
+    let longest = width.max(height);
+    if width == 0 || height == 0 || longest <= THUMBNAIL_MAX_DIM {
+        return None;
+    }
+    let scale = THUMBNAIL_MAX_DIM as f32 / longest as f32;
+    let thumb_width = ((width as f32 * scale).round() as u32).max(1);
+    let thumb_height = ((height as f32 * scale).round() as u32).max(1);
+
+    let source_width = width as usize;
+    let source_height = height as usize;
+    let target_width = thumb_width as usize;
+    let target_height = thumb_height as usize;
+    let mut thumbnail = vec![0u8; target_width * target_height * 4];
+    for y in 0..target_height {
+        let source_y = (y * source_height / target_height).min(source_height - 1);
+        let source_row = source_y * source_width * 4;
+        let target_row = y * target_width * 4;
+        for x in 0..target_width {
+            let source_x = (x * source_width / target_width).min(source_width - 1);
+            let source = source_row + source_x * 4;
+            let target = target_row + x * 4;
+            thumbnail[target..target + 4].copy_from_slice(&pixels[source..source + 4]);
+        }
+    }
+    RgbaImage::from_raw(thumb_width, thumb_height, thumbnail)
+}
+
 fn settings_button(device: &CameraId, cx: &mut Context<Cam4uApp>) -> Button {
     let device = device.clone();
     Button::new(format!("tile-settings-{device}"))
@@ -606,4 +703,20 @@ fn settings_button(device: &CameraId, cx: &mut Context<Cam4uApp>) -> Button {
         .on_click(cx.listener(move |app, _, _, cx| {
             app.open_settings(&device, cx);
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thumbnail_is_downscaled_and_skipped_for_small_frames() {
+        let (width, height) = (960u32, 540u32);
+        let pixels = vec![9u8; width as usize * height as usize * 4];
+        let thumbnail = make_thumbnail(&pixels, width, height).expect("downscaled thumbnail");
+        assert_eq!(thumbnail.dimensions(), (480, 270));
+        assert_eq!(thumbnail.as_raw().len(), 480 * 270 * 4);
+
+        assert!(make_thumbnail(&pixels, 320, 240).is_none());
+    }
 }
