@@ -100,7 +100,7 @@ jobs:
       - name: Setup Microsoft Store CLI
         if: steps.latest.outputs.skip != 'true'
         # CLI 版本钉死：这个工具的选项名在版本之间改过，不能跟 latest 漂移。
-        uses: microsoft/microsoft-store-apppublisher@v1.1
+        uses: microsoft/microsoft-store-apppublisher@v1.4
         with:
           version: v0.4.5
 
