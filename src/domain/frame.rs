@@ -1,19 +1,15 @@
 //! 已解码的一帧画面。
 
-use std::sync::{Arc, LazyLock};
-
-use crate::domain::detection::Detection;
-
-/// 共享的空检测结果，避免没有识别结果时每帧分配一个新的 `Arc<Vec<_>>`。
-static EMPTY_DETECTIONS: LazyLock<Arc<Vec<Detection>>> = LazyLock::new(|| Arc::new(Vec::new()));
-
 /// 一帧已解码为 BGRA8 的画面。
 ///
 /// 解码器可能输出 RGBA 或 BGRA（YUYV 的 SIMD 转换器直接输出 BGRA）；
 /// RGBA 路径在发布前统一转换为 GPUI `RenderImage` 所需的 BGRA 字节序，
 /// 截图导出 PNG 时再交换回 RGBA。
-// 刻意不实现 `Clone`：帧包含完整像素缓冲，复制成本很高。
-#[derive(Debug, PartialEq)]
+///
+/// 检测结果不属于画面本身（分析是异步的，结果可能来自更早的一帧），
+/// 因此由 `CameraSnapshot` 单独携带，不放进 `Frame`。
+// 刻意不实现 `Clone` / `PartialEq`：帧包含完整像素缓冲，复制和比较成本都很高。
+#[derive(Debug)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
@@ -21,18 +17,9 @@ pub struct Frame {
     pub pixels: Vec<u8>,
     /// 采集侧的平滑帧率。
     pub capture_fps: f32,
-    /// 当前帧的 ROI / 条码检测结果；没有结果时为空。
-    ///
-    /// 用 `Arc` 共享给 UI，避免每一帧复制识别文本。
-    pub detections: Arc<Vec<Detection>>,
 }
 
 impl Frame {
-    /// 共享的空检测结果。
-    pub(crate) fn empty_detections() -> Arc<Vec<Detection>> {
-        Arc::clone(&EMPTY_DETECTIONS)
-    }
-
     /// 从 RGBA8 像素构造帧，并转换成 GPUI 需要的 BGRA 字节序。
     pub fn from_rgba(width: u32, height: u32, mut pixels: Vec<u8>, capture_fps: f32) -> Self {
         swap_red_blue(&mut pixels);
@@ -47,7 +34,6 @@ impl Frame {
             height,
             pixels,
             capture_fps,
-            detections: Self::empty_detections(),
         }
     }
 
@@ -99,7 +85,6 @@ mod tests {
             height: 2,
             pixels: vec![0; 16],
             capture_fps: 30.0,
-            detections: Arc::default(),
         };
         assert!(frame.has_valid_pixels());
 
@@ -125,7 +110,6 @@ mod tests {
         let frame = Frame::from_rgba(1, 1, vec![255, 0, 0, 255], 30.0);
         assert_eq!(frame.pixels, vec![0, 0, 255, 255]);
         assert!(frame.has_valid_pixels());
-        assert!(frame.detections.is_empty());
     }
 
     #[test]

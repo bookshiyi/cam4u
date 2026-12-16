@@ -224,27 +224,26 @@ impl Cam4uApp {
         let Some(id) = self.tile(device).map(|tile| tile.info.id.clone()) else {
             return;
         };
+        let had_session = self.sessions.contains_key(device);
 
-        // 等待旧会话真正关闭后再重新打开，避免同一个设备节点仍被占用。
-        let reaped = self.remove_camera(device, cx);
-        cx.spawn(async move |this, cx| {
-            if let Some(reaped) = reaped {
-                let _ = reaped.recv().await;
-            }
-            let _ = this.update(cx, |app, cx| {
-                // 等待期间用户可能取消勾选或拔掉设备；不要重新打开已禁用的相机。
-                if !app.registry.is_enabled(&id) {
-                    return;
-                }
-                let Some(info) = app.registry.discovered().get(&id).cloned() else {
-                    return;
-                };
-                app.start_camera(info, cx);
-                app.sort_cameras();
-                cx.notify();
-            });
-        })
-        .detach();
+        // 旧会话交给 reaper；如果确实有会话，`remove_camera` 的完成回调会在
+        // 设备真正关闭后调用 `sync_sessions` 重启它。不要在另一个任务里再等
+        // 同一个完成通道：async-channel 的一条消息只会交给一个接收者。
+        self.remove_camera(device, cx);
+        if had_session {
+            return;
+        }
+
+        // 没有会话时没有需要等待的设备关闭，直接重开占位/失败的磁贴。
+        if !self.registry.is_enabled(&id) {
+            return;
+        }
+        let Some(info) = self.registry.discovered().get(&id).cloned() else {
+            return;
+        };
+        self.start_camera(info, cx);
+        self.sort_cameras();
+        cx.notify();
     }
 
     /// 重启所有处于 Error 状态的已启用相机（例如带宽释放后）。

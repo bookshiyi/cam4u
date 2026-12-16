@@ -31,7 +31,6 @@ fn notification_for(issue: Issue) -> Notification {
     }
 
     let notification = match issue.severity {
-        Severity::Info => Notification::info(message),
         Severity::Warning => Notification::warning(message),
         Severity::Error => Notification::error(message),
     };

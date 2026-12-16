@@ -4,12 +4,14 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// 录像状态，随采集快照同步给 UI。
+///
+/// 输出路径只出现在 `RecordingSummary` 和日志里：UI 只需要开始时间算 REC 时长，
+/// 每帧复制 `PathBuf` 没有收益。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum RecordingState {
     #[default]
     Idle,
     Recording {
-        path: PathBuf,
         started_at: Instant,
     },
     /// 录像失败；具体原因通过 [`crate::domain::error::Issue`] 通知展示。
@@ -44,7 +46,6 @@ mod tests {
     #[test]
     fn recording_tracks_start_time() {
         let state = RecordingState::Recording {
-            path: PathBuf::from("/tmp/out.mkv"),
             started_at: Instant::now(),
         };
         assert!(state.is_recording());

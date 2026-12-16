@@ -1,6 +1,7 @@
 //! 分析前的图像准备：BGRA → 灰度，并限制分析尺寸。
 
 use crate::domain::frame::Frame;
+use crate::util::fit_within;
 
 /// 分析用图像的最长边。
 ///
@@ -80,18 +81,6 @@ impl Prepared {
     }
 }
 
-/// 按比例缩放到最长边不超过 `max_dim`。
-pub fn fit_within(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
-    let longest = width.max(height);
-    if longest <= max_dim || longest == 0 {
-        return (width, height);
-    }
-    let scale = max_dim as f32 / longest as f32;
-    let scaled_width = ((width as f32 * scale).round() as u32).max(1);
-    let scaled_height = ((height as f32 * scale).round() as u32).max(1);
-    (scaled_width, scaled_height)
-}
-
 /// BGRA8 → 灰度。使用 Rec.601 权重，与大多数条形码检测器一致。
 pub fn bgra_to_luma(pixels: &[u8]) -> Vec<u8> {
     let mut luma = Vec::new();
@@ -150,7 +139,6 @@ mod tests {
             height: 2,
             pixels: vec![0; 15],
             capture_fps: 30.0,
-            detections: Default::default(),
         };
         assert!(Prepared::from_frame(&frame).is_none());
     }
@@ -166,13 +154,6 @@ mod tests {
         assert_eq!(prepared.luma().len(), 4);
         assert_eq!(prepared.luma().as_ptr(), pointer);
         assert_eq!(prepared.into_luma().capacity(), 4);
-    }
-
-    #[test]
-    fn fit_preserves_aspect_ratio() {
-        assert_eq!(fit_within(1920, 1080, 1280), (1280, 720));
-        assert_eq!(fit_within(640, 480, 1280), (640, 480));
-        assert_eq!(fit_within(1, 4000, 1000), (1, 1000));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! 采集线程只做「缩放 + 提交」，真正的 zxing-cpp 检测在工作线程里完成。
 //! 队列容量为 1：分析跟不上时直接丢弃旧请求，始终处理最新画面。
 
+use std::cell::Cell;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +13,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::prepare::Prepared;
-use crate::domain::detection::{Detection, ScanFormats};
+use crate::domain::detection::{Detection, ScanFormats, empty_detections};
 use crate::domain::frame::Frame;
 
 /// 一次待分析的任务；码制集合随任务一起进入工作线程，
@@ -63,8 +64,8 @@ pub struct VisionWorker {
     busy: Arc<AtomicBool>,
     /// 两次提交分析之间的最小间隔，避免逐帧做整帧 luma 准备。
     interval: Duration,
-    /// 上一次真正提交分析的时间；只由采集线程写入。
-    last_submit: Mutex<Option<Instant>>,
+    /// 上一次真正提交分析的时间；只由采集线程读写。
+    last_submit: Cell<Option<Instant>>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -75,7 +76,7 @@ impl VisionWorker {
         let job = Arc::new(Mutex::new(None::<Job>));
         let latest = Arc::new(Mutex::new(Latest {
             epoch: 0,
-            detections: Frame::empty_detections(),
+            detections: empty_detections(),
         }));
         let recycled = Arc::new(Mutex::new(None::<Vec<u8>>));
         let busy = Arc::new(AtomicBool::new(false));
@@ -162,7 +163,7 @@ impl VisionWorker {
                             thread_latest.lock().unwrap_or_else(PoisonError::into_inner);
                         if latest.epoch == epoch {
                             latest.detections = if detections.is_empty() {
-                                Frame::empty_detections()
+                                empty_detections()
                             } else {
                                 Arc::new(detections)
                             };
@@ -180,7 +181,7 @@ impl VisionWorker {
             recycled,
             busy,
             interval,
-            last_submit: Mutex::new(None),
+            last_submit: Cell::new(None),
             join: Some(join),
         })
     }
@@ -205,16 +206,14 @@ impl VisionWorker {
         }
 
         // 扫码不要求跟随预览帧率；限制提交频率，进一步减少采集线程负载。
+        if self
+            .last_submit
+            .get()
+            .is_some_and(|at| at.elapsed() < self.interval)
         {
-            let mut last = self
-                .last_submit
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if last.is_some_and(|at| at.elapsed() < self.interval) {
-                return;
-            }
-            *last = Some(Instant::now());
+            return;
         }
+        self.last_submit.set(Some(Instant::now()));
 
         // 上一份任务如果还没被工作线程取走，可以把它已经转换好的 luma 缓冲
         // 回收给这次准备，避免重新分配。
@@ -256,7 +255,7 @@ impl VisionWorker {
     pub fn clear(&self) {
         let mut latest = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
         latest.epoch = latest.epoch.wrapping_add(1);
-        latest.detections = Frame::empty_detections();
+        latest.detections = empty_detections();
         *self.job.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 

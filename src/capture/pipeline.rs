@@ -22,10 +22,10 @@ use super::nokhwa::{
 use super::profile::PreviewProfiler;
 use super::recording::FfmpegRecorder;
 use super::session::FramePublisher;
-use crate::domain::camera::{CameraInfo, CameraStatus, PixelFormat, StreamInfo};
-use crate::domain::detection::ScanFormats;
+use crate::domain::camera::{CameraCapabilities, CameraInfo, CameraStatus, PixelFormat};
+use crate::domain::detection::{ScanFormats, empty_detections};
 use crate::domain::error::{CaptureError, Issue};
-use crate::domain::frame::Frame;
+use crate::domain::frame::{Frame, swap_red_blue};
 use crate::domain::recording::RecordingState;
 use crate::platform::CameraMetrics;
 use crate::util::{env_flag, format_bytes, panic_message};
@@ -54,6 +54,10 @@ pub(super) fn run(
     match result {
         Ok(Ok(())) => {}
         Ok(Err(error)) if !stop.load(Ordering::Relaxed) => {
+            // 线程退出时录像已经由 `FfmpegRecorder::drop` 收尾；必须同时把
+            // 录像状态收敛，否则 UI 会一直认为该相机仍在录像，全局录像和
+            // 更新入口都会永久卡住。
+            publisher.set_recording(RecordingState::Idle);
             // 打开相机失败时保留 `CaptureError` 的结构化摘要/建议；
             // 其他采集错误（取帧、解码等）用带相机名的通用文案。
             let issue = match error.downcast_ref::<CaptureError>() {
@@ -76,6 +80,7 @@ pub(super) fn run(
         }
         Ok(Err(_)) => {}
         Err(payload) if !stop.load(Ordering::Relaxed) => {
+            publisher.set_recording(RecordingState::Idle);
             let detail = panic_message(payload.as_ref());
             let issue = Issue::error(
                 t!("capture.thread_exited", camera = info.short_name()),
@@ -97,6 +102,21 @@ fn report(publisher: &FramePublisher, issue: Issue) {
     publisher.report_issue(issue);
 }
 
+/// 读取能力、把读取中遇到的问题交给通知面板，并发布新能力。
+fn publish_capabilities(
+    camera: &mut nokhwa::Camera,
+    info: &CameraInfo,
+    publisher: &FramePublisher,
+) -> Arc<CameraCapabilities> {
+    let (capabilities, issues) = read_capabilities(camera, &info.name);
+    for issue in issues {
+        report(publisher, issue);
+    }
+    let capabilities = Arc::new(capabilities);
+    publisher.set_capabilities(Arc::clone(&capabilities));
+    capabilities
+}
+
 fn capture_loop(
     info: &CameraInfo,
     publisher: &FramePublisher,
@@ -113,10 +133,9 @@ fn capture_loop(
         format,
         format.frame_rate
     );
-    publisher.set_status(CameraStatus::Streaming(StreamInfo::from_format(&format)));
+    publisher.set_status(CameraStatus::Streaming);
 
-    let mut capabilities = Arc::new(read_capabilities(&mut camera, &info.name));
-    publisher.set_capabilities(Arc::clone(&capabilities));
+    let mut capabilities = publish_capabilities(&mut camera, info, publisher);
 
     let mut fps_meter = FpsMeter::default();
     let mut frame_count = 0u64;
@@ -181,7 +200,6 @@ fn capture_loop(
                             log::info!("camera {}: recording to {}", info.name, path.display());
                             recorder = Some(created);
                             publisher.set_recording(RecordingState::Recording {
-                                path,
                                 started_at: Instant::now(),
                             });
                         }
@@ -285,18 +303,43 @@ fn capture_loop(
                                     format,
                                     format.frame_rate
                                 );
-                                publisher.set_status(CameraStatus::Streaming(
-                                    StreamInfo::from_format(&format),
-                                ));
-                                capabilities = Arc::new(read_capabilities(&mut camera, &info.name));
-                                publisher.set_capabilities(Arc::clone(&capabilities));
+                                publisher.set_status(CameraStatus::Streaming);
+                                capabilities = publish_capabilities(&mut camera, info, publisher);
                                 // 旧分辨率的检测结果不能套到新画面上。
                                 if let Some(vision) = &vision {
                                     vision.clear();
                                 }
                             }
                             Err(error) => {
-                                return Err(anyhow!("reopen stream after format change: {error}"));
+                                // 新格式设置成功但出流失败：按旧格式恢复，避免
+                                // 一次驱动抖动把整台相机打进 Error。
+                                report(
+                                    publisher,
+                                    Issue::error(
+                                        t!(
+                                            "capture.format_switch_failed",
+                                            camera = info.short_name()
+                                        ),
+                                        t!(
+                                            "capture.format_switch_failed_detail",
+                                            requested = requested,
+                                            error = error
+                                        ),
+                                    )
+                                    .with_hint(t!("capture.format_switch_failed_hint")),
+                                );
+                                camera
+                                    .set_camera_requset(exact_request(to_camera_format(&format)))
+                                    .map_err(|restore| {
+                                        anyhow!(
+                                            "restore format after failed reopen ({format}): {restore}"
+                                        )
+                                    })?;
+                                camera.open_stream().map_err(|restore| {
+                                    anyhow!(
+                                        "restore stream after failed reopen ({format}): {restore}"
+                                    )
+                                })?;
                             }
                         },
                         Err(error) => {
@@ -344,8 +387,7 @@ fn capture_loop(
                             .with_hint(t!("capture.reset_controls_failed_hint")),
                         );
                     }
-                    capabilities = Arc::new(read_capabilities(&mut camera, &info.name));
-                    publisher.set_capabilities(Arc::clone(&capabilities));
+                    capabilities = publish_capabilities(&mut camera, info, publisher);
                 }
                 CameraCommand::SetControl { id, value } => {
                     let nokhwa_id = to_known_control(id);
@@ -426,23 +468,18 @@ fn capture_loop(
                     .decode_image::<RgbAFormat>()
                     .map_err(|error| anyhow!("decode {frame_format}: {error}"))?;
                 let (width, height) = image.dimensions();
+                let mut pixels = image.into_raw();
+                swap_red_blue(&mut pixels);
                 decode::DecodedFrame {
                     width,
                     height,
-                    pixels: image.into_raw(),
-                    is_bgra: false,
+                    pixels,
                 }
             }
         };
         let decode_elapsed = decode_started.elapsed();
-        // MJPEG 等路径输出 RGBA，需要统一转换为 GPUI/录像使用的 BGRA；
-        // YUYV 的 SIMD 转换器已经直接输出 BGRA，跳过整帧交换。
         let capture_fps = fps_meter.tick();
-        let mut frame = if decoded.is_bgra {
-            Frame::from_bgra(decoded.width, decoded.height, decoded.pixels, capture_fps)
-        } else {
-            Frame::from_rgba(decoded.width, decoded.height, decoded.pixels, capture_fps)
-        };
+        let frame = Frame::from_bgra(decoded.width, decoded.height, decoded.pixels, capture_fps);
         frame_count += 1;
 
         if let Some(active) = recorder.as_mut()
@@ -466,12 +503,14 @@ fn capture_loop(
         // 分析走独立线程，队列容量为 1；采集线程按 10Hz 提交，工作线程忙时直接
         // 跳过准备，保证尽量用最新画面识别，同时不拖慢取帧。
         let vision_started = Instant::now();
-        if let Some(vision) = &vision
+        let detections = if let Some(vision) = &vision
             && !scan_formats.is_empty()
         {
             vision.submit(&frame, scan_formats);
-            frame.detections = vision.latest();
-        }
+            vision.latest()
+        } else {
+            empty_detections()
+        };
         let vision_elapsed = vision_started.elapsed();
 
         if frame_count == 1 || frame_count.is_multiple_of(60) {
@@ -485,7 +524,7 @@ fn capture_loop(
         }
 
         let publish_started = Instant::now();
-        publisher.publish(frame);
+        publisher.publish(frame, detections);
         profiler.record(
             capture_wait,
             decode_elapsed,

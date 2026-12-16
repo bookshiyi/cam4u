@@ -11,7 +11,7 @@ pub mod error;
 pub mod frame;
 pub mod recording;
 
-pub use camera::{CameraId, CameraInfo, CameraStatus, StreamFormat, StreamInfo};
+pub use camera::{CameraId, CameraInfo, CameraStatus, StreamFormat};
 pub use control::{ControlId, ControlInfo, ControlKind, ControlValue};
 pub use detection::{
     Detection, DetectionKind, NormalizedPoint, NormalizedQuad, NormalizedRect, ScanFormat,

@@ -60,6 +60,25 @@ pub struct ControlInfo {
 }
 
 impl ControlId {
+    /// 所有已知控制项；新增变体时必须同步这里，标签 key 测试依赖它。
+    pub const ALL: [Self; 15] = [
+        Self::Brightness,
+        Self::Contrast,
+        Self::Hue,
+        Self::Saturation,
+        Self::Sharpness,
+        Self::Gamma,
+        Self::WhiteBalance,
+        Self::BacklightComp,
+        Self::Gain,
+        Self::Pan,
+        Self::Tilt,
+        Self::Zoom,
+        Self::Exposure,
+        Self::Iris,
+        Self::Focus,
+    ];
+
     /// 常见控制项的翻译 key；未知控制项回退到驱动名称。
     pub fn label_key(self) -> Option<&'static str> {
         match self {

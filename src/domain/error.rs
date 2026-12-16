@@ -14,7 +14,6 @@ use rust_i18n::t;
 /// 诊断 / 通知级别。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
-    Info,
     Warning,
     Error,
 }
@@ -33,7 +32,7 @@ pub struct Issue {
 }
 
 impl Issue {
-    pub fn new(severity: Severity, summary: impl Into<String>, detail: impl Into<String>) -> Self {
+    fn new(severity: Severity, summary: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
             severity,
             summary: summary.into(),
@@ -77,7 +76,6 @@ impl Issue {
         match severity {
             Severity::Error => log::error!("{}", self.log_text()),
             Severity::Warning => log::warn!("{}", self.log_text()),
-            Severity::Info => log::info!("{}", self.log_text()),
         }
     }
 }

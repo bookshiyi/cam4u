@@ -3,7 +3,7 @@
 //! 这一层只处理 `RenderImage` 与归一化检测坐标到屏幕坐标的映射，
 //! 不持有相机状态；磁贴生命周期仍由 [`super::camera_tile::CameraTile`] 管理。
 
-use std::sync::{Arc, LazyLock, Mutex, Once};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
@@ -17,9 +17,6 @@ use crate::ui::theme;
 
 /// 调试坐标日志的节流时间。
 static LAST_DETECTION_LOG: Mutex<Option<Instant>> = Mutex::new(None);
-/// 调试开关只读取一次环境变量，避免渲染热路径反复访问环境。
-static DEBUG_DETECTIONS: LazyLock<bool> =
-    LazyLock::new(|| crate::util::env_flag("CAM4U_DEBUG_DETECTIONS"));
 
 /// 绘制当前画面，并在实际画面区域内叠加检测框和识别文字。
 pub(super) fn render_surface(
@@ -119,7 +116,7 @@ fn log_detection_coordinates(
     image: Bounds<Pixels>,
     detections: &[Detection],
 ) {
-    if !*DEBUG_DETECTIONS {
+    if !crate::util::debug_detections() {
         return;
     }
     let Ok(mut last) = LAST_DETECTION_LOG.lock() else {

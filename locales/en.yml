@@ -42,9 +42,6 @@ tile:
   invalid_frame_summary: "Camera %{camera} returned an invalid frame"
   invalid_frame_detail: "%{width}x%{height} pixel buffer is %{actual} bytes, expected %{expected} bytes."
   invalid_frame_hint: "The frame was skipped. If the preview stays blank, try another format or click Retry."
-  bad_image_summary: "Camera %{camera} frame cannot be displayed"
-  bad_image_detail: "Decoded frame data does not match the image size."
-  bad_image_hint: "Try another format or click Retry to reconnect the camera."
   connecting: "Connecting"
   error: "Error"
   recording_error: "Recording error"
@@ -160,6 +157,10 @@ capture:
   set_control_failed: "Camera %{camera} failed to change a control"
   set_control_failed_detail: "%{control}: %{error}"
   set_control_failed_hint: "The control may be locked by the driver or unavailable in the current format."
+  formats_unavailable: "Camera %{camera} did not report its supported formats"
+  formats_unavailable_hint: "Resolution / format dropdowns may be incomplete. Click Retry to reconnect the camera."
+  controls_unavailable: "Camera %{camera} did not report its adjustable controls"
+  controls_unavailable_hint: "The settings panel may be incomplete. Click Retry to reconnect the camera."
   recording_interrupted: "Recording for camera %{camera} was interrupted"
   recording_interrupted_hint: "Check the ffmpeg process and disk space, then start recording again."
 
@@ -194,6 +195,9 @@ actions:
 app:
   scan_sync_failed: "Barcode settings sync failed (cameras: %{count})"
   scan_sync_hint: "These cameras may have stopped. Click Retry on the preview to reconnect."
+  recording_stopped_removed: "Recording stopped: camera %{camera} was removed"
+  recording_stopped_removed_detail: "The active recording was closed because the preview was removed."
+  recording_stopped_removed_hint: "Check the cam4u folder in your Pictures directory for the video file."
 
 util:
   unknown_panic: "unknown error"
