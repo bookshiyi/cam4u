@@ -6,6 +6,7 @@
 
 mod capabilities;
 mod decode;
+mod ffmpeg;
 mod fps;
 mod frame_size;
 mod nokhwa;
