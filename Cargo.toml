@@ -108,3 +108,10 @@ codegen-units = 1
 [profile.dev.package.zxing-cpp]
 opt-level = 3
 debug = false
+
+# nokhwa 0.10.11 的 macOS 后端把帧率格式的 fourcc 过滤写反了（`!=` 应为
+# `==`），导致 `compatible_camera_formats()` 在 FaceTime 相机上返回空列表，
+# UI 的分辨率 / 帧率 / 图像格式下拉框全空。上游最新版本仍是 0.10.11，
+# 所以以内联补丁维护，说明见 vendor/nokhwa/README.cam4u.md。
+[patch.crates-io]
+nokhwa = { path = "vendor/nokhwa" }
