@@ -80,12 +80,16 @@ impl FfmpegRecorder {
         height: u32,
         fps: f32,
     ) -> io::Result<Self> {
+        // 先解析 ffmpeg 再建目录：找不到时不去创建空的输出目录。
+        let bin = super::ffmpeg::resolve()
+            .map_err(|error| io::Error::new(io::ErrorKind::NotFound, error.to_string()))?;
+
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
 
         let args = FfmpegArgs::new(mjpeg_input, width, height, fps);
-        let mut command = Command::new("ffmpeg");
+        let mut command = Command::new(bin);
         command
             .args(args.as_slice())
             .arg(path)

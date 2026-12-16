@@ -146,7 +146,7 @@ capture:
   recording_unfinalized_hint: "The previous recording file may be incomplete, but new recordings are unaffected."
   recording_start_failed: "Camera %{camera} could not start recording"
   recording_start_failed_detail: "%{path}: %{error}"
-  recording_start_failed_hint: "Make sure ffmpeg is installed and on PATH, and that the output directory is writable."
+  recording_start_failed_hint: "Install ffmpeg (e.g. `brew install ffmpeg` on macOS) or set CAM4U_FFMPEG to its path, and make sure the output directory is writable."
   recording_write_failed: "Camera %{camera} failed to write the recording file"
   recording_write_failed_hint: "The recording may be incomplete. Check disk space and output directory permissions, then record again."
   format_switch_recording: "Camera %{camera} could not finish the previous recording before switching format"

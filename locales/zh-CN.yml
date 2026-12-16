@@ -146,7 +146,7 @@ capture:
   recording_unfinalized_hint: "上一段录像文件可能不完整，但不会影响新的录像。"
   recording_start_failed: "相机 %{camera} 无法开始录像"
   recording_start_failed_detail: "%{path}：%{error}"
-  recording_start_failed_hint: "请确认已安装 ffmpeg 并位于 PATH 中，同时检查输出目录是否可写。"
+  recording_start_failed_hint: "请安装 ffmpeg（macOS 可 `brew install ffmpeg`），或设置 CAM4U_FFMPEG 指向可执行文件；同时确认输出目录可写。"
   recording_write_failed: "相机 %{camera} 的录像文件写入失败"
   recording_write_failed_hint: "录像可能不完整。请检查磁盘空间和输出目录权限，然后重新录像。"
   format_switch_recording: "相机 %{camera} 切换格式前未能正常结束录像"

@@ -81,7 +81,7 @@ macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app
 ## 快速开始
 
 Linux 需要 V4L2、Vulkan，以及 Wayland 或 X11；macOS / Windows 通过 nokhwa 使用系统相机后端。
-录像需要系统安装 `ffmpeg`（在 `PATH` 中）；非 MJPEG 录像使用 `-fps_mode`，需要 ffmpeg 5.0+。
+录像需要系统安装 `ffmpeg`（5.0+，非 MJPEG 录像用到 `-fps_mode`）。程序会依次在 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`/usr/bin` 与 `PATH` 中查找（Windows 只查 `PATH`）；也可用 `CAM4U_FFMPEG` 指定路径。
 Rust 版本要求 1.100+。
 条形码检测使用 `zxing-cpp` 的 bundled 构建，首次编译会同时编译 C++ 源码，时间会比之前长。
 
@@ -311,6 +311,7 @@ src/
 │   ├── session.rs          # 会话生命周期 + 最新帧邮箱
 │   ├── decode.rs           # MJPEG / YUYV → RGBA
 │   ├── recording.rs        # ffmpeg 子进程录像
+│   ├── ffmpeg.rs           # 定位 ffmpeg（固定目录优先，其次 PATH）
 │   ├── capabilities.rs     # 格式组合去重/排序/打开优先级
 │   ├── fps.rs              # 平滑帧率
 │   ├── frame_size.rs       # 原始帧期望长度
