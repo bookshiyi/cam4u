@@ -20,7 +20,8 @@ CI 和 release 都在 3 个 OS × 2 种架构上使用 GitHub 原生 ARM / x86 r
 Linux x86 使用 `ubuntu-latest`、Linux ARM 使用 `ubuntu-26.04-arm`；Windows x86 使用
 `windows-latest`、Windows ARM 使用 `windows-11-arm`；macOS 使用 `macos-latest`，Intel Mac
 使用 `macos-26-intel`。`fmt` / `test` / `clippy` 只在 `linux-x86_64` 的 `lint` / `test` job
-跑一次；所有平台各自做 debug 编译。相机采集本身仍需在对应硬件上人工验证。
+跑一次；CI 的 build 环节各平台做 debug 编译，release 流水线使用 release profile。
+相机采集本身仍需在对应硬件上人工验证。
 
 | 平台 | CI 覆盖 | 相机采集 |
 | --- | --- | --- |
@@ -49,7 +50,7 @@ macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app
 - 每个相机信息条提供分辨率 / 帧率 / 格式 三个下拉框（共享相机真实 capabilities 约束）；信息条不再单独显示 FPS 文本，FPS 并入右侧指标面板；下拉框右侧的设置图标是打开设置面板的唯一入口，设置面板从右侧以与左侧栏一致的整列容器弹出；打开面板时该相机会自动成为主画面
 - 每相机 CPU / GPU / 内存占用统计：最近一分钟 FPS / CPU / GPU / RAM 历史曲线（基于 gpui-kit 的 `LineChart`；每相机 CPU 采样目前仅在 Linux 实现）
   - 始终显示在相机信息条右侧，不再提供 Stats 隐藏/展开按钮
-  - CPU：采集线程的 `/proc/self/task/<tid>/stat` 差值
+  - CPU：采集线程的 `/proc/self/task/<tid>/stat` 差值；其他平台目前显示 `N/A`
   - GPU：Linux 直接读 DRM fdinfo；Windows 用 `sysinfo` 的 GPU Engine 计数器，macOS 用 `sysinfo` 的 IORegistry/IOAccelerator 累计时间；进程 GPU 占用再按「分辨率 × 帧率」分摊到各相机（单相机数值为估算）
   - RAM：按采集线程归属的 Rust 堆内存（`tracking-allocator` 分配组；不含内核 mmap 缓冲、GPU 纹理和 ffmpeg 子进程）
 - 左侧栏底部应用资源汇总栏：整个应用的实时 FPS / CPU / GPU / RAM 和最近一分钟曲线
@@ -58,7 +59,7 @@ macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app
 - 指标实现尽量复用上游：GPU 在非 Linux 用 [sysinfo](https://crates.io/crates/sysinfo)（Windows GPU Engine / macOS IOAccelerator）、Linux 直接读 DRM fdinfo，堆内存用 [tracking-allocator](https://crates.io/crates/tracking-allocator)，图表用 gpui-kit 的 `LineChart`，性能 HUD 用 `gpui-fps`
 - `gpui-fps` HUD 固定在整个窗口右上角，始终显示；展开时显示 FPS / INTERVAL / FRAME / P95 / DROP / GPU / CPU / MEM 和滚动帧曲线，保留 240 帧历史和 250ms 资源刷新；点击折叠，右键切换 MAX / Observed
 - 设备自动检测：每 2 秒检查插拔；左侧栏上方的相机列表复选框选择启用哪些相机，未启用的相机不采集、不显示
-- 左侧栏：上方相机列表、相机列表下方的扫码检测码制选择（可逐项勾选 Code 128 / Code 39 / Code 93 / EAN / UPC / ITF / Codabar / 二维码，也可一键全部 / 一维码 / 二维码 / 关闭）、中间截图/录像操作、下方应用资源图表
+- 左侧栏：上方相机列表、相机列表下方的扫码检测码制选择（可逐项勾选 Code 128 / Code 39 / Code 93 / EAN-13 / EAN-8 / UPC-A / UPC-E / ITF / Codabar / 二维码，也可一键全部 / 一维码 / 二维码 / 关闭）、中间截图/录像操作、下方应用资源图表
 - 单相机异常可在磁贴内点击“重试”，禁用其他相机释放带宽后会自动重试失败相机
 - 统一的错误处理：采集、录像、截图、格式切换和相机控制错误都会生成同一条 `Issue`
   （摘要 + 技术原因 + 处理建议），界面和日志使用同一份文案；致命相机错误显示在磁贴内，
@@ -82,7 +83,7 @@ macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app
 ## 快速开始
 
 Linux 需要 V4L2、Vulkan，以及 Wayland 或 X11；macOS / Windows 通过 nokhwa 使用系统相机后端。
-录像需要系统安装 `ffmpeg`（5.0+，非 MJPEG 录像用到 `-fps_mode`）。程序会依次在 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`/usr/bin` 与 `PATH` 中查找（Windows 只查 `PATH`）；也可用 `CAM4U_FFMPEG` 指定路径。
+录像需要系统安装 `ffmpeg`（5.0+，非 MJPEG 录像用到 `-fps_mode`）。程序会依次在 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`/usr/bin` 与 `PATH` 中查找（Windows 只查 `PATH`）；也可用 `CAM4U_FFMPEG` 指定路径。显式指定的路径不可执行时不会回退到其他 ffmpeg，而是直接报错。
 Rust 版本要求 1.100+。
 条形码检测使用 `zxing-cpp` 的 bundled 构建，首次编译会同时编译 C++ 源码，时间会比之前长。
 
@@ -130,8 +131,9 @@ cargo install just
 
 just --list      # 查看全部命令
 just check       # fmt check + clippy + test
-just ci          # 按 CI 的阶梯顺序跑一遍（含发布链路的静态校验）
+just ci          # 按 CI 的阶梯顺序跑一遍（含发布链路的静态校验，不含 actionlint）
 just verify-inputs             # 只跑发布链路的静态校验（脚本语法、清单、workflow 引用）
+just lint-workflows            # 用 actionlint 检查 workflow 语义（需联网下载固定版本）
 just release-check v<version>  # 复现发布 tag 判定（tag 必须已存在）
 just run      # 启动应用
 just probe    # 相机/格式诊断
@@ -156,7 +158,8 @@ Linux / Windows 按 `ctrl-shift-i`，macOS 按 `cmd-alt-i` 开关。
 
 上面的 `CAM4U_*` 环境变量是 shell 语法；Windows PowerShell 下请用
 `$env:CAM4U_PROFILE=1` 这类写法。
-`CAM4U_PROFILE` / `CAM4U_DISABLE_VISION` / `CAM4U_UPDATE_DEV` 接受 `1/true/yes/on` 作为开启值，`0/false/no/off` 视为关闭。
+`CAM4U_PROFILE` / `CAM4U_DISABLE_VISION` / `CAM4U_DEBUG_DETECTIONS` / `CAM4U_UPDATE_DEV`
+接受 `1/true/yes/on` 作为开启值，`0/false/no/off` 视为关闭。
 
 查看当前设备与支持格式：
 
@@ -206,7 +209,8 @@ Linux / Windows 解压后直接运行 `cam4u`（Windows 为 `cam4u.exe`）；mac
 `cam4u.app`，首次启动会请求相机权限。Linux 归档里的 `share/` 是桌面入口和图标，
 直接运行二进制时可以忽略，想装进菜单就复制到 `~/.local/share/`。
 
-Linux 还会额外生成发行版安装包，由 `package.yml` 的 Linux job 自动构建：
+Linux 还会额外生成发行版安装包：deb / rpm 由 `package.yml` 的 `linux` job 构建，
+AppImage 由独立的 `appimage` job 在对应架构的 runner 上构建：
 
 | 资产 | 适用 |
 | --- | --- |
@@ -273,7 +277,7 @@ gh variable set PUBLISH_AUR --body true --repo bookshiyi/cam4u
 
 整条发布流水线只接受 `vX.Y.Z` 形式的正式版 tag（版本号会直接进 `pkgver`、`source` URL
 和安装包文件名）。预发布 tag（`v0.3.0-rc.1`）会在 `verify` 环节被拒绝，且不会产出任何
-资产——目前只有 `AUR`、`WinGet` 和 `latest.json` 都用不到预发布版本，等需要时再一起处理。
+资产——`AUR`、`WinGet` 和 `latest.json` 当前都不使用预发布版本，等需要时再一起处理。
 
 发布完成后，workflow 会先通过和该 tag 绑定的
 `releases/download/<tag>/latest.json` 拉一次清单，并逐个下载资产核对 SHA-256，
@@ -322,8 +326,8 @@ Windows 侧除了 GitHub Release 的 zip 和 WinGet，还会提交到 Microsoft 
    年龄分级和商店信息）。商店 CLI 不支持"从未发布过的应用"的首次建 listing，
    直接跑会报 `first submission ... not supported`；留在草稿里的提交也会让 CLI
    拒绝上传（"submissions created in Partner Center"）。
-2. **手工这一版的版本号要低于第一个 CI 版本**（例如先手工发 `0.2.4`，然后从 tag
-   `v0.2.5` 开始交给 CI）。否则 CI 第一次提交会因为"版本必须递增"被拒。
+2. **手工这一版的版本号要低于第一个 CI 版本**（先手工发一个较低版本，再从下一个
+   tag 开始交给 CI）。否则 CI 第一次提交会因为"版本必须递增"被拒。
 3. 拿到产品 ID 和包标识后，按上表配置变量和 secret，把 `PUBLISH_MSSTORE` 设为 `true`。
 
 此后每次 tag 都会自动提交。几个实现上的取舍和限制：
@@ -407,7 +411,7 @@ src/
 │   ├── pipeline.rs         # 采集线程主循环 + vision worker 提交
 │   ├── profile.rs          # 可选预览分段计时
 │   ├── session.rs          # 会话生命周期 + 最新帧邮箱
-│   ├── decode.rs           # MJPEG / YUYV → RGBA
+│   ├── decode.rs           # MJPEG / YUYV → BGRA（统一 GPUI 字节序）
 │   ├── recording.rs        # ffmpeg 子进程录像
 │   ├── ffmpeg.rs           # 定位 ffmpeg（固定目录优先，其次 PATH）
 │   ├── capabilities.rs     # 格式组合去重/排序/打开优先级
@@ -495,10 +499,10 @@ Canvas 绘制图像 + 绿色旋转框 + 随框旋转的识别文字
 
 已经接入自动检测，不需要手动画框：
 
-1. **检测/识别**：`vision::decode` 使用 [zxing-cpp](https://crates.io/crates/zxing-cpp) 识别 Code 128 / Code 39 / Code 93 / EAN / UPC / ITF / Codabar / QR；左侧栏的扫码设置面板可以逐个开关码制，把检测限制到具体格式，也可以完全关闭。
+1. **检测/识别**：`vision::decode` 使用 [zxing-cpp](https://crates.io/crates/zxing-cpp) 识别 Code 128 / Code 39 / Code 93 / EAN-13 / EAN-8 / UPC-A / UPC-E / ITF / Codabar / QR；左侧栏的扫码设置面板可以逐个开关码制，把检测限制到具体格式，也可以完全关闭。
 2. **旋转框**：上游返回四角坐标，`Detection.quad` 保存归一化四角框，UI 用描边路径绘制绿色旋转框。
 3. **低清晰度**：开启 `return_errors`；上游能找到候选位置但解不出内容时，只画黄色候选框、不显示文本。找不到就返回空，避免假 ROI。
-4. **数据流**：`VisionWorker` 独立线程分析，结果写入 `Frame::detections`；重叠的重复框/候选框会先合并，UI 再在条码长边上方或下方绘制识别内容（空间不足时换边，并夹在画面内）；长文本在当前画面可用宽度内尽量单行显示，超出才换行（最多 6 行）；文字和底色框沿长边旋转，底色严格包住文字并在框内居中。标签会避开所有检测框，保持固定间距；两侧都被占用时跳过标签，而不是遮住框线。
+4. **数据流**：`VisionWorker` 独立线程分析，结果随 `CameraSnapshot.detections` 交给 UI（不写回 `Frame`，因为分析可能落后于当前画面）；重叠的重复框/候选框会先合并，UI 再在条码长边上方或下方绘制识别内容（空间不足时换边，并夹在画面内）；长文本在当前画面可用宽度内尽量单行显示，超出才换行（最多 6 行）；文字和底色框沿长边旋转，底色严格包住文字并在框内居中。标签会避开所有检测框，保持固定间距；两侧都被占用时跳过标签，而不是遮住框线。
 5. **坐标**：`Detection.rect` 是裁剪到 0..1 的轴对齐外接框；`Detection.quad` 是实际旋转四角框，边缘点可能略超出 0..1，由 Canvas 绘制时裁剪。
 
 测试覆盖：
@@ -508,9 +512,9 @@ Canvas 绘制图像 + 绿色旋转框 + 随框旋转的识别文字
 - 旋转 90° 后验证返回四角框是倾斜的，而不是横平竖直；
 - 极小/模糊条码不产生覆盖大半画面的假 ROI；
 - `domain/camera.rs` 的单元测试覆盖格式组合规则；`tests/domain_rules.rs` 覆盖控制值裁剪和帧校验，`tests/camera_registry.rs` 覆盖设备发现差量，不依赖硬件或 UI。
-- `tests/consistency.rs` 校验中英文文案 key 树、代码里的字面量 `t!` key、README 架构树和模块依赖方向是否一致，防止文档、文案与分层漂移。
-
-> 低分辨率/强模糊的条码可能完全检测不到。这时优先提高相机分辨率、缩短曝光、改善对焦或让条码占画面更大比例，而不是继续堆图像算法。
+- `tests/consistency.rs` 校验中英文文案 key 树、代码里的字面量 `t!` key、动态控件 key、
+  README 架构树中的源文件列表、语言枚举与 locale 文件、模块依赖方向是否一致，
+  防止文档、文案与分层漂移。
 
 ## 已知限制
 
@@ -519,3 +523,7 @@ Canvas 绘制图像 + 绿色旋转框 + 随框旋转的识别文字
 - macOS 发布包使用 `cam4u.app` + `Info.plist` 申请相机权限；未做 Developer ID 签名/notarization，首次打开可能需要在系统设置中手动允许。
 - 每帧在 CPU 上解码；相机数量很多或分辨率很高时可考虑 GPU 解码/上传。
 - 低分辨率/强模糊条码可能完全检测不到，或只能返回候选框；优先提高分辨率、曝光和对焦，而不是继续堆图像算法。
+
+## 许可证
+
+本项目使用 [Apache License 2.0](LICENSE)。
