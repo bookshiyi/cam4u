@@ -5,7 +5,6 @@ sidebar:
   save_all_tooltip: "Save one PNG from each camera"
   stop_all_record: "Stop all recordings"
   start_all_record: "Start recording on all live cameras"
-  back_to_grid: "Back to grid"
 
 empty:
   no_camera_selected: "No camera selected"

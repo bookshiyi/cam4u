@@ -443,7 +443,19 @@ impl Cam4uApp {
         self.set_focused(None, cx);
     }
 
+    /// 点击预览区空白处：优先关闭右侧设置面板；面板未打开时从聚焦视图回到网格。
+    pub(crate) fn handle_preview_blank_click(&mut self, cx: &mut Context<Self>) {
+        if self.settings.take().is_some() {
+            cx.notify();
+        } else {
+            self.show_grid(cx);
+        }
+    }
+
     pub(crate) fn open_settings(&mut self, device: &CameraId, cx: &mut Context<Self>) {
+        // 打开设置面板时同时把该相机提升为主画面，复用单击预览的聚焦逻辑；
+        // 面板关闭后仍保持这个主次布局，直到用户点击主画面或预览空白处回到网格。
+        self.set_focused(Some(device.clone()), cx);
         self.settings = Some(device.clone());
         cx.notify();
     }
@@ -644,9 +656,5 @@ impl Cam4uApp {
 
     pub(crate) fn has_frames(&self) -> bool {
         self.cameras.iter().any(|tile| tile.has_image())
-    }
-
-    pub(crate) fn is_focused(&self) -> bool {
-        self.focused.is_some()
     }
 }

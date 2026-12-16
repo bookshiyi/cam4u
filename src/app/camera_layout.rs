@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use gpui_kit::{Animation, AnimationExt, AnyElement, Context, div, prelude::*, px};
+use gpui_kit::{Animation, AnimationExt, AnyElement, Context, SharedString, div, prelude::*, px};
 
 use super::Cam4uApp;
 use super::camera_tile::CameraTile;
@@ -159,11 +159,18 @@ pub(super) fn animated_camera_layout(
                     };
 
                     div()
+                        .id(SharedString::from(format!(
+                            "camera-slot-{}",
+                            camera.info.id
+                        )))
                         .absolute()
                         .left(px(from.x))
                         .top(px(from.y))
                         .w(px(from.width))
                         .h(px(from.height))
+                        // 磁贴范围内的点击不再冒泡到预览区，避免误触“空白处”逻辑。
+                        // 画面自身的点击处理已先于这里执行。
+                        .on_click(|_, _, cx| cx.stop_propagation())
                         .child(div().size_full().p(padding).child(tile))
                         .with_animation(
                             format!("camera-layout-{animation}-{}", camera.info.id),

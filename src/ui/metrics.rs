@@ -4,7 +4,6 @@
 
 use gpui_kit::component::chart::LineChart;
 use gpui_kit::{AnyElement, Hsla, SharedString, div, prelude::*, px};
-use rust_i18n::t;
 
 use crate::ui::theme;
 
@@ -194,7 +193,7 @@ pub(crate) fn metrics_row(
         .into_any_element()
 }
 
-/// 左侧栏底部「应用资源」汇总栏：整个应用的实时值 + 最近一分钟曲线。
+/// 左侧栏底部的应用资源汇总栏：整个应用的实时值 + 最近一分钟曲线。
 pub(crate) fn metrics_column(current: MetricsPoint, history: &MetricsHistory) -> AnyElement {
     let gpu_label = format_gpu(current.gpu, current.gpu_available, false);
     div()
@@ -203,16 +202,8 @@ pub(crate) fn metrics_column(current: MetricsPoint, history: &MetricsHistory) ->
         .gap_3()
         .w_full()
         .min_w_0()
-        .child(
-            div()
-                .flex_none()
-                .text_xs()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(theme::muted())
-                .child(t!("metrics.app_resources").to_string()),
-        )
         // 应用 CPU 是多线程总和，可能超过 100%，因此使用自适应纵轴。
-        .children(metric_cards("all", current, history, 42.0, None, gpu_label))
+        .children(metric_cards("all", current, history, 28.0, None, gpu_label))
         .into_any_element()
 }
 
