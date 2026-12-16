@@ -1,107 +1,117 @@
 name: Publish
 
+# 环节：publish。回答"对外的 Release 正确吗"。
+# 汇总 package 环节的全部资产 → 断言资产集合 → 生成 latest.json →
+# 出构建来源证明 → 创建/修补 GitHub Release → 用线上地址回验。
+# 这里不再调用 mac 工具，所以可以跑在最便宜的 ubuntu runner 上。
+
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_call:
+    inputs:
+      tag:
+        description: "要发布的 release tag，例如 v0.2.4"
+        required: true
+        type: string
+      version:
+        description: "版本号，形如 0.2.4（不带 v）"
+        required: true
+        type: string
 
 permissions:
+  # 被调用的 workflow 只能收窄权限；真正的写权限由 release.yml 的 caller job 授予。
   contents: read
 
-# 同一个 tag 的发布串行执行：AUR/WinGet 都用固定包名，并发会互相覆盖。
-concurrency:
-  group: publish-${{ github.ref_name }}
-  cancel-in-progress: false
-
 jobs:
-  # 发布前先跑和 CI 相同的完整检查；失败则不会进入构建/发布。
-  integrity:
-    name: integrity (linux-x86_64)
-    uses: ./.github/workflows/integrity.yml
-
-  # 版本校验放在多平台构建之前：tag 写错时不要白跑 6 个平台的构建。
-  preflight:
-    name: verify tag
-    needs: integrity
+  publish:
+    name: publish
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Verify version matches tag
-        shell: bash
-        run: bash .github/packaging/release/check-version.sh
-
-  # 发布用 release 模式做多平台编译，产物是裸二进制。
-  build:
-    name: build
-    needs: [integrity, preflight]
-    uses: ./.github/workflows/build.yml
-    with:
-      profile: release
-
-  # 打包 + 生成来源证明 + 创建 GitHub Release。
-  release:
-    name: publish release
-    needs: build
+    timeout-minutes: 20
     permissions:
       contents: write
       id-token: write
       attestations: write
-    uses: ./.github/workflows/release.yml
-
-  winget-gate:
-    name: check winget token
-    runs-on: ubuntu-latest
-    outputs:
-      enabled: ${{ steps.check.outputs.enabled }}
     steps:
-      - id: check
-        env:
-          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+      - uses: actions/checkout@v7
+
+      - name: Download Linux assets
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-dist
+          path: dist
+
+      - name: Download macOS assets
+        uses: actions/download-artifact@v8
+        with:
+          name: macos-dist
+          path: dist
+
+      - name: Download Windows assets
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-dist
+          path: dist
+
+      # package 环节在没有 AppImage 目标时会跳过矩阵；这里的下载也必须跟着跳过，
+      # 否则 pattern 匹配不到 artifact 会直接失败。
+      - name: Check whether AppImages are expected
+        id: targets
+        shell: bash
         run: |
-          if [ -n "$WINGET_TOKEN" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if jq -e 'any(.[]; .installers | index("appimage"))' \
+              .github/packaging/targets.json >/dev/null; then
+              echo "appimage=true" >> "$GITHUB_OUTPUT"
           else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
+              echo "appimage=false" >> "$GITHUB_OUTPUT"
           fi
 
-  winget:
-    name: publish winget
-    needs: [release, winget-gate]
-    # 首次发布前需要手动提交一版 manifest；配置 WINGET_TOKEN 后自动更新。
-    if: ${{ needs.winget-gate.outputs.enabled == 'true' }}
-    permissions:
-      contents: read
-    uses: ./.github/workflows/winget.yml
-    with:
-      tag: ${{ github.ref_name }}
-    secrets: inherit
+      - name: Download AppImages
+        if: steps.targets.outputs.appimage == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: appimage-*
+          path: dist
+          merge-multiple: true
 
-  aur-gate:
-    name: check AUR secrets
-    runs-on: ubuntu-latest
-    outputs:
-      enabled: ${{ steps.check.outputs.enabled }}
-    steps:
-      - id: check
+      # 期望集合由 targets.json 推导，不再手写一份资产清单去和别处对齐。
+      - name: Verify asset set
+        shell: bash
         env:
-          AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
-          AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
-          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-        run: |
-          if [ -n "$AUR_USERNAME" ] && [ -n "$AUR_EMAIL" ] && [ -n "$AUR_SSH_PRIVATE_KEY" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          fi
+          VERSION: ${{ inputs.version }}
+        run: python3 .github/packaging/verify/expected-assets.py check "$VERSION" dist
 
-  aur:
-    name: publish AUR
-    needs: [release, aur-gate]
-    # 配好 AUR_USERNAME / AUR_EMAIL / AUR_SSH_PRIVATE_KEY 后自动更新 cam4u-bin。
-    if: ${{ needs.aur-gate.outputs.enabled == 'true' }}
-    permissions:
-      contents: read
-    uses: ./.github/workflows/aur.yml
-    with:
-      tag: ${{ github.ref_name }}
-    secrets: inherit
+      - name: Generate update manifest
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: >-
+          python3 .github/packaging/publish/gen-update-manifest.py
+          dist "$VERSION" "$TAG" "$REPO"
+
+      # 官方 action：为每个发布产物生成 SLSA 构建来源证明，
+      # 用户可用 `gh attestation verify <file> --repo bookshiyi/cam4u` 校验。
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/*
+
+      - name: Create or repair release
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: bash .github/packaging/publish/create-release.sh "$TAG" dist "$REPO"
+
+      # 发布后用客户端真正会访问的地址再验一遍，尽早发现 latest.json、
+      # 资产命名或上传遗漏的问题。只有本次 tag 仍是最新版本时才验证 /latest/ 别名。
+      - name: Verify published update manifest
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+          IS_LATEST: ${{ steps.release.outputs.is_latest }}
+        run: bash .github/packaging/verify/verify-release.sh "$TAG" "$REPO"

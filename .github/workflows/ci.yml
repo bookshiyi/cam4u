@@ -1,30 +1,48 @@
 name: CI
 
+# 触发层：只声明"什么时候跑"和"怎么串"，不含任何业务步骤。
+# 所有实际工作都在复用层（verify / check / build）里。
+
 on:
   push:
-    # 所有分支都跑；标签（v*）触发 publish.yml。
+    # 所有分支都跑；标签（v*）由 release.yml 接管。
     branches: ["**"]
   pull_request:
 
 # 同一分支/PR 只保留最新一次运行；用 head_ref || ref_name 把
 # “向分支 push”和“该分支的 PR”归到同一个组，避免同一次提交跑两遍。
+#
+# 组名里带上 head 仓库：fork PR 的分支名是外部可控的，只按分支名分组时，
+# 一个叫 main 的 fork 分支会取消 main 上正在跑的 CI。
+# 注意不要加 event_name——同仓库的 push 与该分支的 PR 必须落进同一个组才能去重。
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  group: >-
+    ci-${{ github.workflow }}-${{
+    github.event.pull_request.head.repo.full_name || github.repository }}-${{
+    github.head_ref || github.ref_name }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  # 先在一个平台完成完整检查；失败就不进入多平台编译。
-  integrity:
-    name: integrity (linux-x86_64)
-    uses: ./.github/workflows/integrity.yml
+  # L0：零编译的契约校验，失败得最快。
+  verify:
+    name: verify
+    uses: ./.github/workflows/verify.yml
+    with:
+      mode: ci
 
-  # 普通 CI 只做多平台 debug 编译，不发布。
+  # L1 + L2：lint → test。都在一个 Linux 平台上完成。
+  check:
+    name: check
+    needs: verify
+    uses: ./.github/workflows/check.yml
+
+  # L3：多平台 debug 编译，只验证"在别的 OS 上也能编出来、链接起来"，不发布。
   build:
     name: build
-    needs: integrity
+    needs: check
     uses: ./.github/workflows/build.yml
     with:
       profile: debug

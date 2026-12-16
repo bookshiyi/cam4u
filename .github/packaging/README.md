@@ -1,35 +1,91 @@
 # .github/packaging
 
-CI 和发布相关的脚本、静态资源。运行时业务代码不依赖这里。
+CI 和发布相关的脚本、模板。运行时业务代码不依赖这里。
 
-| 路径 | 用途 |
+目录就是**环节名**：每个目录对应发布流水线里的一个阶段，平台差异是文件名后缀，
+不是目录层级。这样"这个脚本归谁管"和"哪一步炸了"都能从路径直接读出来。
+
+| 目录 | 对应 workflow | 职责 |
+| --- | --- | --- |
+| `verify/` | `verify.yml` | 只读校验：tag、版本、静态输入、发布状态、分发凭据 |
+| `archive/` | `package.yml` | 把二进制打成交付归档（tar.gz / zip / .app） |
+| `package/` | `package.yml` | 把二进制打成安装包（deb / rpm / AppImage） |
+| `publish/` | `publish.yml`、`publish-aur.yml`、`publish-winget.yml`、`publish-msstore.yml` | 对外不可逆动作：创建 Release、渲染 PKGBUILD |
+| `templates/` | 上面多个环节 | 静态输入：nfpm.yaml、desktop 文件、Info.plist、PKGBUILD、winget 清单模板、MSIX 清单模板 |
+
+## targets.json 是唯一真源
+
+`targets.json` 描述"这次发布要支持哪些目标"。下面三处都从它推导，不再各写一份：
+
+- `build.yml` 的编译矩阵
+- `package.yml` 的 AppImage 矩阵
+- `verify/expected-assets.py` 的期望资产集合（publish 环节据此断言 `dist/`）
+
+新增架构主要改这一个文件。但打包器自身还有假设：`package-deb-rpm.sh` 对每个 linux
+二进制无条件产出 deb + rpm，AppImage 必须在对应架构的 runner 上打，所以改 `installers`
+时要连打包器一起看。如果实际产出和它推导出的集合不一致，publish 环节会在上传前失败，
+而不是让用户装不上。
+
+## 脚本约定
+
+- **参数显式传入**，不读 `GITHUB_REF_NAME` 这类环境变量。`verify/`、`archive/`、
+  `package/`、`publish/` 的脚本都能从仓库任意位置直接跑；只有 `install-nfpm.sh` 和
+  `install-appimagetool.sh` 是 CI 专用（需要 sudo 和 `GITHUB_ENV`）。
+- MSIX 清单里的商店标识只来自环境变量，仓库里不存任何 Partner Center 的值。
+- **stdout 是数据，stderr 是日志**。需要给 workflow 传值的脚本（`verify-tag.sh`、
+  `verify-release-state.sh`、`is-latest.sh`、`resolve-publishers.sh`）只在 stdout
+  输出结果。
+- 每个脚本只断言"至少拿到一个输入"；**确切的架构集合由 `expected-assets.py`
+  按 `targets.json` 校验**，避免数量写在两处。
+- 所有脚本都会被 `verify/verify-inputs.sh` 做 `bash -n`，Python 会被 `compile()` 检查，
+  workflow 内联的 PowerShell 和 `.ps1` 交给 PowerShell 自己的 parser 检查。
+  缺 `pwsh` 或 PyYAML 时这两项会跳过——结论行会明确写出 `SKIPPED`，不会伪装成通过。
+
+## 各环节内容
+
+`verify/`
+
+| 文件 | 用途 |
 | --- | --- |
-| `release/package.sh` | 把 `binaries/` 打成发布归档，并校验 `dist/` 的资产集合 |
-| `release/check-version.sh` | 校验 tag 与 `Cargo.toml` 版本一致 |
-| `release/verify-published.sh` | 发布后重试校验线上 `latest.json` |
-| `release/gen_manifest.py` | 从 `dist/` 的最终归档生成 `latest.json` |
-| `release/verify_manifest.py` | 校验 `latest.json` 的版本、`notes_url` 和资产可达性 |
-| `linux/build-packages.sh` | 用 nfpm 生成 `.deb` / `.rpm`（含架构与 glibc 下限校验） |
-| `linux/build-appimage.sh` | 用 appimagetool 生成 AppImage |
-| `linux/nfpm.yaml` | deb / rpm 的元数据与依赖 |
-| `linux/cam4u.desktop` | freedesktop 桌面入口 |
-| `aur/PKGBUILD` | AUR `cam4u-bin` 的模板，发布时由 workflow 渲染 |
-| `macos/Info.plist` | macOS `.app` 的 Info.plist 模板 |
-| `winget/` | WinGet manifest 的首次生成脚本和说明 |
+| `verify-inputs.sh` | PR 阶段就跑：脚本语法（含 PowerShell）、YAML 重复 key、plist 与图标资产、MSIX 清单渲染、targets.json 与其 MSIX 架构映射、workflow 与脚本引用、静态输入是否存在 |
+| `verify-tag.sh` | tag 形态、与 `Cargo.toml` 版本一致、必须来自 `main` 或 `release/*` |
+| `verify-release-state.sh` | 判定 `new` / `repair` / `complete`（含 draft、latest.json 内容），支持同一 tag 安全重跑 |
+| `is-latest.sh` | 判断某个 tag 是否仍是最新正式版；自动分发渠道用它防止回退旧版本 |
+| `verify-yaml.py` | 检测重复 key（`safe_load` 是 last-wins，而 Actions 会拒绝加载） |
+| `verify-pwsh.py` | 用 PowerShell 自己的 parser 检查 workflow 内联的 `shell: pwsh`（含 `defaults` 继承）和工作区里的 `.ps1` |
+| `resolve-publishers.sh` | 用 `vars.PUBLISH_AUR` / `PUBLISH_WINGET` / `PUBLISH_MSSTORE` 决定分发渠道是否启用（AUR/WinGet 未设置时按凭据自动判定，Store 必须显式设为 `true`） |
+| `expected-assets.py` | 从 `targets.json` 推导期望资产集合，`list` 或 `check` |
+| `verify-release.sh` / `verify-manifest.py` | 发布后用线上地址回验 `latest.json` 和每个资产 |
 
-图标不在这个目录：品牌资源统一放在仓库根目录的 `assets/`（见 `assets/README.md`）。
+`archive/`
 
-命名约定：
+| 文件 | 用途 |
+| --- | --- |
+| `archive-linux.sh` | 两个 linux 二进制 → `cam4u-<triple>.tar.gz`（内含 `./cam4u`、`./share/…`，AUR 依赖这个布局） |
+| `archive-macos.sh` | 组装 `cam4u.app`、写版本号、ad-hoc 签名 → `.tar.gz`（需要 macOS） |
+| `archive-windows.sh` | 两个 exe → `.zip`（在 ubuntu 上打，Windows 的 Git Bash 没有 zip） |
 
-- `build.yml` 的 artifact 名直接使用 target triple，例如
-  `cam4u-x86_64-unknown-linux-gnu`，不再使用 `cam4u-linux-x86_64` 这类旧名字。
-- `release.yml` 只调用脚本，不内联打包逻辑。
-- `gen_manifest.py` 扫描 `dist/` 里的最终归档，生成 `latest.json`。
+`package/`
+
+| 文件 | 用途 |
+| --- | --- |
+| `package-deb-rpm.sh` | nfpm 出 deb/rpm，架构与 glibc 下限从二进制本身推导 |
+| `package-appimage.sh` | appimagetool 出 AppImage，必须在目标架构上跑 |
+| `install-nfpm.sh` / `install-appimagetool.sh` | 装打包工具（含 nfpm 的 checksums 校验） |
+| `gen-msix-staging.py` | 把商店标识渲染进 MSIX 清单并铺好暂存目录，Linux 上也能跑（target triple → MSIX 架构的映射只在这里） |
+| `package-msix.ps1` | MSIX 打包编排：期望架构取自 targets.json，调 winapp 生成图标/打包/bundle，断言产物 |
+
+`publish/`
+
+| 文件 | 用途 |
+| --- | --- |
+| `create-release.sh` | 幂等地创建或修补 GitHub Release（重跑走 `upload --clobber`） |
+| `gen-update-manifest.py` | 从 `dist/` 的最终归档生成 `latest.json` |
+| `render-pkgbuild.sh` | 下载归档、校验布局、算 SHA-256，渲染 AUR PKGBUILD |
+
+## 命名约定
+
+- workflow artifact 名直接使用 target triple，例如 `cam4u-x86_64-unknown-linux-gnu`。
+- 发布资产名由 `targets.json` 推导，不再手写清单。
 - Release 说明完全由 GitHub 自动生成。
-
-使用这些文件的 workflow：
-
-- `.github/workflows/release.yml`：依次调用 `check-version.sh`、`linux/build-packages.sh`、
-  `linux/build-appimage.sh`、`package.sh`、`verify-published.sh`
-- `.github/workflows/aur.yml`：渲染 `aur/PKGBUILD` 并推送到 AUR
-- `.github/workflows/winget.yml`：从 Release 里匹配 Windows zip
+- 图标不在这个目录：品牌资源统一放在仓库根目录的 `assets/`。

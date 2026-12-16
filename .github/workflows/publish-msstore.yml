@@ -1,0 +1,170 @@
+name: Publish MS Store
+
+# 环节：publish-msstore。把 package 环节产出的 msixbundle 提交到 Microsoft Store。
+#
+# 工具链全部是上游官方的：
+#   - microsoft/microsoft-store-apppublisher@v1.1 安装 Microsoft Store Developer CLI
+#   - msstore reconfigure / msstore publish 负责实际提交
+# Microsoft Store 会对提交的 MSIX 重新签名，所以不需要购买代码签名证书。
+#
+# 两个使用上的前提，第一次上架前必须知道：
+#   1. 首个版本必须手工在 Partner Center 走完一次完整提交（还要先填年龄分级）。
+#      商店 CLI 不支持"从未发布过的应用"的首次建 listing，会直接抛错。
+#   2. 之后 CI 提交只是"上传 + 提交认证"，认证是异步的（按小时计），
+#      CLI 返回 0 只代表提交被接受，不代表最终上架。
+#
+# 重试有两条路：
+#   - 同一次 run 的 "Re-run failed jobs"（publish 的结果会被保留，门禁成立）；
+#   - 整条 run 重跑后 publish 被跳过的情况，用 workflow_dispatch 指定原始 run-id，
+#     从那次运行里取 msstore-dist（artifact 保留 30 天）。
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "要提交的 release tag，例如 v0.2.4"
+        required: true
+        type: string
+      version:
+        description: "版本号，形如 0.2.4（不带 v）；留空时由 tag 推导"
+        required: false
+        type: string
+        default: ""
+      run-id:
+        description: "取 msstore-dist artifact 的 run id；留空表示当前 run"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      MSSTORE_TENANT_ID:
+        required: true
+      MSSTORE_SELLER_ID:
+        required: true
+      MSSTORE_CLIENT_ID:
+        required: true
+      MSSTORE_CLIENT_SECRET:
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要提交的 release tag（例如 v0.2.4）"
+        required: true
+      run-id:
+        description: "产生 msstore-dist artifact 的那次 run 的 id（必填）"
+        required: true
+
+permissions:
+  contents: read
+
+# 同一个应用只有一条待提交的草稿，并发提交会互相覆盖。
+concurrency:
+  group: publish-msstore
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: publish-msstore
+    # Store CLI 在 Windows 上最省事（官方文档的示例也是 windows-latest）。
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      # 分发时刻重新确认一遍：verify 算 latest 是在构建开始之前，中间可能又发了更高的版本。
+      # 读陈旧值会把 AUR/WinGet/Store 静默回退到旧版本。
+      - name: Check this tag is still the latest release
+        id: latest
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$(bash .github/packaging/verify/is-latest.sh "$TAG" "$REPO")" != "true" ]; then
+              echo "::notice::$TAG is no longer the latest release; the Store will not be updated" >&2
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+              echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/download-artifact@v8
+        if: steps.latest.outputs.skip != 'true'
+        with:
+          name: msstore-dist
+          path: msix
+          # 留空时 download-artifact 用当前 run；dispatch 时必须指定原始 run。
+          run-id: ${{ inputs.run-id }}
+          github-token: ${{ github.token }}
+
+      - name: Setup Microsoft Store CLI
+        if: steps.latest.outputs.skip != 'true'
+        # CLI 版本钉死：这个工具的选项名在版本之间改过，不能跟 latest 漂移。
+        uses: microsoft/microsoft-store-apppublisher@v1.1
+        with:
+          version: v0.4.5
+
+      - name: Configure credentials
+        if: steps.latest.outputs.skip != 'true'
+        shell: pwsh
+        env:
+          TENANT_ID: ${{ secrets.MSSTORE_TENANT_ID }}
+          SELLER_ID: ${{ secrets.MSSTORE_SELLER_ID }}
+          CLIENT_ID: ${{ secrets.MSSTORE_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.MSSTORE_CLIENT_SECRET }}
+        run: |
+          msstore reconfigure --tenantId $env:TENANT_ID --sellerId $env:SELLER_ID `
+              --clientId $env:CLIENT_ID --clientSecret $env:CLIENT_SECRET
+          if ($LASTEXITCODE -ne 0) {
+              throw "msstore reconfigure failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Publish submission
+        if: steps.latest.outputs.skip != 'true'
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+          TAG: ${{ inputs.tag }}
+          PRODUCT_ID: ${{ vars.MSSTORE_PRODUCT_ID }}
+        run: |
+          $version = if ($env:VERSION) { $env:VERSION } else { $env:TAG -replace '^v', '' }
+          $bundle = Join-Path $env:GITHUB_WORKSPACE "msix/cam4u_$version.msixbundle"
+          if (-not (Test-Path $bundle -PathType Leaf)) { throw "msixbundle not found: $bundle" }
+          if (-not $env:PRODUCT_ID) { throw 'MSSTORE_PRODUCT_ID is not configured' }
+
+          # 包文件作为**位置参数**：msstore 按扩展名（.msix / .msixbundle /
+          # .msixupload）识别 MSIX 项目。
+          #
+          # 不要用 -i/--inputDirectory：v0.4.5 里它是 DirectoryInfo，收的是目录
+          # （见 MSStore.CLI/Commands/PublishCommand.cs）。也不要照着 Learn 文档写
+          # --inputFile——文档滞后，v0.4.5 源码里根本没有这个选项。
+          # CLI 版本已在上面钉死，所以这里可以依赖确定的行为。
+          # -rp：替换提交里所有已有包。不加的话"同扩展名的第一个"才会被替换，
+          # 于是首次手工提交遗留的 .msixupload 会和 bundle 一起留在提交里。
+          # -ut：默认上传超时 100 秒，多架构 bundle 在慢网络上不够。
+          msstore publish $bundle -id $env:PRODUCT_ID -rp -ut 600
+          if ($LASTEXITCODE -ne 0) {
+              throw "msstore publish failed with exit code $LASTEXITCODE"
+          }
+
+      # 认证是异步的：这一步只是把可核对的信息留下来，不让"绿了但不知道结果"
+      # 变成一个盲区。always() 是关键——发布失败时最需要这一行。
+      - name: Record submission status
+        if: ${{ always() && steps.latest.outputs.skip != 'true' }}
+        shell: pwsh
+        env:
+          PRODUCT_ID: ${{ vars.MSSTORE_PRODUCT_ID }}
+        run: |
+          $url = "https://partner.microsoft.com/dashboard/products/$env:PRODUCT_ID"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- submission: $url"
+
+          $status = & msstore submission status $env:PRODUCT_ID 2>&1 | Out-String
+          if ($LASTEXITCODE -eq 0 -and $status) {
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ''
+              foreach ($line in ($status.Trim() -split "`r?`n")) {
+                  Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "    $line"
+              }
+          }
+          else {
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '- **status**: unavailable, check Partner Center'
+          }

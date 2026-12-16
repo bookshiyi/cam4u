@@ -1,0 +1,58 @@
+name: Check
+
+# 环节：lint + test。两个 job 是两件独立的事，失败时一眼能看出是
+# "不符合团队规矩"还是"行为坏了"；test 排在 lint 之后，因为 lint 更便宜、
+# 失败率也更高。
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # CI/发布门禁都不需要调试符号；构建仍是 debug profile。
+  CARGO_PROFILE_DEV_DEBUG: "false"
+  CARGO_PROFILE_TEST_DEBUG: "false"
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: clippy,rustfmt
+          cache-key: lint
+
+      - name: Format
+        shell: bash
+        run: cargo fmt --all --check
+
+      # clippy 自己会编译所有 target，所以不再单独跑 cargo build：
+      # 这个 job 的职责就是"静态检查"，编译产物的正确性交给 test 和 build。
+      # Cargo.lock 与 Cargo.toml 是否同步也由这里的 --locked 保证（不匹配会直接失败），
+      # 不额外跑 cargo metadata：那一步会为了读 manifest 下载全部 crate，比它挡住的错误还贵。
+      - name: Clippy
+        shell: bash
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+  test:
+    name: test
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: test
+
+      - name: Test
+        shell: bash
+        run: cargo test --all-targets --locked

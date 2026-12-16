@@ -8,6 +8,8 @@
     <string>cam4u</string>
     <key>CFBundleIdentifier</key>
     <string>com.bookshiyi.cam4u</string>
+    <key>CFBundleIconFile</key>
+    <string>cam4u.icns</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>

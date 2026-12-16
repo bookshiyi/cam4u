@@ -19,7 +19,7 @@ ROI 与条码识别已经接入，检测结果会实时叠加到相机预览上�
 CI 和 release 都在 3 个 OS × 2 种架构上使用 GitHub 原生 ARM / x86 runner，统一跟随最新系统：
 Linux x86 使用 `ubuntu-latest`、Linux ARM 使用 `ubuntu-26.04-arm`；Windows x86 使用
 `windows-latest`、Windows ARM 使用 `windows-11-arm`；macOS 使用 `macos-latest`，Intel Mac
-使用 `macos-26-intel`。`fmt` / `test` / `clippy` 只在 `linux-x86_64` 的 `integrity` job
+使用 `macos-26-intel`。`fmt` / `test` / `clippy` 只在 `linux-x86_64` 的 `lint` / `test` job
 跑一次；所有平台各自做 debug 编译。相机采集本身仍需在对应硬件上人工验证。
 
 | 平台 | CI 覆盖 | 相机采集 |
@@ -33,7 +33,7 @@ Linux x86 使用 `ubuntu-latest`、Linux ARM 使用 `ubuntu-26.04-arm`；Windows
 
 采集统一走 `nokhwa`，Linux 使用 V4L2，macOS 使用 AVFoundation，Windows 使用 Media Foundation。
 macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app`，并自带
-`.github/packaging/macos/Info.plist` 中的 `NSCameraUsageDescription`；如果系统阻止，
+`.github/packaging/templates/Info.plist` 中的 `NSCameraUsageDescription`；如果系统阻止，
 可在“系统设置 → 隐私与安全性 → 相机”中手动允许。
 
 ## 功能现状
@@ -127,9 +127,11 @@ CAM4U_CAMERA=HIK CAM4U_DISABLE_VISION=1 CAM4U_PROFILE=1 RUST_LOG=cam4u=info carg
 cargo install just
 # 或使用系统包管理器
 
-just --list   # 查看全部命令
-just check    # fmt check + clippy + test
-just ci       # 本地跑一遍 CI 主要步骤
+just --list      # 查看全部命令
+just check       # fmt check + clippy + test
+just ci          # 按 CI 的阶梯顺序跑一遍（含发布链路的静态校验）
+just verify-inputs             # 只跑发布链路的静态校验（脚本语法、清单、workflow 引用）
+just release-check v<version>  # 复现发布 tag 判定（tag 必须已存在）
 just run      # 启动应用
 just probe    # 相机/格式诊断
 just detect   # 识别坐标诊断 + 叠加图
@@ -180,9 +182,10 @@ CAM4U_CAMERA=USB2.0 CAM4U_DEBUG_DETECTIONS=1 RUST_LOG=cam4u=info \
 
 ## 发布
 
-推送 `v*` 标签会触发 `.github/workflows/publish.yml`。它会先跑和 CI 相同的
-`integrity` 检查（fmt / build / test / clippy），通过后再用 release 模式构建、
-打包、生成构建来源证明并创建 GitHub Release；检查失败则不会发布：
+推送 `v*` 标签会触发 `.github/workflows/release.yml`。它按阶梯推进：先做十几秒的
+`verify`（tag 形态、与 `Cargo.toml` 版本一致、tag 必须来自 `main` 或 `release/*`、
+静态输入可解析），再跑和 CI 相同的 `lint` / `test`，然后用 release 模式做六平台编译、
+打包、生成构建来源证明并创建 GitHub Release；任何一级失败都不会继续往下走：
 
 ```bash
 # <version> 必须与 Cargo.toml 的 version 一致
@@ -190,12 +193,19 @@ git tag v<version>
 git push origin v<version>
 ```
 
+打完 tag、推送之前，可以先在本地跑同一套 tag 判定（脚本要求 tag 已存在）：
+
+```bash
+git tag v<version>
+just release-check v<version>
+```
+
 产物覆盖 Linux / macOS / Windows 的 x86_64 与 arm64。
 Linux / Windows 解压后直接运行 `cam4u`（Windows 为 `cam4u.exe`）；macOS 解压后打开
 `cam4u.app`，首次启动会请求相机权限。Linux 归档里的 `share/` 是桌面入口和图标，
 直接运行二进制时可以忽略，想装进菜单就复制到 `~/.local/share/`。
 
-Linux 还会额外生成发行版安装包，由 `release.yml` 里的 Linux job 自动构建：
+Linux 还会额外生成发行版安装包，由 `package.yml` 的 Linux job 自动构建：
 
 | 资产 | 适用 |
 | --- | --- |
@@ -207,11 +217,11 @@ Linux 还会额外生成发行版安装包，由 `release.yml` 里的 Linux job 
 `.deb` / `.rpm` 用 [nfpm](https://nfpm.goreleaser.com/) 生成（一个 x86_64 runner 跨架构
 出包），AppImage 用 [appimagetool](https://github.com/AppImage/appimagetool) 在对应架构的
 Linux runner 上生成。两者共用 `assets/` 下的图标（`icon.svg` 是母版，`icon.png` 是从它
-导出的 256×256 位图，AppImage 的 `.DirIcon` 只能吃 PNG）和 `.github/packaging/linux/`
+导出的 256×256 位图，AppImage 的 `.DirIcon` 只能吃 PNG）和 `.github/packaging/templates/`
 下的 `.desktop`、`nfpm.yaml`；tar.gz 里也会带上 `share/` 下的桌面入口和图标，
 方便 AUR 直接安装。
 
-deb / rpm 的 `libc6` / `glibc` 依赖带版本下限，数值由 `build-packages.sh` 从二进制里
+deb / rpm 的 `libc6` / `glibc` 依赖带版本下限，数值由 `package-deb-rpm.sh` 从二进制里
 实际用到的最高 `GLIBC_*` 符号版本推导（不是手写常量），所以构建机升级后不会出现
 "旧发行版装得上、启动报 GLIBC not found"。低于该下限的发行版会被 apt / dnf 直接拒绝
 安装。想支持更老的发行版，需要把 Linux 构建挪到固定的老基线镜像里，这是后续工作。
@@ -219,18 +229,25 @@ deb / rpm 的 `libc6` / `glibc` 依赖带版本下限，数值由 `build-package
 ### AUR
 
 AUR 上是 `cam4u-bin`：直接安装 Release 里的预编译二进制，由
-`.github/workflows/aur.yml` 在 tag 发布后渲染 PKGBUILD（版本号 + 资产 SHA-256）并推送。
+`.github/workflows/publish-aur.yml` 在 tag 发布后渲染 PKGBUILD（版本号 + 资产 SHA-256）并推送。
 只提供 `-bin` 不违反 AUR 规则（规则只要求预编译包必须带 `-bin` 后缀）；Arch 是滚动
 发行版，glibc 始终比构建机新，所以不需要再维护源码包。
 
-自动发布需要三个**仓库 secret**（不是 Variables），缺任意一个时该 job 会像 WinGet 一样
-自动跳过。入口：仓库 `Settings → Secrets and variables → Actions → New repository secret`，
+自动发布需要三个**仓库 secret**。开关是**仓库变量** `PUBLISH_AUR`，三态：
+未设置时按凭据自动判定（配好 secret 就发，这就是老用法，不用额外操作）；显式设为
+`true` 则强制要求凭据齐全，缺失会在 `verify` 环节直接失败；设为 `false` 则即使凭据
+齐全也跳过。变量取值拼错（例如 `ture`）同样会在 `verify` 环节报错。
+
+secret 入口：仓库 `Settings → Secrets and variables → Actions → New repository secret`，
 或者用 `gh`：
 
 ```bash
 gh secret set AUR_USERNAME        --body '<你的 AUR 用户名>'   --repo bookshiyi/cam4u
 gh secret set AUR_EMAIL           --body '<你的 AUR 邮箱>'     --repo bookshiyi/cam4u
 gh secret set AUR_SSH_PRIVATE_KEY --repo bookshiyi/cam4u < ~/.ssh/aur
+
+# 凭据配好后，打开自动发布开关（未设置时按凭据自动判定；设为 false 才强制关闭）
+gh variable set PUBLISH_AUR --body true --repo bookshiyi/cam4u
 ```
 
 | Secret | 内容 |
@@ -253,12 +270,92 @@ gh secret set AUR_SSH_PRIVATE_KEY --repo bookshiyi/cam4u < ~/.ssh/aur
 会在克隆时创建它（提示 "You appear to have cloned an empty repository" 属正常），
 发布 action 内部就是这么做的。之后 workflow 才能往这个包里推。
 
-AUR job 只接受 `vX.Y.Z` 形式的 tag（版本号会直接进 `pkgver` 和 `source` URL）；
-预发布 tag（`v0.3.0-rc.1`）目前会被直接拒绝，需要等三个生态的版本号规则一起处理。
+整条发布流水线只接受 `vX.Y.Z` 形式的正式版 tag（版本号会直接进 `pkgver`、`source` URL
+和安装包文件名）。预发布 tag（`v0.3.0-rc.1`）会在 `verify` 环节被拒绝，且不会产出任何
+资产——目前只有 `AUR`、`WinGet` 和 `latest.json` 都用不到预发布版本，等需要时再一起处理。
 
-发布完成后，workflow 会再通过客户端真正使用的
-`releases/latest/download/latest.json` 拉一次清单，并对每个资产发 HEAD 请求，
-提前发现清单、命名或上传遗漏。
+发布完成后，workflow 会先通过和该 tag 绑定的
+`releases/download/<tag>/latest.json` 拉一次清单，并逐个下载资产核对 SHA-256，
+提前发现清单、命名、上传截断等问题；如果这个 tag 仍是最新版本，还会再验一遍
+客户端真正访问的 `releases/latest/download/latest.json` 别名。
+
+### Microsoft Store
+
+Windows 侧除了 GitHub Release 的 zip 和 WinGet，还会提交到 Microsoft Store。
+流程分两段：`package` 环节用微软官方的
+[WinApp CLI](https://github.com/microsoft/WinAppCli)（有专门的 Rust 指南，
+目前标注 **public preview**）
+从一份清单模板和一张母版图标生成两个架构的 MSIX 并组合成 `.msixbundle`；
+`publish-msstore` 环节用
+[`msstore` CLI](https://github.com/microsoft/msstore-cli) 提交。两个 CLI 的版本
+都在 workflow 里钉死（`winapp v0.8.0`、`msstore v0.4.5`），避免 preview 工具的
+选项漂移。Store 会对提交的
+包重新签名，所以**不需要购买代码签名证书**。
+
+商店渠道默认关闭。要开启，先在 Partner Center 把应用名预留下来，拿到几个标识值，
+再把它们填进仓库设置（`Settings → Secrets and variables → Actions`）：
+
+| 类型 | 名称 | 内容 |
+| --- | --- | --- |
+| Variable | `PUBLISH_MSSTORE` | 设为 `true` 开启商店提交 |
+| Variable | `MSSTORE_PRODUCT_ID` | 商店产品 ID（形如 `9NXXXXXXX`） |
+| Variable | `MSSTORE_IDENTITY_NAME` | Partner Center 里的**包标识名** |
+| Variable | `MSSTORE_PUBLISHER` | **发布者**，必须形如 `CN=xxxxxxxx-xxxx-…` |
+| Variable | `MSSTORE_PUBLISHER_DISPLAY_NAME` | 发布者显示名 |
+| Secret | `MSSTORE_TENANT_ID` | 用于调用提交 API 的 Azure AD 租户 ID |
+| Secret | `MSSTORE_SELLER_ID` | Partner Center 的 Seller ID |
+| Secret | `MSSTORE_CLIENT_ID` | Azure AD 应用的 Client ID |
+| Secret | `MSSTORE_CLIENT_SECRET` | 该应用的 Client Secret |
+| Secret（可选） | `MSSTORE_PFX_BASE64` / `MSSTORE_PFX_PASSWORD` | 想自己签 MSIX 时才需要，Store 提交可以不填 |
+
+`MSSTORE_IDENTITY_NAME` 和 `MSSTORE_PUBLISHER` 必须和 Partner Center 里预留的
+完全一致（前者是包标识名，不是显示名），否则提交会被拒。
+
+表里 **9 个必填项**（5 个 Variable + 4 个 Secret）缺任何一个，`PUBLISH_MSSTORE=true`
+时 `verify` 环节会直接失败并列出缺哪几项。`MSSTORE_PFX_*` 是可选的，但两项要么都
+填、要么都不填——这个配对检查发生在 `package` 阶段。
+
+第一次上架必须手工做一次，之后 CI 才能接管：
+
+1. 在 Partner Center 走完一次完整提交，**并且让它发布出去**（上传一个 MSIX、填
+   年龄分级和商店信息）。商店 CLI 不支持"从未发布过的应用"的首次建 listing，
+   直接跑会报 `first submission ... not supported`；留在草稿里的提交也会让 CLI
+   拒绝上传（"submissions created in Partner Center"）。
+2. **手工这一版的版本号要低于第一个 CI 版本**（例如先手工发 `0.2.4`，然后从 tag
+   `v0.2.5` 开始交给 CI）。否则 CI 第一次提交会因为"版本必须递增"被拒。
+3. 拿到产品 ID 和包标识后，按上表配置变量和 secret，把 `PUBLISH_MSSTORE` 设为 `true`。
+
+此后每次 tag 都会自动提交。几个实现上的取舍和限制：
+
+- **MSIX 不进 GitHub Release**。它是给商店用的、带商店标识的包，且（未签名时）
+  普通用户装了也起不来，所以只作为同一次运行的 artifact 传给提交环节。
+- **提交 ≠ 上架**。CLI 返回 0 只代表提交被接受，认证是异步的、按小时计。
+  workflow 会把产品页链接和 `submission status` 的文本写进 run 的 summary
+  （那是产品 dashboard，不是某一次 submission 的直达链接），最终结果要回
+  Partner Center 看。
+- **被拒只能发新版本**。商店只接受严格递增的版本号，所以"同一个版本重新提交"
+  在 MSIX 层行不通；认证失败后修复代码、升版本、再打 tag。
+> **注意**：只有 `msstore publish` **本身失败**（提交未被接受）时才能重试——用 run
+> 页面的 **Re-run failed jobs**，或 `workflow_dispatch` 并指定原始 run-id 从那次运行
+> 取包（artifact 保留 30 天）。如果提交已经被接受、只是后续步骤出问题，重提同一个
+> 版本会被"版本必须递增"拒绝，只能升版本打新 tag。整条 run 重跑时 `publish` 会被
+> 跳过，Store 也不会自动重试。
+- `winapp` 首次运行会从 NuGet 拉 Windows SDK 的 BuildTools 并校验签名，所以
+  `package` 环节需要网络。两个 CLI 的版本已在 workflow 里钉死；action 本身目前仍是
+  可移动的 tag（`@v0.3` / `@v1.1`），供应链加固时应改为 commit SHA。
+- 通过商店安装的副本由商店自己更新，应用内的自动更新在这种安装方式下不可用
+  （它没有权限改写 `WindowsApps` 下的文件）。
+
+### WinGet
+
+Windows 包管理器（winget）通过
+[winget-pkgs](https://github.com/microsoft/winget-pkgs) 分发同一份 zip。
+配置好 `WINGET_TOKEN` 后，每个**最新版本**的 `v*` tag 都会自动提 PR；重跑旧 tag
+不会把 winget-pkgs 回退到旧版本。`PUBLISH_WINGET` 是可选的强制开关（未设置时按
+凭据自动判定，`true` 强制要求凭据，`false` 强制关闭）。
+
+首次上架需要手动提交一版 manifest，完整步骤见
+[`.github/packaging/templates/winget/README.md`](.github/packaging/templates/winget/README.md)。
 
 ### 自动更新
 
@@ -269,7 +366,7 @@ Release 里的 `latest.json`：
 https://github.com/bookshiyi/cam4u/releases/latest/download/latest.json
 ```
 
-清单由 `.github/packaging/release/gen_manifest.py` 在发布流水线里生成，包含每个平台产物的下载地址和
+清单由 `.github/packaging/publish/gen-update-manifest.py` 在发布流水线里生成，包含每个平台产物的下载地址和
 SHA-256。`build.yml` 的 artifact 名直接使用 target triple（例如
 `cam4u-x86_64-unknown-linux-gnu`），发布时只按平台打包，不再维护额外的 target 映射表；
 `latest.json` 从最终归档生成。`self_update` 会按架构和系统

@@ -1,13 +1,20 @@
 name: Build
 
+# 环节：build。只负责"在六个平台上编译出来并链接起来"，不打包、不发布。
+# CI 用 debug（复用原生 target 缓存），发布用 release + 显式 target。
+
 on:
-  # 被 ci.yml（debug）和 publish.yml（release）复用。
   workflow_call:
     inputs:
       profile:
         description: "debug 或 release"
         required: true
         type: string
+      fail-fast:
+        description: "矩阵里一个平台失败后是否取消其余平台。PR 门禁用 false，发布用 true。"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -18,110 +25,90 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "false"
 
 jobs:
+  # 矩阵来自 packaging/targets.json：新增架构只改那一个文件。
+  targets:
+    name: resolve targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.read.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: read
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 矩阵只带编译需要的字段：installers 是 package 环节的事，
+          # 塞进 build 的矩阵里只会让 matrix 上下文变宽。
+          echo "matrix=$(jq -c 'map(del(.installers))' .github/packaging/targets.json)" \
+            >> "$GITHUB_OUTPUT"
+
   build:
     name: build (${{ matrix.name }})
+    needs: targets
     strategy:
-      fail-fast: false
+      fail-fast: ${{ inputs.fail-fast }}
       matrix:
-        include:
-          # artifact 就是最终发布资产的基础名（target triple），
-          # release 不再做重命名或 target 映射。
-          # 桌面/服务器优先用最新 GA 镜像：x86 与 macOS arm64 走 -latest；
-          # Linux/Windows ARM 没有 -latest 别名，显式钉到当前最新（Ubuntu 26.04 / Win11）。
-          - os: ubuntu-latest
-            name: linux-x86_64
-            target: x86_64-unknown-linux-gnu
-            artifact: cam4u-x86_64-unknown-linux-gnu
-          - os: ubuntu-26.04-arm
-            name: linux-aarch64
-            target: aarch64-unknown-linux-gnu
-            artifact: cam4u-aarch64-unknown-linux-gnu
-          # macOS 是唯一需要按架构区分的特例：arm64 用 -latest，
-          # Intel 用专门的 -intel 标签（当前最新是 macOS 26）。
-          - os: macos-latest
-            name: macos-aarch64
-            target: aarch64-apple-darwin
-            artifact: cam4u-aarch64-apple-darwin
-          - os: macos-26-intel
-            name: macos-x86_64
-            target: x86_64-apple-darwin
-            artifact: cam4u-x86_64-apple-darwin
-          - os: windows-latest
-            name: windows-x86_64
-            target: x86_64-pc-windows-msvc
-            artifact: cam4u-x86_64-pc-windows-msvc
-          - os: windows-11-arm
-            name: windows-aarch64
-            target: aarch64-pc-windows-msvc
-            artifact: cam4u-aarch64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
+        include: ${{ fromJSON(needs.targets.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
-
     steps:
       - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-rust
         with:
-          targets: ${{ matrix.target }}
-
-      # Linux 用 lld 链接，比默认 GNU ld 快；macOS/Windows 保持默认链接器。
-      - name: Configure Linux linker
-        if: runner.os == 'Linux'
-        run: echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
-
-      - uses: Swatinem/rust-cache@v2
-        with:
+          target: ${{ matrix.target }}
           # debug 与 release 分开；release 只缓存 registry，避免 fat-LTO target 挤占配额。
-          key: ${{ inputs.profile == 'release' && format('release-{0}', matrix.name) || matrix.name }}
+          cache-key: ${{ inputs.profile == 'release' && format('release-{0}', matrix.name) || matrix.name }}
           cache-targets: ${{ inputs.profile == 'debug' }}
-          cache-bin: false
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Update apt lists
-        if: runner.os == 'Linux'
-        run: sudo apt-get update
-
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        uses: awalsh128/cache-apt-pkgs-action@v2
-        with:
-          packages: >-
-            clang libclang-dev cmake pkg-config lld
-            libxkbcommon-dev libxkbcommon-x11-dev
-            libwayland-dev libvulkan-dev
-            libfontconfig1-dev libfreetype-dev
-            libx11-dev libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev
-            libssl-dev
-          version: 2.0
 
       # 普通 CI 用 debug（不带 --target，复用原生 target 缓存）；
-      # 发布构建用 release + 显式 target。
-      - name: Build
+      # 发布构建用 release + 显式 target。两件事拆成两个 step，而不是在 bash 里分支。
+      - name: Build (debug)
+        if: inputs.profile == 'debug'
         shell: bash
-        run: |
-          if [ "${{ inputs.profile }}" = "release" ]; then
-            cargo build --release --locked --target ${{ matrix.target }}
-          else
-            cargo build --all-targets --locked
-          fi
+        run: cargo build --all-targets --locked
 
-      # 发布构建把裸二进制交给下游的 release job 打包；debug 不上传。
-      - name: Stage release binary
+      - name: Build (release)
+        if: inputs.profile == 'release'
+        shell: bash
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      # 发布构建把裸二进制交给 package 环节；debug 不上传。
+      - name: Stage binary
         if: inputs.profile == 'release'
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p out
           if [ "${{ runner.os }}" = "Windows" ]; then
-            cp "target/${{ matrix.target }}/release/cam4u.exe" "out/${{ matrix.artifact }}.exe"
+            cp "target/${{ matrix.target }}/release/cam4u.exe" \
+              "out/cam4u-${{ matrix.target }}.exe"
           else
-            cp "target/${{ matrix.target }}/release/cam4u" "out/${{ matrix.artifact }}"
+            cp "target/${{ matrix.target }}/release/cam4u" \
+              "out/cam4u-${{ matrix.target }}"
           fi
 
       - uses: actions/upload-artifact@v7
         if: inputs.profile == 'release'
         with:
-          name: ${{ matrix.artifact }}
+          # artifact 名就是 target triple，下游不再做 target 映射。
+          name: cam4u-${{ matrix.target }}
           path: out/*
           if-no-files-found: error
           retention-days: 7
+
+  # 聚合门：branch protection 只勾这一个 check，加平台不用改仓库设置。
+  summary:
+    name: build
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail if any target did not succeed
+        if: needs.build.result != 'success'
+        shell: bash
+        run: |
+          echo "::error::build matrix result: ${{ needs.build.result }}"
+          exit 1

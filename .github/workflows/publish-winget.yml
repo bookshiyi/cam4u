@@ -1,0 +1,92 @@
+name: Publish WinGet
+
+# 环节：publish-winget。向 winget-pkgs 提交清单更新。
+# 既能由 release.yml 在发布成功后调用，也能手动重跑（补发/修清单）。
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "要发布到 WinGet 的 release tag（例如 vX.Y.Z）"
+        required: true
+        type: string
+    secrets:
+      WINGET_TOKEN:
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布到 WinGet 的 release tag（例如 vX.Y.Z）"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-winget
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: publish-winget
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      # 分发时刻重新确认一遍：verify 算 latest 是在构建开始之前，中间可能又发了更高的版本。
+      # 读陈旧值会把 AUR/WinGet/Store 静默回退到旧版本。
+      - name: Check this tag is still the latest release
+        id: latest
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$(bash .github/packaging/verify/is-latest.sh "$TAG" "$REPO")" != "true" ]; then
+              echo "::notice::$TAG is no longer the latest release; WinGet will not be updated" >&2
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+              echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Update WinGet manifest
+        id: winget
+        if: steps.latest.outputs.skip != 'true'
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: Bookshiyi.Cam4u
+          installers-regex: 'cam4u-(x86_64|aarch64)-pc-windows-msvc\.zip$'
+          release-tag: ${{ inputs.tag }}
+          token: ${{ secrets.WINGET_TOKEN }}
+          fork-user: bookshiyi
+          max-versions-to-keep: 5
+
+      # winget-releaser 在"已有 open PR"时会退出 0 但什么都不做，且不输出 pr-url。
+      # 这里用 winget-pkgs 上的真实状态区分"合法 no-op"和"静默失败"。
+      - name: Verify the submission actually happened
+        if: steps.latest.outputs.skip != 'true'
+        shell: bash
+        env:
+          PR_URL: ${{ steps.winget.outputs.pr-url }}
+          IDENTIFIER: Bookshiyi.Cam4u
+          GH_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PR_URL" ]; then
+              echo "**WinGet PR**: $PR_URL" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+          fi
+
+          existing="$(gh pr list --repo microsoft/winget-pkgs --state open \
+              --search "$IDENTIFIER in:title" --json number --jq 'length')"
+          if [ "${existing:-0}" -gt 0 ]; then
+              echo "::notice::$IDENTIFIER already has an open WinGet PR; nothing to do" >&2
+          else
+              echo "::error::winget-releaser produced no PR and winget-pkgs has none open" >&2
+              exit 1
+          fi
+

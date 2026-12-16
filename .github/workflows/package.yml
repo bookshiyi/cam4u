@@ -1,0 +1,226 @@
+name: Package
+
+# 环节：package。回答"用户能装上吗"。
+# 输入是 build 环节产出的裸二进制，输出是最终资产：
+#   linux   → tar.gz + deb + rpm
+#   macos   → cam4u.app 的 tar.gz
+#   windows → zip
+#   AppImage→ 必须在目标架构的 Linux 上打
+#   MSIX    → 仅当 Microsoft Store 渠道显式启用时，在 Windows 上打
+# 平台差异只体现在"在哪个 runner 上跑"；可选渠道用 if 显式跳过。
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "版本号，形如 0.2.4（不带 v），由 verify 环节统一给出。"
+        required: true
+        type: string
+      msstore:
+        description: "是否额外制作 Microsoft Store 用的 MSIX。"
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      # 可选：没配置就不签名，Store 会对提交的包重新签名。
+      MSSTORE_PFX_BASE64:
+        required: false
+      MSSTORE_PFX_PASSWORD:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  # 打包工具的版本钉死在这里，和 workflow 逻辑无关。
+  NFPM_VERSION: v2.49.2
+  APPIMAGETOOL_VERSION: 1.9.1
+
+jobs:
+  # AppImage 需要各自架构的 runner；矩阵同样来自 targets.json。
+  targets:
+    name: resolve installers
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      appimage: ${{ steps.read.outputs.appimage }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: read
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "appimage=$(jq -c '[.[] | select(.installers | index("appimage"))]' \
+            .github/packaging/targets.json)" >> "$GITHUB_OUTPUT"
+
+  linux:
+    name: package linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cam4u-*-unknown-linux-gnu
+          path: binaries
+          merge-multiple: true
+
+      - name: Install nfpm
+        shell: bash
+        run: bash .github/packaging/package/install-nfpm.sh "$NFPM_VERSION"
+
+      - name: Archive tar.gz
+        shell: bash
+        run: bash .github/packaging/archive/archive-linux.sh binaries dist
+
+      - name: Build deb and rpm
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: bash .github/packaging/package/package-deb-rpm.sh binaries dist "$VERSION"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-dist
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  macos:
+    name: package macos
+    # 只有 macOS runner 才有 PlistBuddy 和 codesign，用来组装并签名 .app。
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cam4u-*-apple-darwin
+          path: binaries
+          merge-multiple: true
+
+      - name: Archive .app
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: bash .github/packaging/archive/archive-macos.sh binaries dist "$VERSION"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-dist
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  windows:
+    name: package windows
+    # 打 zip 不需要 Windows 工具；放在 ubuntu 上跑，避免 Git Bash 里没有 zip
+    # 而不得不再引入 7z 这类额外依赖。
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cam4u-*-pc-windows-msvc
+          path: binaries
+          merge-multiple: true
+
+      - name: Archive zip
+        shell: bash
+        run: bash .github/packaging/archive/archive-windows.sh binaries dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-dist
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  appimage:
+    name: package appimage (${{ matrix.arch }})
+    needs: targets
+    # targets.json 里可能一个 appimage 都没有；空矩阵在各版本上的行为不一致，
+    # 显式跳过更可预测。
+    if: ${{ needs.targets.outputs.appimage != '[]' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.targets.outputs.appimage) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: cam4u-${{ matrix.target }}
+          path: binaries
+
+      - name: Install appimagetool
+        shell: bash
+        run: bash .github/packaging/package/install-appimagetool.sh "$APPIMAGETOOL_VERSION" "${{ matrix.arch }}"
+
+      - name: Build AppImage
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: bash .github/packaging/package/package-appimage.sh \
+          "binaries/cam4u-${{ matrix.target }}" dist "$VERSION" "${{ matrix.arch }}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: appimage-${{ matrix.arch }}
+          path: dist/*.AppImage
+          if-no-files-found: error
+          retention-days: 7
+
+  # Microsoft Store：把两个 Windows 二进制打成一个多架构 msixbundle。
+  # 清单和图标变体都由 WinApp CLI（微软官方）生成，仓库里只有一份清单模板
+  # 和一张母版图；商店标识来自 Partner Center 预留值（仓库变量），所以只有
+  # verify 判定 MS Store 渠道可用时才打包，没配置时整条流水线和以前完全一样。
+  msstore:
+    name: package msix
+    if: ${{ inputs.msstore }}
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cam4u-*-pc-windows-msvc
+          path: binaries
+          merge-multiple: true
+
+      # 官方 action；它会校验发布包的 SHA-256 再解压。
+      # CLI 版本钉死：winapp 是 public preview，命令和默认行为会变。
+      - uses: microsoft/setup-WinAppCli@v0.3
+        with:
+          version: v0.8.0
+
+      - name: Build MSIX bundle
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+          MSSTORE_IDENTITY_NAME: ${{ vars.MSSTORE_IDENTITY_NAME }}
+          MSSTORE_PUBLISHER: ${{ vars.MSSTORE_PUBLISHER }}
+          MSSTORE_PUBLISHER_DISPLAY_NAME: ${{ vars.MSSTORE_PUBLISHER_DISPLAY_NAME }}
+          MSSTORE_PFX_BASE64: ${{ secrets.MSSTORE_PFX_BASE64 }}
+          MSSTORE_PFX_PASSWORD: ${{ secrets.MSSTORE_PFX_PASSWORD }}
+        # 编排逻辑在脚本里，和 bash 侧环节保持同一种形态（也能被 verify-inputs 检查）。
+        run: |
+          ./.github/packaging/package/package-msix.ps1 `
+              -Version $env:VERSION -Binaries binaries -Output dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: msstore-dist
+          path: dist/*
+          if-no-files-found: error
+          # 商店提交失败时是靠 "Re-run failed jobs" 重试的，而 GitHub 只允许
+          # 30 天内重跑。保留期必须跟上，否则第 8 天起就没有包可提交了。
+          retention-days: 30

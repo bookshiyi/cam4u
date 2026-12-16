@@ -1,0 +1,85 @@
+name: Publish AUR
+
+# 环节：publish-aur。把 cam4u-bin 推到 AUR。
+# 既能由 release.yml 在发布成功后调用，也能手动重跑（补发/修 AUR 包）。
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "要发布到 AUR 的 release tag（例如 vX.Y.Z）"
+        required: true
+        type: string
+    secrets:
+      AUR_USERNAME:
+        required: true
+      AUR_EMAIL:
+        required: true
+      AUR_SSH_PRIVATE_KEY:
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布到 AUR 的 release tag（例如 vX.Y.Z）"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# AUR 包名固定，并发会互相覆盖；放在环节自己身上比放在 release.yml 上更贴职责。
+concurrency:
+  group: publish-aur
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: publish-aur
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      # 分发时刻重新确认一遍：verify 算 latest 是在构建开始之前，中间可能又发了更高的版本。
+      # 读陈旧值会把 AUR/WinGet/Store 静默回退到旧版本。
+      - name: Check this tag is still the latest release
+        id: latest
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$(bash .github/packaging/verify/is-latest.sh "$TAG" "$REPO")" != "true" ]; then
+              echo "::notice::$TAG is no longer the latest release; AUR will not be updated" >&2
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+              echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 渲染时会把归档下载下来逐项校验布局、算出 sha256；任何不匹配都在
+      # 推送到 AUR 之前失败。
+      - name: Render PKGBUILD
+        if: steps.latest.outputs.skip != 'true'
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: bash .github/packaging/publish/render-pkgbuild.sh "$TAG" aur "$REPO"
+
+      - name: Publish AUR package
+        if: steps.latest.outputs.skip != 'true'
+        uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
+        with:
+          pkgname: cam4u-bin
+          pkgbuild: ./aur/PKGBUILD
+          # 不走 makepkg 构建：上面已逐项校验归档布局，-bin 包本身只做解包安装。
+          test: false
+          # 同一 tag 重跑时 PKGBUILD 没变化，允许空提交，避免重跑必红。
+          allow_empty_commits: true
+          commit_username: ${{ secrets.AUR_USERNAME }}
+          commit_email: ${{ secrets.AUR_EMAIL }}
+          ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          commit_message: Update to ${{ inputs.tag }}
+          ssh_keyscan_types: rsa,ecdsa,ed25519

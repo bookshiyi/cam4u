@@ -11,9 +11,19 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
-from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+TARGETS = ROOT / ".github" / "packaging" / "targets.json"
+
+
+def expected_targets() -> set[str]:
+    """归档必须覆盖 targets.json 里的每一个目标，数量不再手写。"""
+    targets = json.loads(TARGETS.read_text(encoding="utf-8"))
+    if not isinstance(targets, list) or not targets:
+        sys.exit(f"{TARGETS}: expected a non-empty array")
+    return {entry["target"] for entry in targets}
 
 
 def split_archive(name: str) -> str | None:
@@ -52,7 +62,7 @@ def sha256(path: Path) -> str:
 def main() -> None:
     if len(sys.argv) != 5:
         sys.exit(
-            "usage: gen_manifest.py <dist-dir> <version> <tag> <owner/repo>"
+            "usage: gen-update-manifest.py <dist-dir> <version> <tag> <owner/repo>"
         )
 
     dist = Path(sys.argv[1])
@@ -66,9 +76,14 @@ def main() -> None:
         if target is not None:
             archives.append((target, path))
 
-    counts = Counter(os_kind(target) for target, _ in archives)
-    if counts != {"linux": 2, "apple": 2, "windows": 2}:
-        sys.exit(f"expected 2 assets per platform, got {dict(counts)}")
+    found = {target for target, _ in archives}
+    expected = expected_targets()
+    if found != expected:
+        for target in sorted(expected - found):
+            print(f"missing archive for: {target}", file=sys.stderr)
+        for target in sorted(found - expected):
+            print(f"archive for unknown target: {target}", file=sys.stderr)
+        sys.exit(f"archives in {dist} do not match targets.json")
 
     archives.sort(key=lambda item: sort_key(item[0]))
 
