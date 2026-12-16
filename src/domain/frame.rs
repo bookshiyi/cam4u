@@ -9,8 +9,9 @@ static EMPTY_DETECTIONS: LazyLock<Arc<Vec<Detection>>> = LazyLock::new(|| Arc::n
 
 /// 一帧已解码为 BGRA8 的画面。
 ///
-/// 解码器输出 RGBA，采集线程在发布前统一转换为 GPUI `RenderImage`
-/// 所需的 BGRA 字节序；截图导出 PNG 时再交换回 RGBA。
+/// 解码器可能输出 RGBA 或 BGRA（YUYV 的 SIMD 转换器直接输出 BGRA）；
+/// RGBA 路径在发布前统一转换为 GPUI `RenderImage` 所需的 BGRA 字节序，
+/// 截图导出 PNG 时再交换回 RGBA。
 // 刻意不实现 `Clone`：帧包含完整像素缓冲，复制成本很高。
 #[derive(Debug, PartialEq)]
 pub struct Frame {
@@ -34,8 +35,13 @@ impl Frame {
 
     /// 从 RGBA8 像素构造帧，并转换成 GPUI 需要的 BGRA 字节序。
     pub fn from_rgba(width: u32, height: u32, mut pixels: Vec<u8>, capture_fps: f32) -> Self {
-        debug_assert_eq!(Self::expected_pixel_len(width, height), Some(pixels.len()));
         swap_red_blue(&mut pixels);
+        Self::from_bgra(width, height, pixels, capture_fps)
+    }
+
+    /// 从已经是 BGRA8 的像素构造帧（例如 YUYV 的 SIMD 转换器直接输出 BGRA）。
+    pub fn from_bgra(width: u32, height: u32, pixels: Vec<u8>, capture_fps: f32) -> Self {
+        debug_assert_eq!(Self::expected_pixel_len(width, height), Some(pixels.len()));
         Self {
             width,
             height,
@@ -120,5 +126,12 @@ mod tests {
         assert_eq!(frame.pixels, vec![0, 0, 255, 255]);
         assert!(frame.has_valid_pixels());
         assert!(frame.detections.is_empty());
+    }
+
+    #[test]
+    fn bgra_frames_are_kept_as_is() {
+        let frame = Frame::from_bgra(1, 1, vec![0, 0, 255, 255], 30.0);
+        assert_eq!(frame.pixels, vec![0, 0, 255, 255]);
+        assert!(frame.has_valid_pixels());
     }
 }

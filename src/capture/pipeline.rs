@@ -430,17 +430,19 @@ fn capture_loop(
                     width,
                     height,
                     pixels: image.into_raw(),
+                    is_bgra: false,
                 }
             }
         };
         let decode_elapsed = decode_started.elapsed();
-        // 解码器输出 RGBA；`Frame::from_rgba` 统一转换为 GPUI/录像使用的 BGRA。
-        let mut frame = Frame::from_rgba(
-            decoded.width,
-            decoded.height,
-            decoded.pixels,
-            fps_meter.tick(),
-        );
+        // MJPEG 等路径输出 RGBA，需要统一转换为 GPUI/录像使用的 BGRA；
+        // YUYV 的 SIMD 转换器已经直接输出 BGRA，跳过整帧交换。
+        let capture_fps = fps_meter.tick();
+        let mut frame = if decoded.is_bgra {
+            Frame::from_bgra(decoded.width, decoded.height, decoded.pixels, capture_fps)
+        } else {
+            Frame::from_rgba(decoded.width, decoded.height, decoded.pixels, capture_fps)
+        };
         frame_count += 1;
 
         if let Some(active) = recorder.as_mut()
@@ -461,8 +463,8 @@ fn capture_loop(
             recorder = None;
         }
 
-        // 分析走独立线程，队列容量为 1；每帧都提交，工作线程忙时自然丢弃旧请求，
-        // 保证尽量用最新画面识别，同时不拖慢取帧。
+        // 分析走独立线程，队列容量为 1；采集线程按 10Hz 提交，工作线程忙时直接
+        // 跳过准备，保证尽量用最新画面识别，同时不拖慢取帧。
         let vision_started = Instant::now();
         if let Some(vision) = &vision
             && !scan_formats.is_empty()

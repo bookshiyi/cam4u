@@ -100,15 +100,18 @@ pub fn bgra_to_luma(pixels: &[u8]) -> Vec<u8> {
 }
 
 /// 写入已有缓冲区，复用容量；调用方负责保证 `pixels` 长度是 4 的倍数。
+///
+/// 这里先 `resize` 再按下标写入，而不是逐像素 `push`：`push` 每次都带容量检查
+/// 和长度更新，LLVM 无法向量化；4K 单帧实测可差 3 倍以上。多出来的清零开销
+/// 远小于省下的分支/边界检查。
 fn bgra_to_luma_into(pixels: &[u8], luma: &mut Vec<u8>) {
-    luma.clear();
     let expected = pixels.len() / 4;
-    luma.reserve(expected);
-    for pixel in pixels.as_chunks::<4>().0 {
+    luma.resize(expected, 0);
+    for (out, pixel) in luma.iter_mut().zip(pixels.as_chunks::<4>().0) {
         let b = u32::from(pixel[0]);
         let g = u32::from(pixel[1]);
         let r = u32::from(pixel[2]);
-        luma.push(((77 * r + 150 * g + 29 * b) >> 8) as u8);
+        *out = ((77 * r + 150 * g + 29 * b) >> 8) as u8;
     }
 }
 

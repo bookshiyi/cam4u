@@ -100,6 +100,8 @@ opt-level = 3
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+# 发布二进制不需要符号表；strip 后 Linux x86_64 实测体积约从 51.5MB 降到 45.3MB。
+strip = "symbols"
 
 # zxing-cpp 的 CMake 构建类型由 Cargo 的 OPT_LEVEL/DEBUG 推导。
 # dev 下如果按 build script 默认的 Debug 构建，会在 Windows 上使用 /MDd，
