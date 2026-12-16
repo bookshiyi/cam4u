@@ -168,8 +168,11 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ inputs.version }}
-        run: bash .github/packaging/package/package-appimage.sh \
-          "binaries/cam4u-${{ matrix.target }}" dist "$VERSION" "${{ matrix.arch }}"
+        # 必须用块标量：plain scalar 里行尾的 `\` 不会被 shell 当成续行，
+        # YAML 会先把换行折叠成空格，参数就变成带前导空格的 ` binaries/...`。
+        run: |
+          bash .github/packaging/package/package-appimage.sh \
+            "binaries/cam4u-${{ matrix.target }}" dist "$VERSION" "${{ matrix.arch }}"
 
       - uses: actions/upload-artifact@v7
         with:
