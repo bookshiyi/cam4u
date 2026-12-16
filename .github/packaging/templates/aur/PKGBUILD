@@ -1,6 +1,6 @@
 # Maintainer: bookshiyi <bookshiyi at users dot noreply dot github dot com>
 #
-# 由 .github/workflows/aur.yml 在每次 tag 发布后渲染：pkgver 和 sha256sums
+# 由 .github/packaging/publish/render-pkgbuild.sh 在每次 tag 发布后渲染：pkgver 和 sha256sums
 # 会被替换成实际版本和 release 资产校验和。手工更新时改完这两项再跑
 # updpkgsums 即可。
 pkgname=cam4u-bin

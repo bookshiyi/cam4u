@@ -1,0 +1,75 @@
+name: setup-rust
+description: >-
+  统一的 Rust 工具链、Linux 构建依赖与缓存准备。所有需要编译的环节都从这里进入，
+  避免 apt 包列表、链接器参数和缓存配置散落在各个 workflow。
+
+inputs:
+  target:
+    description: "额外安装的编译目标（rustup target），留空表示只装宿主。"
+    required: false
+    default: ""
+  components:
+    description: "额外安装的 toolchain 组件，例如 clippy,rustfmt。"
+    required: false
+    default: ""
+  cache-key:
+    description: "rust-cache 的键；不同环节用不同键，避免互相驱逐。"
+    required: true
+  cache-targets:
+    description: "是否缓存 target/；release 构建体积大，通常关掉。"
+    required: false
+    default: "true"
+  cache-bin:
+    description: "是否缓存 ~/.cargo/bin。CI 不往这里装工具，默认关闭。"
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: ${{ inputs.target }}
+        components: ${{ inputs.components }}
+
+    # Linux 用 lld 链接，比默认 GNU ld 快。放在缓存步骤之前，
+    # 让 RUSTFLAGS 参与 rust-cache 的键计算。
+    - name: Configure Linux linker
+      if: runner.os == 'Linux'
+      shell: bash
+      run: echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+
+    - name: Cache Rust build
+      uses: Swatinem/rust-cache@v2
+      with:
+        key: ${{ inputs.cache-key }}
+        cache-targets: ${{ inputs.cache-targets == 'true' }}
+        cache-bin: ${{ inputs.cache-bin == 'true' }}
+        cache-on-failure: true
+        # 所有环节统一策略：只有 main 上的构建值得占用配额。
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+
+    # 新 runner 镜像可能不带 apt 索引，先更新，否则所有包都会
+    # 报 "Unable to locate package"。
+    - name: Update apt lists
+      if: runner.os == 'Linux'
+      shell: bash
+      run: sudo apt-get update
+
+    - name: Install Linux build dependencies
+      if: runner.os == 'Linux'
+      uses: awalsh128/cache-apt-pkgs-action@v2
+      with:
+        # cmake 是 zxing-cpp bundled 构建所需；runner 镜像自带，
+        # 这里显式声明，避免镜像更新后悄悄缺失。
+        packages: >-
+          clang libclang-dev cmake pkg-config lld
+          libxkbcommon-dev libxkbcommon-x11-dev
+          libwayland-dev libvulkan-dev
+          libfontconfig1-dev libfreetype-dev
+          libx11-dev libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev
+          libssl-dev
+        # 换了 Ubuntu 大版本要递增：缓存键只含包列表/版本号（非 x86 还带架构），
+        # 不区分发行版，否则可能复用旧发行版的 .deb。
+        version: 2.0

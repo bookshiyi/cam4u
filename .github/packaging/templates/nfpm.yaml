@@ -1,5 +1,5 @@
 # nFPM 配置：同一份文件生成 .deb 和 .rpm。
-# 由 .github/packaging/linux/build-packages.sh 调用；可变字段来自环境变量
+# 由 .github/packaging/package/package-deb-rpm.sh 调用；可变字段来自环境变量
 # （NFPM_ARCH / CAM4U_PKG_VERSION / CAM4U_STAGE / GLIBC_FLOOR）。
 name: cam4u
 arch: ${NFPM_ARCH}
@@ -44,7 +44,7 @@ contents:
     packager: deb
     expand: true
 
-# 依赖名按包管理器区分。libc 的下限由 build-packages.sh 从 ELF 里算出来，
+# 依赖名按包管理器区分。libc 的下限由 package/package-deb-rpm.sh 从 ELF 里算出来，
 # 保证不会在 glibc 太旧的发行版上装完直接崩。
 # libxcb / libxkbcommon / Vulkan / Wayland / EGL 里，后三者是 wgpu 在运行时
 # dlopen 的，不会出现在 ldd 结果里，但必须声明。rpm 侧用 soname 依赖，

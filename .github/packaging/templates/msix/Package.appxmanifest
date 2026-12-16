@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  MSIX 清单模板，由 package/gen-msix-staging.py 渲染，再交给 winapp pack 打包。
+  这里引用的 Assets\*.png 不在仓库里：打包时由
+  `winapp manifest update-assets assets/icon.svg` 从母版图派生全套变体。
+
+  占位符里 @IDENTITY_NAME@ 和 @PUBLISHER@ 必须和 Partner Center 里预留的包标识
+  完全一致，否则提交会被拒绝；它们来自仓库变量，不写死在仓库里。
+
+  这是一个 full-trust 桌面应用：EntryPoint=Windows.FullTrustApplication +
+  runFullTrust 受限能力，没有 AppContainer 沙箱。所以应用的相机访问、文件读写
+  和普通 Win32 程序一样，不需要额外的 capabilities 声明。
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap rescap">
+
+  <Identity
+    Name="@IDENTITY_NAME@"
+    Publisher="@PUBLISHER@"
+    Version="@VERSION@"
+    ProcessorArchitecture="@ARCH@" />
+
+  <Properties>
+    <DisplayName>@DISPLAY_NAME@</DisplayName>
+    <PublisherDisplayName>@PUBLISHER_DISPLAY_NAME@</PublisherDisplayName>
+    <Description>@DESCRIPTION@</Description>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+
+  <Dependencies>
+    <!-- GPUI 走 DirectX 11/12，Windows 10 2004 是实际可用的下限。 -->
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-us" />
+    <Resource Language="zh-CN" />
+  </Resources>
+
+  <Applications>
+    <Application Id="cam4u" Executable="cam4u.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="@DISPLAY_NAME@"
+        Description="@DESCRIPTION@"
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png" />
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

@@ -1,5 +1,10 @@
 /target
 /dist
 /binaries
+/staging
 .DS_Store
 Thumbs.db
+/.codegraph
+__pycache__/
+/aur
+/winget-manifests

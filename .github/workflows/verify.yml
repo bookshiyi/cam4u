@@ -1,0 +1,182 @@
+name: Verify
+
+# 环节：verify。回答"这次发布有资格开始吗"，不产出任何构建物。
+# 这是整条流水线里唯一会在 PR 和 tag 上共用的 L0 检查。
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: "ci 只做与发布无关的静态校验；release 额外校验 tag、版本、发布状态和分发凭据。"
+        required: true
+        type: string
+      tag:
+        description: "release 模式下要校验的 tag，例如 v0.2.4。"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      # 全部声明为可选：未配置时输出 disabled，而不是让整个 workflow 起不来。
+      AUR_USERNAME:
+        required: false
+      AUR_EMAIL:
+        required: false
+      AUR_SSH_PRIVATE_KEY:
+        required: false
+      WINGET_TOKEN:
+        required: false
+      MSSTORE_TENANT_ID:
+        required: false
+      MSSTORE_SELLER_ID:
+        required: false
+      MSSTORE_CLIENT_ID:
+        required: false
+      MSSTORE_CLIENT_SECRET:
+        required: false
+    outputs:
+      version:
+        description: "tag 对应的版本号（不带 v）"
+        value: ${{ jobs.verify.outputs.version }}
+      state:
+        description: "new | repair | complete"
+        value: ${{ jobs.verify.outputs.state }}
+      aur:
+        description: "enabled | disabled"
+        value: ${{ jobs.verify.outputs.aur }}
+      winget:
+        description: "enabled | disabled"
+        value: ${{ jobs.verify.outputs.winget }}
+      msstore:
+        description: "enabled | disabled"
+        value: ${{ jobs.verify.outputs.msstore }}
+      latest:
+        description: "这个 tag 是否是当前最新的正式版"
+        value: ${{ jobs.verify.outputs.latest }}
+
+permissions:
+  # 需要读 Release 资产来判断重跑状态，只需要只读权限。
+  contents: read
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      # 所有下游环节都从这里取版本号，tag → version 的翻译只有这一处。
+      version: ${{ steps.tag.outputs.version }}
+      state: ${{ steps.state.outputs.state }}
+      aur: ${{ steps.publishers.outputs.aur }}
+      winget: ${{ steps.publishers.outputs.winget }}
+      msstore: ${{ steps.publishers.outputs.msstore }}
+      latest: ${{ steps.latest.outputs.latest }}
+    steps:
+      # mode 是自由字符串，拼错会让下面三个 if 全部静默跳过、verify 仍然成功。
+      # 所以先把它钉死成枚举值。
+      - name: Verify mode
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          case "$MODE" in
+              ci|release) ;;
+              *) echo "::error::unsupported mode '$MODE' (expected ci or release)"; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@v7
+        with:
+          # 只有 release 模式要判断 tag 是否已在 main / release/* 上，需要完整历史；
+          # PR 上没必要为一个检查拉全量历史。
+          # 注意 '0' 必须加引号：表达式里数字 0 是 falsy，写成 `&& 0 || 1`
+          # 会被折叠成 1，release 就永远拿不到完整历史。
+          fetch-depth: ${{ inputs.mode == 'release' && '0' || '1' }}
+
+      # 不要依赖 runner 镜像里的系统 PyYAML：缺了会让"重复 key"和"PowerShell"
+      # 两项静默跳过，而门禁仍然打印通过。这里建一个带 pyyaml 的 venv 并前置到 PATH。
+      - name: Install gate dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/gate-venv"
+          "$RUNNER_TEMP/gate-venv/bin/pip" install --quiet --disable-pip-version-check pyyaml
+          echo "$RUNNER_TEMP/gate-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Verify repository inputs
+        shell: bash
+        run: bash .github/packaging/verify/verify-inputs.sh
+
+      # 门禁覆盖仓库内部契约；actionlint 覆盖 workflow 自身语义（表达式、needs、
+      # runner label、reusable input、内联 bash）。两者互补，都要跑。
+      - name: Lint workflows
+        shell: bash
+        run: bash .github/packaging/verify/run-actionlint.sh
+
+      - name: Verify tag and version
+        id: tag
+        if: inputs.mode == 'release'
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          version="$(bash .github/packaging/verify/verify-tag.sh "$TAG")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "**version**: \`$version\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Resolve release state
+        id: state
+        if: inputs.mode == 'release'
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          VERSION: ${{ steps.tag.outputs.version }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          state="$(bash .github/packaging/verify/verify-release-state.sh "$TAG" "$VERSION" "$REPO")"
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          echo "**release state**: \`$state\`" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$state" = "complete" ]; then
+              echo "::notice::release $TAG already has every expected asset; downstream stages will be skipped"
+          fi
+
+      # 自动分发渠道只跟最新版本走：重跑旧 tag 时不能把 AUR / WinGet / Store 回退。
+      - name: Resolve latest release
+        id: latest
+        if: inputs.mode == 'release'
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          latest="$(bash .github/packaging/verify/is-latest.sh "$TAG" "$REPO")"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "**is latest**: \`$latest\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Resolve publisher availability
+        id: publishers
+        if: inputs.mode == 'release'
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          PUBLISH_AUR: ${{ vars.PUBLISH_AUR }}
+          PUBLISH_WINGET: ${{ vars.PUBLISH_WINGET }}
+          PUBLISH_MSSTORE: ${{ vars.PUBLISH_MSSTORE }}
+          IS_LATEST: ${{ steps.latest.outputs.latest }}
+          MSSTORE_PRODUCT_ID: ${{ vars.MSSTORE_PRODUCT_ID }}
+          MSSTORE_IDENTITY_NAME: ${{ vars.MSSTORE_IDENTITY_NAME }}
+          MSSTORE_PUBLISHER: ${{ vars.MSSTORE_PUBLISHER }}
+          MSSTORE_PUBLISHER_DISPLAY_NAME: ${{ vars.MSSTORE_PUBLISHER_DISPLAY_NAME }}
+          AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+          AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          MSSTORE_TENANT_ID: ${{ secrets.MSSTORE_TENANT_ID }}
+          MSSTORE_SELLER_ID: ${{ secrets.MSSTORE_SELLER_ID }}
+          MSSTORE_CLIENT_ID: ${{ secrets.MSSTORE_CLIENT_ID }}
+          MSSTORE_CLIENT_SECRET: ${{ secrets.MSSTORE_CLIENT_SECRET }}
+        # 脚本输出 aur=… / winget=… / msstore=…，直接写进 job outputs。
+        run: bash .github/packaging/verify/resolve-publishers.sh >> "$GITHUB_OUTPUT"

@@ -1,170 +1,153 @@
 name: Release
 
-on:
-  # 由 publish.yml 在 integrity + build(release) 通过后调用。
-  workflow_call:
+# 触发层：打 tag 时按 L0 → L1/L2 → L3 → L4 的阶梯推进。
+# 每一级只允许在上一级全绿后开始，最便宜的检查排在最前面。
 
-# 权限按 job 最小化：打包 job 只读仓库，只有真正发布/证明的 job 才需要写。
-env:
-  # 工具版本钉死；checksums.txt 用于校验下载的 nfpm 归档。
-  NFPM_VERSION: v2.49.2
-  # appimagetool 没有发布校验和，只能钉 tag（它构建时还会从 type2-runtime
-  # 的 continuous tag 取 runtime，这一步无法钉）。
-  APPIMAGETOOL_VERSION: 1.9.1
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+# 同一个 tag 只跑一条；跨 tag 的发布由 publish job 上的 release-publish 组串行化
+# （AUR/WinGet 用固定包名，latest 指针也是全局唯一的）。
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
-  # .deb / .rpm：nfpm 是纯 Go 的跨架构打包工具，一个 x86_64 runner 就能同时
-  # 产出 amd64 和 arm64 包，不必每个架构各跑一次。
-  linux-packages:
-    name: linux packages
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
+  # L0：tag 形态、版本一致、来源分支、静态输入、发布状态、分发凭据。
+  # 这一步只要十几秒，却能挡掉绝大多数的发布失败。
+  verify:
+    name: verify
+    uses: ./.github/workflows/verify.yml
+    with:
+      mode: release
+      tag: ${{ github.ref_name }}
+    # 声明为可选：未配置时 verify 会输出 disabled，而不是让 workflow 起不来。
+    secrets:
+      AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+      AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
+      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+      MSSTORE_TENANT_ID: ${{ secrets.MSSTORE_TENANT_ID }}
+      MSSTORE_SELLER_ID: ${{ secrets.MSSTORE_SELLER_ID }}
+      MSSTORE_CLIENT_ID: ${{ secrets.MSSTORE_CLIENT_ID }}
+      MSSTORE_CLIENT_SECRET: ${{ secrets.MSSTORE_CLIENT_SECRET }}
 
-      - name: Download Linux binaries
-        uses: actions/download-artifact@v8
-        with:
-          pattern: cam4u-*-unknown-linux-gnu
-          path: binaries
-          merge-multiple: true
+  # L1 + L2：和 CI 完全相同的 lint + test，发布不跳过任何门禁。
+  # 同时这里也是"已经完整发布过"的短路点：verify 判定 complete 后，
+  # 构建 / 打包 / 发布都会被跳过（回验和已启用的分发渠道仍会运行），
+  # 重跑同一个 tag 是安全的。
+  check:
+    name: check
+    needs: verify
+    if: ${{ needs.verify.outputs.state != 'complete' }}
+    uses: ./.github/workflows/check.yml
 
-      - name: Install nfpm
-        shell: bash
-        run: |
-          set -euo pipefail
-          tool="nfpm_${NFPM_VERSION#v}_Linux_x86_64.tar.gz"
-          base="https://github.com/goreleaser/nfpm/releases/download/${NFPM_VERSION}"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/$tool" "$base/$tool"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/checksums.txt" "$base/checksums.txt"
-          awk -v t="$tool" '$NF == t' "$RUNNER_TEMP/checksums.txt" \
-            | (cd "$RUNNER_TEMP" && sha256sum -c -)
-          sudo tar -xzf "$RUNNER_TEMP/$tool" -C /usr/local/bin nfpm
+  # L3：release 模式的六平台编译。发布用 fail-fast，一个平台挂了不必再烧其余平台。
+  build:
+    name: build
+    needs: check
+    uses: ./.github/workflows/build.yml
+    with:
+      profile: release
+      fail-fast: true
 
-      - name: Build deb and rpm
-        shell: bash
-        run: bash .github/packaging/linux/build-packages.sh
+  # L3.5：把二进制变成用户能装的东西（归档 + deb/rpm/AppImage），各自在合适的 OS 上并行。
+  package:
+    name: package
+    needs: [verify, build]
+    uses: ./.github/workflows/package.yml
+    with:
+      version: ${{ needs.verify.outputs.version }}
+      # Store 渠道启用时才额外打 MSIX：清单里的标识来自 Partner Center 预留值。
+      msstore: ${{ needs.verify.outputs.msstore == 'enabled' }}
+    secrets:
+      MSSTORE_PFX_BASE64: ${{ secrets.MSSTORE_PFX_BASE64 }}
+      MSSTORE_PFX_PASSWORD: ${{ secrets.MSSTORE_PFX_PASSWORD }}
 
-      - uses: actions/upload-artifact@v7
-        with:
-          name: linux-packages
-          path: dist/*
-          if-no-files-found: error
-          retention-days: 7
-
-  # AppImage 必须在目标架构的 Linux 上打：appimagetool 本身也是个 AppImage。
-  appimage:
-    name: appimage (${{ matrix.name }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: x86_64
-            os: ubuntu-latest
-            triple: x86_64-unknown-linux-gnu
-            tool: appimagetool-x86_64.AppImage
-          - name: aarch64
-            os: ubuntu-26.04-arm
-            triple: aarch64-unknown-linux-gnu
-            tool: appimagetool-aarch64.AppImage
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Download binary
-        uses: actions/download-artifact@v8
-        with:
-          name: cam4u-${{ matrix.triple }}
-          path: binaries
-
-      - name: Install appimagetool
-        shell: bash
-        run: |
-          set -euo pipefail
-          url="https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/${{ matrix.tool }}"
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$RUNNER_TEMP/appimagetool" "$url"
-          chmod +x "$RUNNER_TEMP/appimagetool"
-          echo "APPIMAGETOOL=$RUNNER_TEMP/appimagetool" >> "$GITHUB_ENV"
-          echo "ARCH=${{ matrix.name }}" >> "$GITHUB_ENV"
-
-      - name: Build AppImage
-        shell: bash
-        run: bash .github/packaging/linux/build-appimage.sh "binaries/cam4u-${{ matrix.triple }}"
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: appimage-${{ matrix.name }}
-          path: dist/*.AppImage
-          if-no-files-found: error
-          retention-days: 7
-
-  release:
-    name: publish release
-    needs: [linux-packages, appimage]
-    # macOS runner 才有 PlistBuddy 和 codesign，用来组装 .app。
-    runs-on: macos-latest
-    timeout-minutes: 30
+  # L4：汇总、生成 latest.json、出证明、创建 Release、线上回验。
+  publish:
+    name: publish
+    # 必须把 verify 列进直接依赖，否则 needs.verify.outputs.version 取不到。
+    needs: [verify, package]
+    # 不同 tag 的 run 可以并行；但发布是全局唯一的操作（latest 指针、同名资产），
+    # 所以在这里串行化，避免两个 tag 争着改 /releases/latest。
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+    if: ${{ needs.verify.outputs.state != 'complete' }}
     permissions:
       contents: write
       id-token: write
       attestations: write
+    uses: ./.github/workflows/publish.yml
+    with:
+      tag: ${{ github.ref_name }}
+      version: ${{ needs.verify.outputs.version }}
+
+  # state=complete 时 publish 被跳过，但线上回验不能跟着消失：
+  # 重跑同一个 tag 时仍然要用客户端真正访问的地址确认最新清单可用。
+  verify-published:
+    name: verify-published
+    needs: [verify, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'skipped' && needs.verify.outputs.state == 'complete' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-
-      - name: Download binaries
-        uses: actions/download-artifact@v8
-        with:
-          pattern: cam4u-*
-          path: binaries
-          merge-multiple: true
-
-      - name: Download Linux packages
-        uses: actions/download-artifact@v8
-        with:
-          name: linux-packages
-          path: dist
-
-      - name: Download AppImages
-        uses: actions/download-artifact@v8
-        with:
-          pattern: appimage-*
-          path: dist
-          merge-multiple: true
-
-      - name: Verify version matches tag
-        shell: bash
-        run: bash .github/packaging/release/check-version.sh
-
-      - name: Package release assets
-        shell: bash
-        run: bash .github/packaging/release/package.sh
-
-      # 官方 action：为每个发布产物生成 SLSA 构建来源证明，
-      # 用户可用 `gh attestation verify <file> --repo bookshiyi/cam4u` 校验。
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@v4
-        with:
-          subject-path: dist/*
-
-      # 说明完全交给 GitHub 生成（What's Changed / New Contributors /
-      # Full Changelog），不手写任何正文。
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: ${{ github.ref_name }}
-          files: dist/*
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          make_latest: true
-
-      # 发布后用客户端真正会访问的稳定地址再验一遍，尽早发现 latest.json、
-      # 资产命名或上传遗漏的问题。
       - name: Verify published update manifest
         shell: bash
-        run: bash .github/packaging/release/verify-published.sh
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          IS_LATEST: ${{ needs.verify.outputs.latest }}
+        run: bash .github/packaging/verify/verify-release.sh "$TAG" "$REPO"
+
+  # L4：分发渠道。开关是仓库变量，且只在最新版本上自动执行：
+  # 重跑旧 tag 时不能把 AUR / WinGet 回退到旧版本。
+  # 除了正常发布后执行，state=complete（Release 已完整）时也允许重跑，
+  # 用来修复"Release 成功了但 AUR/WinGet 没推上去"这种情况。
+  # 必须显式写 !cancelled()：job 级 if 不带状态函数时 GitHub 会自动前置
+  # success()，而被跳过的 publish 会让它变假，这条重跑路径就永远走不到。
+  publish-aur:
+    name: publish-aur
+    needs: [verify, publish]
+    if: ${{ !cancelled() && needs.verify.outputs.latest == 'true' && needs.verify.outputs.aur == 'enabled' && (needs.publish.result == 'success' || (needs.publish.result == 'skipped' && needs.verify.outputs.state == 'complete')) }}
+    uses: ./.github/workflows/publish-aur.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets:
+      AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+      AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
+      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+
+  publish-winget:
+    name: publish-winget
+    needs: [verify, publish]
+    if: ${{ !cancelled() && needs.verify.outputs.latest == 'true' && needs.verify.outputs.winget == 'enabled' && (needs.publish.result == 'success' || (needs.publish.result == 'skipped' && needs.verify.outputs.state == 'complete')) }}
+    uses: ./.github/workflows/publish-winget.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets:
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+
+  # L4：Microsoft Store。只有真正发布过（publish 成功）才提交，因为上游
+  # package 环节产出的 msixbundle 是同一次运行里的 artifact。
+  # 需要重试时用 run 页面的 "Re-run failed jobs"。
+  publish-msstore:
+    name: publish-msstore
+    needs: [verify, publish]
+    if: ${{ !cancelled() && needs.verify.outputs.latest == 'true' && needs.verify.outputs.msstore == 'enabled' && needs.publish.result == 'success' }}
+    uses: ./.github/workflows/publish-msstore.yml
+    with:
+      tag: ${{ github.ref_name }}
+      version: ${{ needs.verify.outputs.version }}
+    secrets:
+      MSSTORE_TENANT_ID: ${{ secrets.MSSTORE_TENANT_ID }}
+      MSSTORE_SELLER_ID: ${{ secrets.MSSTORE_SELLER_ID }}
+      MSSTORE_CLIENT_ID: ${{ secrets.MSSTORE_CLIENT_ID }}
+      MSSTORE_CLIENT_SECRET: ${{ secrets.MSSTORE_CLIENT_SECRET }}

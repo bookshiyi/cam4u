@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
 # 为已经发布的 tag 生成 WinGet 三件套 manifest。
 #
-# 用法：.github/packaging/winget/generate-manifests.sh vX.Y.Z
+# 用法：.github/packaging/templates/winget/generate-manifests.sh vX.Y.Z
+# 输出到仓库根目录下被 gitignore 的 winget-manifests/，不污染 templates/。
 # 依赖：gh（已登录）、sha256sum 或 shasum
 set -euo pipefail
 
-tag="${1:?usage: .github/packaging/winget/generate-manifests.sh <tag, e.g. vX.Y.Z>}"
+tag="${1:?usage: .github/packaging/templates/winget/generate-manifests.sh <tag, e.g. vX.Y.Z>}"
 version="${tag#v}"
 repo="${GITHUB_REPOSITORY:-bookshiyi/cam4u}"
 identifier="Bookshiyi.Cam4u"
 publisher="bookshiyi"
 manifest_version="1.28.0"
 schema_base="https://aka.ms/winget-manifest"
-out_dir=".github/packaging/winget/${identifier}/${version}"
+out_dir="winget-manifests/${identifier}/${version}"
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
 

@@ -15,7 +15,7 @@ default:
 fmt:
     cargo fmt --all
 
-# CI 使用的格式检查。
+# 格式检查。
 fmt-check:
     cargo fmt --all --check
 
@@ -31,11 +31,20 @@ test:
 build:
     cargo build --all-targets --locked
 
+# 校验发布链路的静态输入（脚本语法、清单格式、workflow 引用）。
+verify-inputs:
+    bash .github/packaging/verify/verify-inputs.sh
+
+# 本地复现发布 tag 判定（形态、版本一致、在 main 或 release/* 上）。
+# 脚本要求 tag 已存在，所以在本地打完 tag、推送之前跑。
+release-check tag:
+    bash .github/packaging/verify/verify-tag.sh {{tag}}
+
 # 本地提交前检查。
 check: fmt-check clippy test
 
-# 本地跑一遍 CI 的主要步骤。
-ci: fmt-check build test clippy
+# 按 CI 的阶梯顺序跑一遍：最便宜的检查排在最前面。
+ci: verify-inputs fmt-check clippy test build
 
 # 启动应用。
 run:
