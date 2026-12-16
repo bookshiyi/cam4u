@@ -35,10 +35,14 @@ build:
 verify-inputs:
     bash .github/packaging/verify/verify-inputs.sh
 
+# 用 actionlint 检查 workflow 语义；会下载固定版本，需要网络。
+lint-workflows:
+    bash .github/packaging/verify/run-actionlint.sh
+
 # 本地复现发布 tag 判定（形态、版本一致、在 main 或 release/* 上）。
 # 脚本要求 tag 已存在，所以在本地打完 tag、推送之前跑。
 release-check tag:
-    bash .github/packaging/verify/verify-tag.sh {{tag}}
+    bash .github/packaging/verify/verify-tag.sh "{{tag}}"
 
 # 本地提交前检查。
 check: fmt-check clippy test
@@ -48,15 +52,15 @@ ci: verify-inputs fmt-check clippy test build
 
 # 启动应用。
 run:
-    cargo run
+    cargo run --locked
 
 # 相机/格式诊断。
 probe:
-    cargo run --example probe
+    cargo run --locked --example probe
 
 # 相机识别诊断：输出检测坐标并保存叠加图。
 detect:
-    cargo run --example detect
+    cargo run --locked --example detect
 
 # Release 构建。
 release:
