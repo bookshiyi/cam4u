@@ -1,6 +1,7 @@
 //! 视觉检测结果的公共类型。
 
 use std::borrow::Cow;
+use std::sync::{Arc, LazyLock};
 
 use rust_i18n::t;
 
@@ -392,6 +393,14 @@ pub enum DetectionKind {
     Barcode,
     /// 二维码。
     QrCode,
+}
+
+/// 共享的空检测结果，避免没有识别结果时反复分配 `Arc<Vec<_>>`。
+static EMPTY_DETECTIONS: LazyLock<Arc<Vec<Detection>>> = LazyLock::new(|| Arc::new(Vec::new()));
+
+/// 共享的空检测结果。
+pub(crate) fn empty_detections() -> Arc<Vec<Detection>> {
+    Arc::clone(&EMPTY_DETECTIONS)
 }
 
 /// 一帧画面上的一个检测结果。

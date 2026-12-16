@@ -17,8 +17,8 @@ use image::{Frame as ImageFrame, RgbaImage};
 use super::Cam4uApp;
 use super::format_select::{FormatField, FormatOptions, dropdown, options_for};
 use crate::capture::CameraSnapshot;
-use crate::domain::camera::{CameraCapabilities, CameraId, CameraInfo, CameraStatus, StreamInfo};
-use crate::domain::detection::Detection;
+use crate::domain::camera::{CameraCapabilities, CameraId, CameraInfo, CameraStatus};
+use crate::domain::detection::{Detection, empty_detections};
 use crate::domain::error::Issue;
 use crate::domain::frame::Frame;
 use crate::domain::recording::RecordingState;
@@ -31,6 +31,8 @@ use rust_i18n::t;
 const THUMBNAIL_MAX_DIM: u32 = 480;
 /// 缩略图刷新间隔；缩略图不需要跟随采集帧率。
 const THUMBNAIL_INTERVAL: Duration = Duration::from_millis(100);
+/// 超过这个时间没有新帧，就认为采集已停住，FPS 显示 0 而不是冻结在旧值。
+const FRAME_STALE_AFTER: Duration = Duration::from_secs(3);
 
 /// 相机磁贴的显示状态。
 ///
@@ -52,6 +54,8 @@ pub struct CameraTile {
     /// 与当前 capabilities 对应的下拉选项；只在能力变化时重建。
     format_options: Option<Arc<FormatOptions>>,
     capture_fps: f32,
+    /// 最近一帧到达时间；用于判断 `capture_fps` 是否已经过期。
+    last_frame_at: Option<Instant>,
     /// 采集线程的 CPU/内存指标；启动失败或占位磁贴为 `None`。
     metrics: Option<Arc<CameraMetrics>>,
     history: MetricsHistory,
@@ -79,11 +83,12 @@ impl CameraTile {
             thumbnail: None,
             thumbnail_mode: false,
             last_thumbnail_at: None,
-            detections: Frame::empty_detections(),
+            detections: empty_detections(),
             recording: RecordingState::Idle,
             capabilities: None,
             format_options: None,
             capture_fps: 0.0,
+            last_frame_at: None,
             metrics,
             history: MetricsHistory::new(),
             sample: MetricsPoint::default(),
@@ -106,10 +111,22 @@ impl CameraTile {
         if !self.status.is_live() {
             return 0.0;
         }
-        let Some(stream) = self.stream_info() else {
+        let Some(capabilities) = self.capabilities.as_ref() else {
             return 0.0;
         };
-        (stream.width as f64) * (stream.height as f64) * (self.capture_fps.max(0.0) as f64)
+        let stream = capabilities.current;
+        (stream.width as f64) * (stream.height as f64) * (self.live_fps() as f64)
+    }
+
+    /// 当前可展示的采集帧率；没有新帧时归零，避免停住的相机一直显示旧值。
+    fn live_fps(&self) -> f32 {
+        if !self.status.is_live() {
+            return 0.0;
+        }
+        let fresh = self
+            .last_frame_at
+            .is_some_and(|at| at.elapsed() <= FRAME_STALE_AFTER);
+        if fresh { self.capture_fps } else { 0.0 }
     }
 
     /// 读取采集线程写入的 CPU/内存并追加到历史曲线。
@@ -124,12 +141,14 @@ impl CameraTile {
 
         let live = self.status.is_live();
         let sample = MetricsPoint {
-            fps: if live { self.capture_fps } else { 0.0 },
+            fps: self.live_fps(),
             cpu: if live {
                 metrics.cpu_percent_fresh()
             } else {
                 0.0
             },
+            // 每相机 CPU 目前只在 Linux 采集；其他平台明确显示 N/A，而不是 0%。
+            cpu_available: cfg!(target_os = "linux"),
             gpu: gpu_share.unwrap_or(0.0),
             ram_bytes: metrics.memory_bytes(),
             gpu_available: gpu_share.is_some(),
@@ -184,6 +203,7 @@ impl CameraTile {
     pub fn apply(&mut self, snapshot: CameraSnapshot, cx: &mut App) -> AppliedSnapshot {
         self.status = snapshot.status;
         self.recording = snapshot.recording;
+        self.detections = snapshot.detections;
 
         let capabilities_changed = self.capabilities.as_ref().map(Arc::as_ptr)
             != snapshot.capabilities.as_ref().map(Arc::as_ptr);
@@ -265,20 +285,9 @@ impl CameraTile {
             self.last_thumbnail_at = Some(Instant::now());
         }
 
-        // `has_valid_pixels` 已保证长度匹配；这里仍保留可展示的错误分支，
-        // 避免 UI 线程因未来不变量漂移直接 panic。
-        let Some(buffer) = RgbaImage::from_raw(frame.width, frame.height, frame.pixels) else {
-            return AppliedSnapshot {
-                issue: Some(
-                    Issue::error(
-                        t!("tile.bad_image_summary", camera = self.info.short_name()),
-                        t!("tile.bad_image_detail"),
-                    )
-                    .with_hint(t!("tile.bad_image_hint")),
-                ),
-                capabilities_changed,
-            };
-        };
+        // 上面的 `has_valid_pixels` 已经保证像素长度与尺寸严格匹配。
+        let buffer = RgbaImage::from_raw(frame.width, frame.height, frame.pixels)
+            .expect("validated frame buffer has exactly width * height * 4 bytes");
         // 采集解码已输出 BGRA，正好是 GPUI `RenderImage` 的内部字节序。
         if let Some(previous) = self
             .image
@@ -288,7 +297,7 @@ impl CameraTile {
         }
 
         self.capture_fps = frame.capture_fps;
-        self.detections = frame.detections;
+        self.last_frame_at = Some(Instant::now());
         log::trace!(
             "camera {}: applied frame {}x{} ({:.1} fps)",
             self.info.id,
@@ -321,7 +330,8 @@ impl CameraTile {
         }
         self.thumbnail_mode = false;
         self.last_thumbnail_at = None;
-        self.detections = Frame::empty_detections();
+        self.last_frame_at = None;
+        self.detections = empty_detections();
     }
 
     pub fn render(&self, cx: &mut Context<Cam4uApp>) -> AnyElement {
@@ -414,11 +424,7 @@ impl CameraTile {
         let gpu_label = format_gpu(self.sample.gpu, self.sample.gpu_available, true);
         // 出流时用实时采集帧率，避免等待下一次 1 秒采样；停流后回到 0。
         let current = MetricsPoint {
-            fps: if self.status.is_live() {
-                self.capture_fps
-            } else {
-                0.0
-            },
+            fps: self.live_fps(),
             ..self.sample
         };
         metrics_row(
@@ -448,7 +454,7 @@ impl CameraTile {
                     .child(t!("tile.connecting").to_string())
                     .into_any_element(),
             ),
-            CameraStatus::Streaming(_) => None,
+            CameraStatus::Streaming => None,
             CameraStatus::Error(_) => Some(
                 Tag::danger()
                     .rounded_full()
@@ -458,7 +464,7 @@ impl CameraTile {
         };
 
         let recording = match &self.recording {
-            RecordingState::Recording { started_at, .. } => {
+            RecordingState::Recording { started_at } => {
                 let elapsed = started_at.elapsed().as_secs();
                 Some(Tag::danger().rounded_full().child(format!(
                     "REC {:02}:{:02}",
@@ -494,7 +500,7 @@ impl CameraTile {
                 t!("tile.waiting_first_frame").to_string(),
                 None,
             ),
-            CameraStatus::Streaming(_) => (
+            CameraStatus::Streaming => (
                 t!("tile.waiting_frame").to_string(),
                 t!("tile.waiting_first_frame").to_string(),
                 None,
@@ -664,13 +670,6 @@ impl CameraTile {
             )
             .into_any_element()
     }
-
-    fn stream_info(&self) -> Option<&StreamInfo> {
-        match &self.status {
-            CameraStatus::Streaming(stream) => Some(stream),
-            _ => None,
-        }
-    }
 }
 
 /// 一次缩略图刷新决策。
@@ -698,13 +697,10 @@ fn thumbnail_refresh(pixels: &[u8], width: u32, height: u32, due: bool) -> Thumb
 /// 缩略图只用于预览，不参与扫码，因此不需要双线性/面积平均；最近邻的
 /// 随机读取量只有输出像素数，单张 4K→480 约 0.5ms。
 fn make_thumbnail(pixels: &[u8], width: u32, height: u32) -> Option<RgbaImage> {
-    let longest = width.max(height);
-    if width == 0 || height == 0 || longest <= THUMBNAIL_MAX_DIM {
+    if width == 0 || height == 0 || width.max(height) <= THUMBNAIL_MAX_DIM {
         return None;
     }
-    let scale = THUMBNAIL_MAX_DIM as f32 / longest as f32;
-    let thumb_width = ((width as f32 * scale).round() as u32).max(1);
-    let thumb_height = ((height as f32 * scale).round() as u32).max(1);
+    let (thumb_width, thumb_height) = crate::util::fit_within(width, height, THUMBNAIL_MAX_DIM);
 
     let source_width = width as usize;
     let source_height = height as usize;
@@ -750,6 +746,23 @@ mod tests {
         assert_eq!(thumbnail.as_raw().len(), 480 * 270 * 4);
 
         assert!(make_thumbnail(&pixels, 320, 240).is_none());
+    }
+
+    #[test]
+    fn stale_frames_report_zero_fps() {
+        let info = CameraInfo::new("test", 0, "Test", "description", "", "index:0");
+        let mut tile = CameraTile::new(info, None);
+        tile.status = CameraStatus::Streaming;
+        tile.capture_fps = 30.0;
+
+        tile.last_frame_at = Some(Instant::now() - Duration::from_secs(4));
+        assert_eq!(tile.live_fps(), 0.0);
+
+        tile.last_frame_at = Some(Instant::now());
+        assert_eq!(tile.live_fps(), 30.0);
+
+        tile.status = CameraStatus::Connecting;
+        assert_eq!(tile.live_fps(), 0.0);
     }
 
     #[test]

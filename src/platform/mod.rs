@@ -15,6 +15,8 @@ const HISTORY_LEN: usize = 60;
 pub struct MetricsPoint {
     pub fps: f32,
     pub cpu: f32,
+    /// CPU 数据是否可用；目前只有 Linux 的每相机 CPU 采样，其他平台显示 `N/A`。
+    pub cpu_available: bool,
     /// 相机磁贴里是进程 GPU 按帧吞吐量分摊的估算值；应用汇总栏是进程 GPU 实际值。
     pub gpu: f32,
     pub ram_bytes: u64,

@@ -42,9 +42,6 @@ tile:
   invalid_frame_summary: "相机 %{camera} 返回了无效画面"
   invalid_frame_detail: "%{width}x%{height} 像素缓冲区为 %{actual} 字节，期望 %{expected} 字节。"
   invalid_frame_hint: "已跳过该帧；如果画面一直不显示，请尝试切换格式或点击“重试”。"
-  bad_image_summary: "相机 %{camera} 的画面无法显示"
-  bad_image_detail: "解码后的帧数据与图像尺寸不匹配。"
-  bad_image_hint: "请尝试切换格式或点击“重试”重新连接相机。"
   connecting: "连接中"
   error: "错误"
   recording_error: "录像错误"
@@ -160,6 +157,10 @@ capture:
   set_control_failed: "相机 %{camera} 的控制项修改失败"
   set_control_failed_detail: "%{control}：%{error}"
   set_control_failed_hint: "该控制项可能被驱动锁定，或当前格式下不可用。"
+  formats_unavailable: "相机 %{camera} 未报告支持的格式"
+  formats_unavailable_hint: "分辨率 / 格式下拉框可能不完整；可点击“重试”重新连接相机。"
+  controls_unavailable: "相机 %{camera} 未报告可调控制项"
+  controls_unavailable_hint: "设置面板可能不完整；可点击“重试”重新连接相机。"
   recording_interrupted: "相机 %{camera} 的录像已中断"
   recording_interrupted_hint: "请检查 ffmpeg 进程和磁盘空间，然后重新开始录像。"
 
@@ -194,6 +195,9 @@ actions:
 app:
   scan_sync_failed: "扫码设置未能同步到 %{count} 台相机"
   scan_sync_hint: "这些相机可能已停止；请点击画面上的“重试”重新连接。"
+  recording_stopped_removed: "相机 %{camera} 已移除，录像已停止"
+  recording_stopped_removed_detail: "预览被移除时，正在进行的录像已关闭。"
+  recording_stopped_removed_hint: "可在系统图片目录下的 cam4u 文件夹中查看视频文件。"
 
 util:
   unknown_panic: "未知异常"

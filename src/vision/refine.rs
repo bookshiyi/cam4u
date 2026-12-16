@@ -250,7 +250,6 @@ mod tests {
             height,
             pixels,
             capture_fps: 30.0,
-            detections: Default::default(),
         }
     }
 

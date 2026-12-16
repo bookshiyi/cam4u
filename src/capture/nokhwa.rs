@@ -9,11 +9,12 @@ use nokhwa::utils::{
     ControlValueSetter, FrameFormat, KnownCameraControl, KnownCameraControlFlag, Resolution,
 };
 use nokhwa::{Camera, utils::RequestedFormat, utils::RequestedFormatType};
+use rust_i18n::t;
 
 use crate::capture::capabilities::{normalize_formats, rank_formats, settable_formats};
 use crate::domain::camera::{CameraCapabilities, CameraId, CameraInfo, PixelFormat, StreamFormat};
 use crate::domain::control::{ControlId, ControlInfo, ControlKind, ControlValue};
-use crate::domain::error::{CaptureError, CaptureResult};
+use crate::domain::error::{CaptureError, CaptureResult, Issue};
 
 /// 初始化平台相机后端（macOS 首次运行会请求权限）。
 pub fn initialize() {
@@ -361,13 +362,27 @@ pub(super) fn from_frame_format(format: FrameFormat) -> PixelFormat {
     }
 }
 
-pub(super) fn read_capabilities(camera: &mut Camera, camera_name: &str) -> CameraCapabilities {
+/// 读取能力列表；读取失败时返回一个可直接展示给用户的 warning。
+///
+/// 后端失败不能让 UI 只看到“下拉框是空的”：调用方负责把 `issues` 交给通知面板。
+pub(super) fn read_capabilities(
+    camera: &mut Camera,
+    camera_name: &str,
+) -> (CameraCapabilities, Vec<Issue>) {
     let current = from_camera_format(camera.camera_format());
+    let mut issues = Vec::new();
 
     let formats: Vec<StreamFormat> = match camera.compatible_camera_formats() {
         Ok(formats) => formats.into_iter().map(from_camera_format).collect(),
         Err(error) => {
             log::warn!("camera {camera_name}: failed to read supported formats: {error}");
+            issues.push(
+                Issue::warning(
+                    t!("capture.formats_unavailable", camera = camera_name),
+                    error.to_string(),
+                )
+                .with_hint(t!("capture.formats_unavailable_hint")),
+            );
             Vec::new()
         }
     };
@@ -392,14 +407,24 @@ pub(super) fn read_capabilities(camera: &mut Camera, camera_name: &str) -> Camer
         }
         Err(error) => {
             log::warn!("camera {camera_name}: failed to read camera controls: {error}");
+            issues.push(
+                Issue::warning(
+                    t!("capture.controls_unavailable", camera = camera_name),
+                    error.to_string(),
+                )
+                .with_hint(t!("capture.controls_unavailable_hint")),
+            );
         }
     }
 
-    CameraCapabilities {
-        current,
-        formats,
-        controls,
-    }
+    (
+        CameraCapabilities {
+            current,
+            formats,
+            controls,
+        },
+        issues,
+    )
 }
 
 pub(super) fn from_camera_control(control: &CameraControl) -> Option<ControlInfo> {

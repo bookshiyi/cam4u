@@ -3,8 +3,27 @@
 //! 这里只放纯函数，避免 `capture` / `vision` / `app` 为了复用而互相依赖。
 
 use std::any::Any;
+use std::sync::LazyLock;
 
 pub(crate) const BYTES_PER_MIB: f64 = 1_048_576.0;
+
+/// 按比例缩放到最长边不超过 `max_dim`。
+pub(crate) fn fit_within(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
+    let longest = width.max(height);
+    if longest <= max_dim || longest == 0 {
+        return (width, height);
+    }
+    let scale = max_dim as f32 / longest as f32;
+    let scaled_width = ((width as f32 * scale).round() as u32).max(1);
+    let scaled_height = ((height as f32 * scale).round() as u32).max(1);
+    (scaled_width, scaled_height)
+}
+
+/// `CAM4U_DEBUG_DETECTIONS` 开关；只读取一次环境变量，避免热路径反复访问。
+pub(crate) fn debug_detections() -> bool {
+    static DEBUG: LazyLock<bool> = LazyLock::new(|| env_flag("CAM4U_DEBUG_DETECTIONS"));
+    *DEBUG
+}
 
 /// 把字节数格式化成易读单位。
 pub(crate) fn format_bytes(bytes: u64) -> String {
@@ -52,6 +71,13 @@ pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fit_preserves_aspect_ratio() {
+        assert_eq!(fit_within(1920, 1080, 1280), (1280, 720));
+        assert_eq!(fit_within(640, 480, 1280), (640, 480));
+        assert_eq!(fit_within(1, 4000, 1000), (1, 1000));
+    }
 
     #[test]
     fn parses_truthy_and_falsy_flags() {

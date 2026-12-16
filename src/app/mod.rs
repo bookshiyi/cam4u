@@ -47,6 +47,11 @@ pub struct Cam4uApp {
     /// 会话必须由应用持有；Drop 时会等待采集线程退出并关闭设备。
     pub(crate) sessions: BTreeMap<CameraId, CaptureSession>,
     pub(crate) reaper: SessionReaper,
+    /// 已交给 reaper、但设备还没真正关闭的相机。
+    ///
+    /// 回收是异步的；在这段时间内重新打开同一个设备会拿到 "device busy"，
+    /// 因此启动路径必须跳过这些 id，等回收完成后再由回调恢复。
+    reaping: BTreeSet<CameraId>,
     /// 当前插着的全部相机（包括被用户关闭的）及启用状态。
     pub(crate) registry: CameraRegistry,
     /// 单相机聚焦视图。
@@ -89,6 +94,7 @@ impl Cam4uApp {
             cameras: Vec::new(),
             sessions: BTreeMap::new(),
             reaper: SessionReaper::new(),
+            reaping: BTreeSet::new(),
             registry: CameraRegistry::new(),
             focused: None,
             layout_previous_focus: None,
@@ -196,6 +202,14 @@ impl Cam4uApp {
     }
 
     fn start_camera(&mut self, info: CameraInfo, cx: &mut Context<Self>) {
+        if self.reaping.contains(&info.id) {
+            log::debug!(
+                "camera {}: start skipped; previous session is still being reaped",
+                info.id
+            );
+            return;
+        }
+
         // 重试/重新启用可能并发触发；已有会话或磁贴时不要覆盖，
         // 否则会在这个线程上 Drop 旧会话并等待采集线程退出。
         if self.sessions.contains_key(&info.id) || self.tile(&info.id).is_some() {
@@ -246,8 +260,8 @@ impl Cam4uApp {
         mut snapshot: CameraSnapshot,
         cx: &mut Context<Self>,
     ) {
-        if let Some(issue) = snapshot.issue.take() {
-            // 采集线程已经记录过同一条日志，这里只负责交给 UI。
+        // 采集线程已经记录过这些日志，这里只负责交给 UI。
+        for issue in std::mem::take(&mut snapshot.issues) {
             self.show_issue(issue);
         }
 
@@ -314,17 +328,44 @@ impl Cam4uApp {
         cx.notify();
     }
 
-    /// 移除相机；返回一个在设备真正关闭后完成的通道（用于重试前等待）。
-    fn remove_camera(
-        &mut self,
-        device: &CameraId,
-        cx: &mut Context<Self>,
-    ) -> Option<async_channel::Receiver<()>> {
+    /// 移除相机，并把会话交给后台回收。
+    fn remove_camera(&mut self, device: &CameraId, cx: &mut Context<Self>) {
+        // 录像由采集线程持有，移除会话会触发 ffmpeg 收尾；这里明确告知用户，
+        // 而不是让录像在后台静默结束。
+        let recording_camera = self
+            .tile(device)
+            .filter(|tile| tile.is_recording())
+            .map(|tile| tile.info.short_name().to_string());
+        if let Some(camera) = recording_camera {
+            self.report_issue(
+                Issue::warning(
+                    t!("app.recording_stopped_removed", camera = camera),
+                    t!("app.recording_stopped_removed_detail"),
+                )
+                .with_hint(t!("app.recording_stopped_removed_hint")),
+            );
+        }
+
         // 会话的 join 可能等待驱动返回，交给后台 reaper，避免冻结 UI。
-        let reaped = self
+        if let Some(reaped) = self
             .sessions
             .remove(device)
-            .map(|session| self.reaper.reap(session));
+            .map(|session| self.reaper.reap(session))
+        {
+            self.reaping.insert(device.clone());
+            let id = device.clone();
+            cx.spawn(async move |this, cx| {
+                let _ = reaped.recv().await;
+                let _ = this.update(cx, |app, cx| {
+                    app.reaping.remove(&id);
+                    // 回收期间可能错过了 enable / 热插拔变化；完成后再对齐一次。
+                    app.sync_sessions(cx);
+                    app.sort_cameras();
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
 
         self.control_sliders.remove_camera(device);
 
@@ -339,8 +380,6 @@ impl Cam4uApp {
         if self.settings.as_ref() == Some(device) {
             self.settings = None;
         }
-
-        reaped
     }
 
     /// 画面单击处理：把该相机放大为主画面，其余相机缩到底部边缘；
@@ -420,7 +459,7 @@ impl Cam4uApp {
             .filter(|id| !self.registry.is_enabled(id))
             .collect();
         for id in stale {
-            let _ = self.remove_camera(&id, cx);
+            self.remove_camera(&id, cx);
         }
 
         let to_start: Vec<CameraInfo> = self
@@ -431,6 +470,7 @@ impl Cam4uApp {
                 self.registry.is_enabled(&info.id)
                     && !self.sessions.contains_key(&info.id)
                     && self.tile(&info.id).is_none()
+                    && !self.reaping.contains(&info.id)
             })
             .cloned()
             .collect();
@@ -489,8 +529,13 @@ impl Cam4uApp {
 
         let failures: Vec<_> = self
             .sessions
-            .values()
-            .filter_map(|session| session.set_scan_formats(formats).err())
+            .iter()
+            .filter(|(id, _)| {
+                // 线程已退出（Error 磁贴）的会话无法接收命令；重试会用新的
+                // scan_formats 重建会话，不必在这里按错误提示一次。
+                self.tile(id).is_none_or(|tile| !tile.status().is_error())
+            })
+            .filter_map(|(_, session)| session.set_scan_formats(formats).err())
             .map(|error| error.issue())
             .collect();
         if !failures.is_empty() {
@@ -617,7 +662,7 @@ impl Cam4uApp {
         }
 
         for id in &diff.removed {
-            let _ = self.remove_camera(id, cx);
+            self.remove_camera(id, cx);
         }
 
         // 设备名称/位置等元信息变化时同步到已存在的磁贴，避免选择器与画面信息不一致。

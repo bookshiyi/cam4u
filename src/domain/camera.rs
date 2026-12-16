@@ -154,24 +154,6 @@ impl fmt::Display for StreamFormat {
     }
 }
 
-/// 当前正在出流的实际参数。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StreamInfo {
-    pub width: u32,
-    pub height: u32,
-    pub format: PixelFormat,
-}
-
-impl StreamInfo {
-    pub fn from_format(format: &StreamFormat) -> Self {
-        Self {
-            width: format.width,
-            height: format.height,
-            format: format.pixel_format,
-        }
-    }
-}
-
 /// 相机支持的格式和可调参数。
 #[derive(Clone, Debug, PartialEq)]
 pub struct CameraCapabilities {
@@ -285,14 +267,15 @@ impl CameraCapabilities {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CameraStatus {
     Connecting,
-    Streaming(StreamInfo),
+    /// 正在出流；当前分辨率 / 格式以 capabilities.current 为唯一事实来源。
+    Streaming,
     /// 致命错误：采集线程已停止，需要重试才能恢复。
     Error(Issue),
 }
 
 impl CameraStatus {
     pub fn is_live(&self) -> bool {
-        matches!(self, Self::Streaming(_))
+        matches!(self, Self::Streaming)
     }
 
     pub fn is_error(&self) -> bool {
@@ -357,14 +340,7 @@ mod tests {
     #[test]
     fn status_helpers_match_variant() {
         assert!(!CameraStatus::Connecting.is_live());
-        assert!(
-            CameraStatus::Streaming(StreamInfo {
-                width: 1,
-                height: 1,
-                format: PixelFormat::Gray,
-            })
-            .is_live()
-        );
+        assert!(CameraStatus::Streaming.is_live());
         assert!(CameraStatus::Error(Issue::error("camera unavailable", "boom")).is_error());
     }
 }

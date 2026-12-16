@@ -7,20 +7,12 @@
 
 use zxingcpp::{BarcodeFormat, Binarizer, EanAddOnSymbol, ImageFormat, ImageView, PointI, read};
 
-use std::sync::LazyLock;
-
 use super::prepare::Prepared;
 use crate::domain::detection::{
     Detection, DetectionKind, NormalizedPoint, NormalizedQuad, NormalizedRect, ScanFormat,
     ScanFormats,
 };
-
-/// 调试开关只读取一次环境变量，避免每个检测结果都访问环境。
-fn debug_detections() -> bool {
-    static DEBUG: LazyLock<bool> =
-        LazyLock::new(|| crate::util::env_flag("CAM4U_DEBUG_DETECTIONS"));
-    *DEBUG
-}
+use crate::util::debug_detections;
 
 /// 单帧最多返回的候选数。
 ///

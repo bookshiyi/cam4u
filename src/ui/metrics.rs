@@ -134,7 +134,11 @@ fn metric_cards(
             MetricCard {
                 id: format!("{id_prefix}-cpu-chart"),
                 title: "CPU",
-                value: format!("{:.0}%", current.cpu),
+                value: if current.cpu_available {
+                    format!("{:.0}%", current.cpu)
+                } else {
+                    "N/A".to_string()
+                },
                 color: theme::warning().into(),
                 domain: cpu_domain,
                 height,

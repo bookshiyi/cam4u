@@ -1,5 +1,6 @@
 //! 采集会话生命周期与 UI 之间的数据交接。
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver as CommandReceiver, Sender as CommandSender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -11,7 +12,7 @@ use super::CameraCommand;
 use super::pipeline;
 use crate::domain::camera::{CameraCapabilities, CameraInfo, CameraStatus, StreamFormat};
 use crate::domain::control::{ControlId, ControlValue};
-use crate::domain::detection::ScanFormats;
+use crate::domain::detection::{Detection, ScanFormats};
 use crate::domain::error::{CaptureError, CaptureResult, Issue};
 use crate::domain::frame::Frame;
 use crate::domain::recording::RecordingState;
@@ -25,10 +26,12 @@ use rust_i18n::t;
 pub struct CameraSnapshot {
     pub status: CameraStatus,
     pub frame: Option<Frame>,
+    /// 最近一次分析结果；分析可能落后于画面，因此与 `frame` 独立。
+    pub detections: Arc<Vec<Detection>>,
     pub recording: RecordingState,
     pub capabilities: Option<Arc<CameraCapabilities>>,
     /// 采集线程产生的非致命错误；UI 消费一次后清空。
-    pub issue: Option<Issue>,
+    pub issues: Vec<Issue>,
 }
 
 /// 只保留「最新一帧」的邮箱。
@@ -42,9 +45,10 @@ pub struct CameraMailbox {
 struct MailboxState {
     status: CameraStatus,
     frame: Option<Frame>,
+    detections: Arc<Vec<Detection>>,
     recording: RecordingState,
     capabilities: Option<Arc<CameraCapabilities>>,
-    issue: Option<Issue>,
+    issues: VecDeque<Issue>,
 }
 
 impl CameraMailbox {
@@ -53,9 +57,10 @@ impl CameraMailbox {
             state: Mutex::new(MailboxState {
                 status: CameraStatus::Connecting,
                 frame: None,
+                detections: crate::domain::detection::empty_detections(),
                 recording: RecordingState::Idle,
                 capabilities: None,
-                issue: None,
+                issues: VecDeque::new(),
             }),
         }
     }
@@ -65,9 +70,10 @@ impl CameraMailbox {
         CameraSnapshot {
             status: state.status.clone(),
             frame: state.frame.take(),
+            detections: Arc::clone(&state.detections),
             recording: state.recording.clone(),
             capabilities: state.capabilities.clone(),
-            issue: state.issue.take(),
+            issues: state.issues.drain(..).collect(),
         }
     }
 
@@ -82,8 +88,11 @@ impl CameraMailbox {
         self.update(wake, |state| state.status = status);
     }
 
-    fn store_frame(&self, frame: Frame, wake: &Sender<()>) {
-        self.update(wake, |state| state.frame = Some(frame));
+    fn store_frame(&self, frame: Frame, detections: Arc<Vec<Detection>>, wake: &Sender<()>) {
+        self.update(wake, |state| {
+            state.frame = Some(frame);
+            state.detections = detections;
+        });
     }
 
     fn store_recording(&self, recording: RecordingState, wake: &Sender<()>) {
@@ -95,7 +104,15 @@ impl CameraMailbox {
     }
 
     fn store_issue(&self, issue: Issue, wake: &Sender<()>) {
-        self.update(wake, |state| state.issue = Some(issue));
+        // UI 每帧只取一次快照；保留少量最近错误，避免同一轮里后一条覆盖前一条。
+        // 超过上限时丢弃最旧的条目，与通知面板的 32 条上限保持一致的“最新优先”。
+        const MAX_PENDING_ISSUES: usize = 8;
+        self.update(wake, |state| {
+            if state.issues.len() >= MAX_PENDING_ISSUES {
+                state.issues.pop_front();
+            }
+            state.issues.push_back(issue);
+        });
     }
 }
 
@@ -116,8 +133,8 @@ impl FramePublisher {
         self.mailbox.store_status(status, &self.wake);
     }
 
-    pub(super) fn publish(&self, frame: Frame) {
-        self.mailbox.store_frame(frame, &self.wake);
+    pub(super) fn publish(&self, frame: Frame, detections: Arc<Vec<Detection>>) {
+        self.mailbox.store_frame(frame, detections, &self.wake);
     }
 
     pub(super) fn set_recording(&self, recording: RecordingState) {
@@ -311,8 +328,11 @@ mod tests {
             height: 1,
             pixels: vec![value; 4],
             capture_fps: 30.0,
-            detections: Default::default(),
         }
+    }
+
+    fn empty_detections() -> Arc<Vec<Detection>> {
+        crate::domain::detection::empty_detections()
     }
 
     #[test]
@@ -320,8 +340,8 @@ mod tests {
         let mailbox = CameraMailbox::new();
         let (wake, rx) = async_channel::bounded(1);
 
-        mailbox.store_frame(frame(1), &wake);
-        mailbox.store_frame(frame(2), &wake);
+        mailbox.store_frame(frame(1), empty_detections(), &wake);
+        mailbox.store_frame(frame(2), empty_detections(), &wake);
 
         // 两次写入只保留一个唤醒通知，但 UI 取到的是最新帧。
         assert!(rx.try_recv().is_ok());
@@ -335,7 +355,7 @@ mod tests {
     fn take_clears_pending_frame() {
         let mailbox = CameraMailbox::new();
         let (wake, _rx) = async_channel::bounded(1);
-        mailbox.store_frame(frame(3), &wake);
+        mailbox.store_frame(frame(3), empty_detections(), &wake);
 
         assert!(mailbox.take().frame.is_some());
         assert!(mailbox.take().frame.is_none());
@@ -349,9 +369,24 @@ mod tests {
         mailbox.store_issue(Issue::error("录制失败", "disk full"), &wake);
 
         assert!(rx.try_recv().is_ok());
-        let issue = mailbox.take().issue.expect("issue is delivered");
-        assert_eq!(issue.summary, "录制失败");
-        assert!(mailbox.take().issue.is_none());
+        let issues = mailbox.take().issues;
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].summary, "录制失败");
+        assert!(mailbox.take().issues.is_empty());
+    }
+
+    #[test]
+    fn multiple_issues_in_one_wake_are_all_delivered() {
+        let mailbox = CameraMailbox::new();
+        let (wake, _rx) = async_channel::bounded(1);
+
+        mailbox.store_issue(Issue::error("录像失败", "disk full"), &wake);
+        mailbox.store_issue(Issue::warning("控制失败", "busy"), &wake);
+
+        let issues = mailbox.take().issues;
+        assert_eq!(issues.len(), 2);
+        assert_eq!(issues[0].summary, "录像失败");
+        assert_eq!(issues[1].summary, "控制失败");
     }
 
     #[test]

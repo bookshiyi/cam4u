@@ -144,6 +144,7 @@ impl AppMetrics {
         let sample = MetricsPoint {
             fps: frames as f32 / elapsed,
             cpu,
+            cpu_available: self.system.is_some(),
             gpu,
             gpu_available,
             ram_bytes: memory_bytes,

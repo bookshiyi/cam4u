@@ -1,8 +1,7 @@
-//! 帧解码：MJPEG → RGBA8，YUYV → BGRA8。
+//! 帧解码：统一输出 GPUI `RenderImage` 需要的 BGRA8。
 //!
-//! zune-jpeg 的 SIMD 路径只覆盖 RGBA，所以 MJPEG 先解成 RGBA，再由采集线程
-//! 统一转换为 GPUI `RenderImage` 需要的 BGRA。YUYV 的 SIMD 转换器本身支持
-//! BGRA 输出，直接一步到位，省掉整帧红蓝交换。
+//! zune-jpeg 的 SIMD 路径只覆盖 RGBA，所以 MJPEG 先解成 RGBA，再在解码边界
+//! 做一次字宽红蓝交换。YUYV 的 SIMD 转换器本身支持 BGRA 输出，不需要交换。
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use yuvutils_rs::{
@@ -12,20 +11,20 @@ use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
+use crate::domain::frame::swap_red_blue;
+
 #[derive(Debug)]
 pub struct DecodedFrame {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
-    /// `pixels` 是否已经是 GPUI 需要的 BGRA；否则是 RGBA，发布前需要交换。
-    pub is_bgra: bool,
 }
 
 /// 解码一段完整的 JPEG 数据（调用方应先用 [`mjpeg_payload`] 去掉设备填充）。
 pub fn decode_mjpeg(data: &[u8]) -> Result<DecodedFrame> {
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
     let mut decoder = JpegDecoder::new_with_options(std::io::Cursor::new(data), options);
-    let pixels = decoder
+    let mut pixels = decoder
         .decode()
         .map_err(|err| anyhow!("JPEG decode failed: {err}"))?;
     let (width, height) = decoder
@@ -42,11 +41,11 @@ pub fn decode_mjpeg(data: &[u8]) -> Result<DecodedFrame> {
         );
     }
 
+    swap_red_blue(&mut pixels);
     Ok(DecodedFrame {
         width,
         height,
         pixels,
-        is_bgra: false,
     })
 }
 
@@ -97,7 +96,6 @@ pub fn decode_yuyv(data: &[u8], width: u32, height: u32) -> Result<DecodedFrame>
         width,
         height,
         pixels: bgra,
-        is_bgra: true,
     })
 }
 
@@ -132,7 +130,6 @@ mod tests {
         assert_eq!(frame.pixels.len(), 2 * 4);
         assert_eq!(&frame.pixels[3..4], &[255]);
         assert_eq!(&frame.pixels[7..8], &[255]);
-        assert!(frame.is_bgra);
     }
 
     #[test]
