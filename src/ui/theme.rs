@@ -48,4 +48,4 @@ pub const CAMERA_PADDING: f32 = 6.0;
 /// 相机磁贴之间的间距；半间距加在 cell 内侧，保证网格紧凑但仍可区分。
 pub const TILE_GAP: f32 = 6.0;
 /// 右侧相机设置栏宽度；布局计算和设置栏本身共用。
-pub const SETTINGS_WIDTH: f32 = 380.0;
+pub const SETTINGS_WIDTH: f32 = 340.0;
