@@ -33,7 +33,6 @@ pub struct SidebarStats {
     pub live_count: usize,
     pub recording_count: usize,
     pub has_frames: bool,
-    pub focused: bool,
     pub snapshotting: bool,
 }
 
@@ -80,16 +79,7 @@ pub fn sidebar_actions(stats: SidebarStats, cx: &mut Context<Cam4uApp>) -> AnyEl
         .flex_none()
         .gap_2()
         .child(snapshot_all)
-        .child(record_all)
-        .when(stats.focused, |element| {
-            element.child(
-                Button::new("show-grid")
-                    .icon(IconName::LayoutGrid)
-                    .accessibility_label(t!("sidebar.back_to_grid"))
-                    .tooltip(t!("sidebar.back_to_grid"))
-                    .on_click(cx.listener(|app, _, _, cx| app.show_grid(cx))),
-            )
-        });
+        .child(record_all);
 
     actions.into_any_element()
 }
@@ -346,7 +336,6 @@ impl Render for Cam4uApp {
             settings_tile.is_some(),
         );
 
-        let focused = self.is_focused();
         let body = if self.cameras.is_empty() {
             empty_state(!self.registry.discovered().is_empty())
         } else {
@@ -372,7 +361,6 @@ impl Render for Cam4uApp {
                 live_count: self.live_count(),
                 recording_count,
                 has_frames: self.has_frames(),
-                focused,
                 snapshotting: self.snapshot_in_flight,
             },
             cx,
@@ -437,10 +425,14 @@ impl Render for Cam4uApp {
             .child(sidebar)
             .child(
                 div()
+                    .id("preview-blank-area")
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
                     .p(px(theme::CAMERA_PADDING))
+                    // 点击预览区的空白处：先关闭设置面板，没有面板时回到网格。
+                    // 相机磁贴会在自身根节点阻止点击继续冒泡。
+                    .on_click(cx.listener(|app, _, _, cx| app.handle_preview_blank_click(cx)))
                     .child(body),
             )
             .when_some(settings_sidebar, |element, settings| {

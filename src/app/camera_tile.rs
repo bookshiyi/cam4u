@@ -425,7 +425,7 @@ impl CameraTile {
             self.info.id.as_str(),
             current,
             &self.history,
-            30.0,
+            20.0,
             gpu_label,
         )
     }
