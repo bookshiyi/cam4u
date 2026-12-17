@@ -300,6 +300,7 @@ impl Render for Cam4uApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frames.fetch_add(1, Ordering::Relaxed);
         self.flush_snapshot_reports(window, cx);
+        self.flush_recording_reports(window, cx);
         self.flush_notices(window, cx);
 
         // 侧栏宽度跟随最长的设备名，并给勾选框、内边距和操作按钮留出余量。

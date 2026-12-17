@@ -438,7 +438,7 @@ src/
 │   ├── format_select.rs    # 生成格式下拉选项 + 菜单（缓存由 CameraTile 持有）
 │   ├── control_sliders.rs  # 数字控制项滑动条实体与 capabilities 同步
 │   ├── camera_settings.rs  # 相机控制面板（滑动条 / Switch / 重置）
-│   ├── notices.rs          # 后台错误 → GPUI Kit 通知（复用上游 toast）
+│   ├── notices.rs          # 后台结果/错误 → GPUI Kit 通知（复用上游 toast）
 │   └── update.rs           # 更新状态、左下角入口、详情对话框
 ├── ui/                     # 可复用展示组件，不反向依赖 app
 │   ├── metrics.rs          # 指标卡片、图表格式化
@@ -495,6 +495,7 @@ Canvas 绘制图像 + 绿色旋转框 + 随框旋转的识别文字
 - 录像：`record_<设备序号>_<毫秒时间戳>.mkv`，可直接用 mpv / VLC / ffplay 播放。
 - 截图/录像统一通过左侧栏的圆形按钮操作：拍照按钮保存全部画面截图，红色录像按钮对所有正在出流的相机同时开始/停止录像；录像中的磁贴会显示红色 `REC mm:ss`。
 - 单个相机磁贴不再提供独立的拍照/录像按钮，避免与全局操作重复。
+- 截图/录像保存完成的通知带一个文件夹图标：点击后交给系统文件管理器定位刚保存的文件（Linux 打开所在目录）。
 - 录像使用 ffmpeg 的 wallclock 时间戳，低光下相机自动降帧也不会导致播放速度异常。
 
 ## 条形码 / 二维码
