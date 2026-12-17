@@ -506,6 +506,15 @@ impl Cam4uApp {
         }
     }
 
+    /// 再次点击同一台相机的设置按钮时收起面板；其他相机则切换过去。
+    pub(crate) fn toggle_settings(&mut self, device: &CameraId, cx: &mut Context<Self>) {
+        if self.settings.as_ref() == Some(device) {
+            self.close_settings(cx);
+        } else {
+            self.open_settings(device, cx);
+        }
+    }
+
     /// 勾选或取消勾选单个码制。
     pub(crate) fn set_scan_format(
         &mut self,

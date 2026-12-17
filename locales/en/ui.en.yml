@@ -32,7 +32,6 @@ settings:
   reset_tooltip: "Restore camera controls to defaults"
   close: "Close"
   waiting: "Waiting for camera capabilities…"
-  controls: "Controls"
   no_controls: "No adjustable controls"
 
 tile:
