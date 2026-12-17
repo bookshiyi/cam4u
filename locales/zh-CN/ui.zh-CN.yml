@@ -32,7 +32,6 @@ settings:
   reset_tooltip: "将相机控制项恢复为默认值"
   close: "关闭"
   waiting: "等待相机能力信息…"
-  controls: "控制项"
   no_controls: "没有可调节的控制项"
 
 tile:

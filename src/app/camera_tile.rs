@@ -729,7 +729,7 @@ fn settings_button(device: &CameraId, cx: &mut Context<Cam4uApp>) -> Button {
         .accessibility_label(t!("settings.title"))
         .tooltip(t!("settings.title"))
         .on_click(cx.listener(move |app, _, _, cx| {
-            app.open_settings(&device, cx);
+            app.toggle_settings(&device, cx);
         }))
 }
 

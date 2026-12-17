@@ -118,11 +118,7 @@ fn content(
         return section_text(t!("settings.waiting").to_string());
     };
 
-    let mut element = div()
-        .flex()
-        .flex_col()
-        .gap_4()
-        .child(section_title(t!("settings.controls").to_string()));
+    let mut element = div().flex().flex_col().gap_4();
 
     if capabilities.controls.is_empty() {
         element = element.child(section_text(t!("settings.no_controls").to_string()));
@@ -278,15 +274,6 @@ fn value_text(text: String) -> AnyElement {
         .text_sm()
         .text_color(theme::text())
         .child(SharedString::from(text))
-        .into_any_element()
-}
-
-fn section_title(title: String) -> AnyElement {
-    div()
-        .text_xs()
-        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-        .text_color(theme::muted())
-        .child(title)
         .into_any_element()
 }
 
