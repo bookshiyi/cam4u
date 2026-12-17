@@ -74,6 +74,23 @@ pub fn rank_formats(candidates: impl IntoIterator<Item = StreamFormat>) -> Vec<S
     formats
 }
 
+/// 把用户指定的格式放到候选队首；其余候选保持原有优先级。
+///
+/// 用户手动选过的格式是明确意图：即使它不在默认排名靠前的位置（例如为了
+/// 避开带宽不足而选了 640×480），重试时也应该先尝试它。
+pub fn prioritize_preferred(
+    ranked: Vec<StreamFormat>,
+    preferred: Option<StreamFormat>,
+) -> Vec<StreamFormat> {
+    let Some(preferred) = preferred else {
+        return ranked;
+    };
+    let mut candidates = Vec::with_capacity(ranked.len() + 1);
+    candidates.push(preferred);
+    candidates.extend(ranked.into_iter().filter(|format| *format != preferred));
+    candidates
+}
+
 fn score(format: &StreamFormat) -> f64 {
     let area = f64::from(format.width) * f64::from(format.height);
     let fps = f64::from(format.frame_rate);
@@ -198,6 +215,37 @@ mod tests {
                 .iter()
                 .any(|format| format.width == 3840 && format.height == 2160)
         );
+    }
+
+    #[test]
+    fn user_preferred_format_is_tried_first() {
+        let ranked = rank_formats([
+            format(1920, 1080, PixelFormat::Mjpeg, 60),
+            format(640, 480, PixelFormat::Mjpeg, 30),
+        ]);
+        let preferred = format(640, 480, PixelFormat::Mjpeg, 30);
+        let candidates = prioritize_preferred(ranked.clone(), Some(preferred));
+
+        assert_eq!(candidates.first(), Some(&preferred));
+        // 仍然保留其余候选，指定格式失败时可以回退。
+        assert_eq!(candidates.len(), ranked.len());
+        assert_eq!(candidates.iter().filter(|f| **f == preferred).count(), 1);
+    }
+
+    #[test]
+    fn a_preference_outside_the_ranking_is_kept_as_an_extra_attempt() {
+        let ranked = rank_formats([format(1280, 720, PixelFormat::Mjpeg, 30)]);
+        // 例如 HDMI 输入分辨率变化后，旧选择已不在枚举结果里。
+        let preferred = format(640, 480, PixelFormat::Mjpeg, 15);
+        let candidates = prioritize_preferred(ranked.clone(), Some(preferred));
+
+        assert_eq!(candidates, vec![preferred, ranked[0]]);
+    }
+
+    #[test]
+    fn without_a_preference_the_ranking_is_unchanged() {
+        let ranked = rank_formats([format(1280, 720, PixelFormat::Mjpeg, 30)]);
+        assert_eq!(prioritize_preferred(ranked.clone(), None), ranked);
     }
 
     #[test]

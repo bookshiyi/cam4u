@@ -231,6 +231,9 @@ impl Cam4uApp {
         // 同一个完成通道：async-channel 的一条消息只会交给一个接收者。
         self.remove_camera(device, cx);
         if had_session {
+            // 磁贴已经移除，但设备要等 reaper 关闭后才重启；先刷新界面，
+            // 避免旧磁贴一直留在屏幕上。
+            cx.notify();
             return;
         }
 

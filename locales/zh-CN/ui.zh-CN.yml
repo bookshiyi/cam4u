@@ -66,7 +66,13 @@ issue:
 
 capture:
   stopped: "相机 %{camera} 已停止"
-  stopped_hint: "请检查设备连接，然后点击画面上的“重试”；如果带宽不足，可以先停用其他相机。"
+  stopped_hint: "请检查设备连接，然后点击画面上的“重试”；如果带宽不足，可尝试选择更低的分辨率或帧率（有下拉框时，选好后会自动重试）。"
+  frame_decode_failed: "相机 %{camera} 有一帧画面解码失败"
+  frame_decode_failed_detail: "%{error}"
+  frame_decode_failed_hint: "已跳过该帧；如果持续失败，请选择更低的分辨率 / 帧率，或点击“重试”。"
+  empty_frames: "相机 %{camera} 没有收到画面数据"
+  empty_frames_detail: "设备持续发送空的 %{format} 帧。"
+  empty_frames_hint: "请检查 HDMI 输入信号，或降低帧率。部分采集卡无法真正达到它上报的帧率。"
   thread_exited: "相机 %{camera} 的采集线程异常退出"
   thread_exited_hint: "请点击“重试”重新打开相机；如果问题重复出现，请查看日志并反馈。"
   vision_unavailable: "相机 %{camera} 的条码识别不可用"
