@@ -1,0 +1,604 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cam4u 扫码样本 · 条形码与二维码</title>
+<!--
+  单文件离线扫码测试页，覆盖 cam4u 支持的全部码制：
+  Code 128 / Code 39 / Code 93 / EAN-13 / EAN-8 / UPC-A / UPC-E / ITF / Codabar，
+  二维码包含 QR Code / Micro QR / rMQR 三种形态。
+  条码与二维码由 Zint 2.16.0 生成为内联 SVG，无外部依赖。
+-->
+<style>
+  :root {
+    --bg: #0b0f14;
+    --surface: #121822;
+    --border: #243040;
+    --text: #e6edf3;
+    --muted: #8493a5;
+    --green: #3ddc97;
+    --cyan: #35d0ff;
+    --ink: #101418;
+    --ink-muted: #5b6672;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+
+  html { -webkit-text-size-adjust: 100%; }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background:
+      radial-gradient(900px 520px at 10% -10%, rgba(53, 208, 255, 0.13), transparent 62%),
+      radial-gradient(820px 480px at 94% -4%, rgba(61, 220, 151, 0.10), transparent 58%),
+      var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  .page {
+    max-width: 1400px;
+    margin: 0 auto;
+    padding: clamp(22px, 4vw, 52px) clamp(16px, 3vw, 40px) 40px;
+  }
+
+  /* ---------- header ---------- */
+
+  .hero {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 18px 28px;
+    margin-bottom: clamp(24px, 3vw, 34px);
+  }
+
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--cyan);
+    font-size: 11px;
+    font-weight: 650;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+  }
+
+  .eyebrow::before {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--cyan);
+    box-shadow: 0 0 12px rgba(53, 208, 255, 0.9);
+  }
+
+  h1 {
+    margin: 10px 0 10px;
+    font-size: clamp(27px, 4vw, 42px);
+    line-height: 1.1;
+    letter-spacing: -0.025em;
+    font-weight: 750;
+  }
+
+  h1 em {
+    font-style: normal;
+    color: var(--green);
+  }
+
+  .sub {
+    margin: 0;
+    max-width: 60ch;
+    color: var(--muted);
+    font-size: 14px;
+    line-height: 1.65;
+  }
+
+  .repo-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 14px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: rgba(18, 24, 34, 0.8);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 12px;
+    text-decoration: none;
+    transition: border-color 0.18s ease, background 0.18s ease;
+  }
+
+  .repo-chip:hover {
+    border-color: rgba(53, 208, 255, 0.5);
+    background: rgba(53, 208, 255, 0.08);
+  }
+
+  .repo-chip svg { flex: none; color: var(--muted); }
+  .repo-chip:hover svg { color: var(--cyan); }
+
+  .counts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 18px;
+  }
+
+  .count {
+    padding: 5px 10px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    color: var(--muted);
+    font-size: 11.5px;
+    letter-spacing: 0.02em;
+  }
+
+  .count b {
+    color: var(--text);
+    font-weight: 650;
+  }
+
+  /* ---------- QR cards ---------- */
+
+  .card-qr {
+    border-color: rgba(53, 208, 255, 0.28);
+    background: linear-gradient(180deg, #ffffff 0%, #f7fbfd 100%);
+  }
+
+  .card-qr .code { height: 280px; }
+
+  .card-qr .payload code { color: #086f83; }
+
+  /* ---------- sample grid ---------- */
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+    gap: 16px;
+  }
+
+  .card {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 18px 18px 14px;
+    border: 1px solid rgba(255, 255, 255, 0.055);
+    border-radius: 16px;
+    background: #fff;
+    color: var(--ink);
+    box-shadow: 0 22px 46px -34px rgba(0, 0, 0, 0.95);
+  }
+
+  .card-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .card-head h2 {
+    margin: 0 0 3px;
+    font-size: 16px;
+    letter-spacing: -0.01em;
+    color: var(--ink);
+  }
+
+  .card-head p {
+    margin: 0;
+    color: var(--ink-muted);
+    font-size: 11.5px;
+    line-height: 1.4;
+  }
+
+  .tag {
+    flex: none;
+    padding: 5px 7px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    font-family: var(--mono);
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+  }
+
+  .tag.one {
+    border-color: rgba(61, 220, 151, 0.38);
+    background: rgba(61, 220, 151, 0.13);
+    color: #077c56;
+  }
+
+  .tag.two {
+    border-color: rgba(53, 208, 255, 0.4);
+    background: rgba(53, 208, 255, 0.12);
+    color: #087387;
+  }
+
+  .code {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 112px;
+  }
+
+  .code svg {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+
+  .payload {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+    padding-top: 10px;
+    border-top: 1px dashed #e5e9ee;
+  }
+
+  .payload-label {
+    flex: none;
+    color: #9aa4b2;
+    font-size: 9.5px;
+    font-weight: 650;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+  }
+
+  .payload code {
+    color: #27313d;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+
+  /* ---------- footer ---------- */
+
+  .page-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 18px;
+    margin-top: 26px;
+    color: var(--muted);
+    font-size: 11.5px;
+  }
+
+  .page-foot a {
+    color: var(--muted);
+    text-decoration: none;
+    font-family: var(--mono);
+  }
+
+  .page-foot a:hover { color: var(--cyan); }
+
+  /* ---------- responsive ---------- */
+
+  @media (max-width: 660px) {
+    .grid { grid-template-columns: 1fr; }
+    .card-qr .code { height: 260px; }
+  }
+
+  @media (max-width: 420px) {
+    .page { padding-left: 14px; padding-right: 14px; }
+    .card { padding: 16px 14px 12px; }
+    .card-qr .code { height: 230px; }
+  }
+
+  /* ---------- print ---------- */
+
+  @media print {
+    body {
+      background: #fff;
+      color: #000;
+    }
+    .page { max-width: none; padding: 0; }
+    .hero { margin-bottom: 16px; }
+    .eyebrow, .sub, .counts, .page-foot { color: #444; }
+    .repo-chip { border-color: #ccc; background: #fff; color: #000; }
+    .card {
+      border: 1px solid #c9d0d8;
+      box-shadow: none;
+      break-inside: avoid;
+    }
+    .grid { gap: 10px; }
+    .code { height: 100px; }
+    .card-qr .code { height: 220px; }
+  }
+</style>
+</head>
+<body>
+<main class="page">
+  <header class="hero">
+    <div>
+      <span class="eyebrow">cam4u · scan samples</span>
+      <h1>一页扫完 <em>12</em> 份扫码样本</h1>
+      <p class="sub">
+        覆盖 cam4u 支持的全部码制：9 种一维码，以及 QR Code / Micro QR / rMQR 三种二维码形态。相机对准即可识别，无需切换页面或模式。
+      </p>
+      <div class="counts" aria-label="覆盖范围">
+        <span class="count"><b>9</b> 种一维码</span>
+        <span class="count"><b>3</b> 种二维码</span>
+        <span class="count"><b>12</b> 份样本</span>
+        <span class="count">Code 128 · 39 · 93</span>
+        <span class="count">EAN · UPC · ITF · Codabar</span>
+      </div>
+    </div>
+    <a class="repo-chip" href="https://github.com/bookshiyi/cam4u" target="_blank" rel="noreferrer">
+      <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+        <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.5 7.5 0 0 1 2-.27c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
+      </svg>
+      github.com/bookshiyi/cam4u
+    </a>
+  </header>
+
+  <section class="grid" aria-label="二维码与一维码样本">
+        <article class="card card-qr">
+      <header class="card-head">
+        <div>
+          <h2>QR Code</h2>
+          <p>标准二维码 · 仓库地址</p>
+        </div>
+        <span class="tag two">2D</span>
+      </header>
+      <div class="code"><svg role="img" aria-label="QR Code 二维码，内容 https://github.com/bookshiyi/cam4u" shape-rendering="crispEdges" viewBox="0 0 348 348"   version="1.1" xmlns="http://www.w3.org/2000/svg">
+ 
+ <g fill="#000000">
+  <rect x="0" y="0" width="348" height="348" fill="#FFFFFF"/>
+  <path d="M0 0h84v12h-84ZM108 0h12v12h-12ZM144 0h24v12h-24ZM192 0h48v12h-48ZM264 0h84v12h-84ZM0 12h12v60h-12ZM72 12h12v60h-12ZM132 12h12v12h-12ZM156 12h36v12h-36ZM240 12h12v12h-12ZM264 12h12v60h-12ZM336 12h12v60h-12ZM24 24h36v36h-36ZM120 24h12v12h-12ZM156 24h12v12h-12ZM192 24h24v12h-24ZM228 24h24v12h-24ZM288 24h36v36h-36ZM108 36h12v12h-12ZM156 36h36v12h-36ZM216 36h12v12h-12ZM132 48h12v12h-12ZM156 48h24v12h-24ZM192 48h12v12h-12ZM96 60h12v24h-12ZM132 60h48v12h-48ZM204 60h12v12h-12ZM228 60h12v12h-12ZM0 72h84v12h-84ZM120 72h12v12h-12ZM144 72h12v12h-12ZM168 72h12v24h-12ZM192 72h12v12h-12ZM216 72h12v12h-12ZM240 72h12v12h-12ZM264 72h84v12h-84ZM108 84h48v12h-48ZM204 84h48v12h-48ZM0 96h12v12h-12ZM36 96h12v12h-12ZM60 96h24v12h-24ZM96 96h12v24h-12ZM132 96h12v12h-12ZM180 96h24v12h-24ZM228 96h12v12h-12ZM252 96h12v12h-12ZM276 96h12v12h-12ZM0 108h24v12h-24ZM48 108h24v12h-24ZM132 108h24v12h-24ZM168 108h24v12h-24ZM240 108h12v12h-12ZM264 108h12v12h-12ZM300 108h12v12h-12ZM336 108h12v12h-12ZM12 120h36v12h-36ZM60 120h24v12h-24ZM96 120h24v12h-24ZM132 120h12v12h-12ZM192 120h12v12h-12ZM216 120h48v12h-48ZM288 120h48v12h-48ZM48 132h12v12h-12ZM84 132h24v12h-24ZM144 132h12v12h-12ZM168 132h36v12h-36ZM240 132h12v12h-12ZM288 132h12v12h-12ZM312 132h24v12h-24ZM0 144h12v24h-12ZM36 144h12v12h-12ZM72 144h24v12h-24ZM204 144h12v12h-12ZM240 144h36v12h-36ZM300 144h12v12h-12ZM324 144h24v12h-24ZM24 156h24v12h-24ZM84 156h12v12h-12ZM108 156h24v12h-24ZM144 156h12v12h-12ZM228 156h36v12h-36ZM0 168h36v12h-36ZM48 168h12v12h-12ZM72 168h60v12h-60ZM192 168h36v12h-36ZM240 168h12v12h-12ZM264 168h84v12h-84ZM0 180h12v12h-12ZM24 180h36v12h-36ZM84 180h12v12h-12ZM144 180h84v12h-84ZM240 180h36v12h-36ZM300 180h12v12h-12ZM324 180h12v24h-12ZM0 192h48v12h-48ZM72 192h12v12h-12ZM96 192h12v24h-12ZM156 192h24v12h-24ZM192 192h24v12h-24ZM240 192h12v12h-12ZM276 192h12v12h-12ZM12 204h12v12h-12ZM36 204h12v24h-12ZM120 204h36v12h-36ZM204 204h24v12h-24ZM240 204h48v12h-48ZM300 204h12v12h-12ZM336 204h12v12h-12ZM0 216h12v12h-12ZM60 216h24v12h-24ZM156 216h12v12h-12ZM216 216h12v12h-12ZM252 216h12v12h-12ZM276 216h24v24h-24ZM324 216h24v24h-24ZM36 228h24v12h-24ZM84 228h36v12h-36ZM144 228h24v12h-24ZM180 228h12v12h-12ZM204 228h24v12h-24ZM240 228h24v12h-24ZM0 240h12v12h-12ZM24 240h36v12h-36ZM72 240h24v12h-24ZM108 240h24v12h-24ZM168 240h36v12h-36ZM228 240h72v12h-72ZM312 240h12v12h-12ZM96 252h12v12h-12ZM132 252h12v12h-12ZM156 252h12v12h-12ZM192 252h12v24h-12ZM228 252h24v12h-24ZM288 252h12v24h-12ZM312 252h36v12h-36ZM0 264h84v12h-84ZM108 264h12v12h-12ZM144 264h36v12h-36ZM216 264h12v24h-12ZM240 264h12v24h-12ZM264 264h12v12h-12ZM324 264h12v12h-12ZM0 276h12v60h-12ZM72 276h12v60h-12ZM96 276h24v12h-24ZM156 276h12v12h-12ZM180 276h12v12h-12ZM288 276h60v12h-60ZM24 288h36v36h-36ZM120 288h12v12h-12ZM144 288h12v12h-12ZM168 288h12v24h-12ZM192 288h36v12h-36ZM240 288h60v12h-60ZM336 288h12v12h-12ZM96 300h24v12h-24ZM228 300h24v24h-24ZM264 300h72v12h-72ZM288 312h36v12h-36ZM336 312h12v12h-12ZM108 324h24v12h-24ZM168 324h12v12h-12ZM204 324h60v12h-60ZM288 324h12v12h-12ZM324 324h12v24h-12ZM0 336h84v12h-84ZM96 336h12v12h-12ZM156 336h24v12h-24ZM204 336h12v12h-12ZM240 336h72v12h-72Z"/>
+ </g>
+</svg>
+</div>
+      <footer class="payload">
+        <span class="payload-label">内容</span>
+        <code>https://github.com/bookshiyi/cam4u</code>
+      </footer>
+    </article>
+    <article class="card card-qr">
+      <header class="card-head">
+        <div>
+          <h2>Micro QR</h2>
+          <p>微型二维码 · 容量有限，编码仓库路径</p>
+        </div>
+        <span class="tag two">2D</span>
+      </header>
+      <div class="code"><svg role="img" aria-label="Micro QR 二维码，内容 bookshiyi/cam4u" shape-rendering="crispEdges" viewBox="0 0 340 340"   version="1.1" xmlns="http://www.w3.org/2000/svg">
+ 
+ <g fill="#000000">
+  <rect x="0" y="0" width="340" height="340" fill="#FFFFFF"/>
+  <path d="M0 0h140v20h-140ZM160 0h20v20h-20ZM200 0h20v20h-20ZM240 0h20v20h-20ZM280 0h20v20h-20ZM320 0h20v20h-20ZM0 20h20v100h-20ZM120 20h20v100h-20ZM160 20h40v20h-40ZM220 20h60v40h-60ZM300 20h40v20h-40ZM40 40h60v60h-60ZM180 40h20v20h-20ZM160 60h20v20h-20ZM240 60h20v40h-20ZM280 60h20v20h-20ZM320 60h20v40h-20ZM200 80h20v20h-20ZM160 100h40v40h-40ZM220 100h60v20h-60ZM300 100h40v20h-40ZM0 120h140v20h-140ZM180 140h40v20h-40ZM240 140h20v20h-20ZM320 140h20v60h-20ZM0 160h20v20h-20ZM60 160h20v20h-20ZM100 160h60v20h-60ZM200 160h60v20h-60ZM60 180h100v20h-100ZM220 180h20v40h-20ZM260 180h20v40h-20ZM0 200h40v20h-40ZM60 200h60v20h-60ZM140 200h40v20h-40ZM300 200h40v20h-40ZM40 220h40v20h-40ZM120 220h40v20h-40ZM180 220h20v20h-20ZM240 220h20v20h-20ZM280 220h20v20h-20ZM320 220h20v40h-20ZM0 240h80v20h-80ZM180 240h40v20h-40ZM240 240h60v20h-60ZM20 260h20v20h-20ZM100 260h100v20h-100ZM220 260h20v40h-20ZM260 260h20v40h-20ZM300 260h40v20h-40ZM0 280h60v20h-60ZM80 280h40v40h-40ZM160 280h20v20h-20ZM160 300h40v20h-40ZM220 300h40v20h-40ZM280 300h20v40h-20ZM0 320h40v20h-40ZM80 320h20v20h-20ZM120 320h20v20h-20ZM160 320h20v20h-20ZM200 320h20v20h-20ZM240 320h20v20h-20ZM320 320h20v20h-20Z"/>
+ </g>
+</svg>
+</div>
+      <footer class="payload">
+        <span class="payload-label">内容</span>
+        <code>bookshiyi/cam4u</code>
+      </footer>
+    </article>
+    <article class="card card-qr">
+      <header class="card-head">
+        <div>
+          <h2>rMQR</h2>
+          <p>矩形二维码 · 仓库地址</p>
+        </div>
+        <span class="tag two">2D</span>
+      </header>
+      <div class="code"><svg role="img" aria-label="rMQR 二维码，内容 https://github.com/bookshiyi/cam4u" shape-rendering="crispEdges" viewBox="0 0 344 136"   version="1.1" xmlns="http://www.w3.org/2000/svg">
+ 
+ <g fill="#000000">
+  <rect x="0" y="0" width="344" height="136" fill="#FFFFFF"/>
+  <path d="M0 0h56v8h-56ZM64 0h8v8h-8ZM80 0h8v8h-8ZM96 0h8v8h-8ZM112 0h8v16h-8ZM128 0h8v8h-8ZM144 0h8v8h-8ZM160 0h24v8h-24ZM192 0h8v8h-8ZM208 0h8v8h-8ZM224 0h8v8h-8ZM240 0h8v8h-8ZM256 0h8v8h-8ZM272 0h8v16h-8ZM288 0h8v8h-8ZM304 0h8v8h-8ZM320 0h24v8h-24ZM0 8h8v40h-8ZM48 8h8v40h-8ZM72 8h8v8h-8ZM128 8h40v8h-40ZM176 8h32v8h-32ZM216 8h32v8h-32ZM296 8h32v8h-32ZM336 8h8v8h-8ZM16 16h24v24h-24ZM80 16h8v8h-8ZM120 16h16v8h-16ZM144 16h56v8h-56ZM208 16h24v8h-24ZM256 16h16v8h-16ZM328 16h16v8h-16ZM64 24h8v16h-8ZM96 24h24v8h-24ZM128 24h16v8h-16ZM152 24h8v8h-8ZM200 24h8v8h-8ZM232 24h8v8h-8ZM248 24h32v8h-32ZM288 24h8v8h-8ZM312 24h24v8h-24ZM96 32h32v8h-32ZM144 32h8v8h-8ZM168 32h32v8h-32ZM216 32h8v16h-8ZM232 32h24v8h-24ZM264 32h16v8h-16ZM312 32h8v8h-8ZM328 32h16v8h-16ZM64 40h24v8h-24ZM96 40h16v8h-16ZM120 40h8v8h-8ZM136 40h16v8h-16ZM160 40h8v8h-8ZM176 40h8v8h-8ZM200 40h8v8h-8ZM240 40h8v8h-8ZM272 40h8v8h-8ZM296 40h24v8h-24ZM328 40h8v8h-8ZM0 48h56v8h-56ZM64 48h16v8h-16ZM104 48h8v8h-8ZM128 48h8v8h-8ZM160 48h24v8h-24ZM192 48h8v8h-8ZM208 48h24v8h-24ZM240 48h16v8h-16ZM264 48h8v8h-8ZM296 48h8v8h-8ZM328 48h16v8h-16ZM64 56h40v8h-40ZM120 56h8v8h-8ZM160 56h8v8h-8ZM176 56h16v8h-16ZM200 56h8v8h-8ZM232 56h8v8h-8ZM248 56h8v8h-8ZM272 56h8v8h-8ZM288 56h8v8h-8ZM312 56h16v8h-16ZM0 64h16v8h-16ZM32 64h24v8h-24ZM80 64h8v8h-8ZM112 64h8v8h-8ZM136 64h56v8h-56ZM208 64h32v8h-32ZM248 64h48v8h-48ZM312 64h8v8h-8ZM336 64h8v8h-8ZM16 72h8v8h-8ZM40 72h8v8h-8ZM88 72h16v8h-16ZM128 72h8v8h-8ZM160 72h8v8h-8ZM176 72h8v8h-8ZM200 72h8v8h-8ZM216 72h32v8h-32ZM304 72h16v8h-16ZM328 72h8v8h-8ZM0 80h8v8h-8ZM40 80h48v8h-48ZM128 80h16v8h-16ZM152 80h32v8h-32ZM192 80h8v8h-8ZM208 80h24v8h-24ZM264 80h8v8h-8ZM312 80h8v8h-8ZM336 80h8v8h-8ZM8 88h16v8h-16ZM40 88h56v8h-56ZM104 88h8v8h-8ZM128 88h32v8h-32ZM176 88h16v8h-16ZM200 88h16v8h-16ZM224 88h48v8h-48ZM280 88h16v8h-16ZM304 88h32v8h-32ZM0 96h16v8h-16ZM32 96h32v8h-32ZM72 96h16v8h-16ZM96 96h8v16h-8ZM120 96h40v8h-40ZM168 96h16v8h-16ZM192 96h8v8h-8ZM208 96h8v8h-8ZM224 96h8v8h-8ZM248 96h8v8h-8ZM264 96h8v8h-8ZM288 96h56v8h-56ZM8 104h8v8h-8ZM32 104h16v8h-16ZM56 104h16v8h-16ZM112 104h8v8h-8ZM136 104h24v8h-24ZM176 104h8v8h-8ZM200 104h8v8h-8ZM216 104h32v8h-32ZM272 104h40v8h-40ZM336 104h8v24h-8ZM0 112h16v8h-16ZM40 112h24v8h-24ZM72 112h24v8h-24ZM104 112h16v8h-16ZM144 112h8v8h-8ZM160 112h24v8h-24ZM208 112h24v8h-24ZM240 112h32v8h-32ZM296 112h16v8h-16ZM320 112h8v8h-8ZM0 120h8v8h-8ZM16 120h8v8h-8ZM32 120h16v8h-16ZM56 120h8v8h-8ZM72 120h8v8h-8ZM136 120h8v8h-8ZM160 120h8v8h-8ZM176 120h16v8h-16ZM200 120h8v8h-8ZM232 120h24v8h-24ZM272 120h24v8h-24ZM304 120h8v8h-8ZM0 128h24v8h-24ZM32 128h8v8h-8ZM48 128h8v8h-8ZM64 128h8v8h-8ZM80 128h8v8h-8ZM96 128h8v8h-8ZM112 128h8v8h-8ZM128 128h8v8h-8ZM144 128h8v8h-8ZM160 128h24v8h-24ZM192 128h8v8h-8ZM208 128h8v8h-8ZM224 128h8v8h-8ZM240 128h8v8h-8ZM256 128h8v8h-8ZM272 128h8v8h-8ZM288 128h8v8h-8ZM304 128h40v8h-40Z"/>
+ </g>
+</svg>
+</div>
+      <footer class="payload">
+        <span class="payload-label">内容</span>
+        <code>https://github.com/bookshiyi/cam4u</code>
+      </footer>
+    </article>
+        <article class="card">
+      <header class="card-head">
+        <div>
+          <h2>Code 128</h2>
+          <p>全字符 · 高密度</p>
+        </div>
+        <span class="tag one">1D</span>
+      </header>
+      <div class="code"><svg role="img" aria-label="Code 128 条形码，内容 CAM4U-128" shape-rendering="crispEdges" viewBox="0 0 804 240"   version="1.1" xmlns="http://www.w3.org/2000/svg">
+ 
+ <g fill="#000000">
+  <rect x="0" y="0" width="804" height="240" fill="#FFFFFF"/>
+  <path d="M0 0h12v240h-12ZM18 0h6v240h-6ZM36 0h6v240h-6ZM66 0h6v240h-6ZM90 0h6v240h-6ZM114 0h12v240h-12ZM132 0h6v240h-6ZM144 0h6v240h-6ZM168 0h12v240h-12ZM198 0h6v240h-6ZM210 0h18v240h-18ZM234 0h12v240h-12ZM264 0h12v240h-12ZM288 0h6v240h-6ZM306 0h18v240h-18ZM330 0h12v240h-12ZM348 0h18v240h-18ZM372 0h18v240h-18ZM396 0h6v240h-6ZM414 0h12v240h-12ZM432 0h18v240h-18ZM462 0h6v240h-6ZM480 0h18v240h-18ZM510 0h12v240h-12ZM528 0h6v240h-6ZM540 0h18v240h-18ZM564 0h24v240h-24ZM594 0h18v240h-18ZM624 0h12v240h-12ZM642 0h6v240h-6ZM660 0h6v240h-6ZM678 0h12v240h-12ZM714 0h6v240h-6ZM726 0h12v240h-12ZM756 0h18v240h-18ZM780 0h6v240h-6ZM792 0h12v240h-12Z"/>
+ </g>
+</svg>
+</div>
+      <footer class="payload">
+        <span class="payload-label">内容</span>
+        <code>CAM4U-128</code>
+      </footer>
+    </article>
+    <article class="card">
+      <header class="card-head">
+        <div>
+          <h2>Code 39</h2>
+          <p>字母数字 · 工业通用</p>
+        </div>
+        <span class="tag one">1D</span>
+      </header>
+      <div class="code"><svg role="img" aria-label="Code 39 条形码，内容 CAM4U-39" shape-rendering="crispEdges" viewBox="0 0 774 240"   version="1.1" xmlns="http://www.w3.org/2000/svg">
+ 
+ <g fill="#000000">
+  <rect x="0" y="0" width="774" height="240" fill="#FFFFFF"/>
+  <path d="M0 0h6v240h-6ZM18 0h6v240h-6ZM30 0h12v240h-12ZM48 0h12v240h-12ZM66 0h6v240h-6ZM78 0h12v240h-12ZM96 0h12v240h-12ZM114 0h6v240h-6ZM132 0h6v240h-6ZM144 0h6v240h-6ZM156 0h12v240h-12ZM174 0h6v240h-6ZM186 0h6v240h-6ZM204 0h6v240h-6ZM216 0h12v240h-12ZM234 0h12v240h-12ZM252 0h12v240h-12ZM270 0h6v240h-6ZM282 0h6v240h-6ZM300 0h6v240h-6ZM312 0h6v240h-6ZM324 0h6v240h-6ZM342 0h12v240h-12ZM360 0h6v240h-6ZM372 0h12v240h-12ZM390 0h12v240h-12ZM414 0h6v240h-6ZM426 0h6v240h-6ZM438 0h6v240h-6ZM450 0h12v240h-12ZM468 0h6v240h-6ZM486 0h6v240h-6ZM498 0h6v240h-6ZM510 0h12v240h-12ZM528 0h12v240h-12ZM546 0h12v240h-12ZM564 0h12v240h-12ZM588 0h6v240h-6ZM600 0h6v240h-6ZM612 0h6v240h-6ZM624 0h6v240h-6ZM636 0h12v240h-12ZM660 0h6v240h-6ZM672 0h12v240h-12ZM690 0h6v240h-6ZM702 0h6v240h-6ZM720 0h6v240h-6ZM732 0h12v240h-12ZM750 0h12v240h-12ZM768 0h6v240h-6Z"/>
+ </g>
+</svg>
+</div>
+      <footer class="payload">
+        <span class="payload-label">内容</span>
+        <code>CAM4U-39</code>
+      </footer>
+    </article>
+    <article class="card">
+      <header class="card-head">
+        <div>
+          <h2>Code 93</h2>
+          <p>紧凑型 Code 39</p>
+        </div>
+        <span class="tag one">1D</span>
+      </header>
+      <div class="code"><svg role="img" aria-label="Code 93 条形码，内容 CAM4U-93" shape-rendering="crispEdges" viewBox="0 0 654 240"   version="1.1" xmlns="http://www.w3.org/2000/svg">
+ 
+ <g fill="#000000">
+  <rect x="0" y="0" width="654" height="240" fill="#FFFFFF"/>
+  <path d="M0 0h6v240h-6ZM12 0h6v240h-6ZM24 0h24v240h-24ZM54 0h12v240h-12ZM72 0h6v240h-6ZM96 0h6v240h-6ZM108 0h12v240h-12ZM126 0h6v240h-6ZM138 0h6v240h-6ZM162 0h6v240h-6ZM174 0h6v240h-6ZM192 0h12v240h-12ZM216 0h6v240h-6ZM234 0h6v240h-6ZM246 0h6v240h-6ZM270 0h12v240h-12ZM294 0h6v240h-6ZM306 0h12v240h-12ZM324 0h6v240h-6ZM342 0h6v240h-6ZM354 0h18v240h-18ZM378 0h6v240h-6ZM408 0h6v240h-6ZM420 0h6v240h-6ZM432 0h6v240h-6ZM444 0h6v240h-6ZM474 0h6v240h-6ZM486 0h6v240h-6ZM498 0h6v240h-6ZM528 0h6v240h-6ZM540 0h18v240h-18ZM564 0h6v240h-6ZM582 0h6v240h-6ZM594 0h6v240h-6ZM606 0h6v240h-6ZM618 0h24v240h-24ZM648 0h6v240h-6Z"/>
+ </g>
+</svg>
+</div>
+      <footer class="payload">
+        <span class="payload-label">内容</span>
+        <code>CAM4U-93</code>
+      </footer>
+    </article>
+    <article class="card">
+      <header class="card-head">
+        <div>
+          <h2>EAN-13</h2>
+          <p>零售商品码</p>
+        </div>
+        <span class="tag one">1D</span>
+      </header>
+      <div class="code"><svg role="img" aria-label="EAN-13 条形码，内容 6901234567892" shape-rendering="crispEdges" viewBox="0 0 678 270"   version="1.1" xmlns="http://www.w3.org/2000/svg">
+ 
+ <g fill="#000000">
+  <rect x="0" y="0" width="678" height="270" fill="#FFFFFF"/>
+  <path d="M66 0h6v270h-6ZM78 0h6v270h-6ZM102 0h6v240h-6ZM114 0h12v240h-12ZM132 0h6v240h-6ZM150 0h18v240h-18ZM174 0h12v240h-12ZM198 0h12v240h-12ZM222 0h12v240h-12ZM240 0h12v240h-12ZM258 0h24v240h-24ZM288 0h6v240h-6ZM300 0h6v240h-6ZM324 0h12v240h-12ZM342 0h6v270h-6ZM354 0h6v270h-6ZM366 0h6v240h-6ZM384 0h18v240h-18ZM408 0h6v240h-6ZM420 0h6v240h-6ZM450 0h6v240h-6ZM474 0h6v240h-6ZM492 0h6v240h-6ZM510 0h6v240h-6ZM534 0h18v240h-18ZM558 0h6v240h-6ZM576 0h12v240h-12ZM594 0h12v240h-12ZM618 0h6v270h-6ZM630 0h6v270h-6Z"/>
+ </g>
+</svg>
+</div>
+      <footer class="payload">
+        <span class="payload-label">内容</span>
+        <code>6901234567892</code>
+      </footer>
+    </article>
+    <article class="card">
+      <header class="card-head">
+        <div>
+          <h2>EAN-8</h2>
+          <p>小包装零售码</p>
+        </div>
+        <span class="tag one">1D</span>
+      </header>
+      <div class="code"><svg role="img" aria-label="EAN-8 条形码，内容 96385074" shape-rendering="crispEdges" viewBox="0 0 486 270"   version="1.1" xmlns="http://www.w3.org/2000/svg">
+ 
+ <g fill="#000000">
+  <rect x="0" y="0" width="486" height="270" fill="#FFFFFF"/>
+  <path d="M42 0h6v270h-6ZM54 0h6v270h-6ZM78 0h6v240h-6ZM90 0h12v240h-12ZM108 0h6v240h-6ZM120 0h24v240h-24ZM150 0h24v240h-24ZM180 0h6v240h-6ZM192 0h12v240h-12ZM210 0h18v240h-18ZM234 0h6v270h-6ZM246 0h6v270h-6ZM258 0h6v240h-6ZM276 0h18v240h-18ZM300 0h18v240h-18ZM330 0h6v240h-6ZM342 0h6v240h-6ZM366 0h6v240h-6ZM384 0h6v240h-6ZM396 0h18v240h-18ZM426 0h6v270h-6ZM438 0h6v270h-6Z"/>
+ </g>
+</svg>
+</div>
+      <footer class="payload">
+        <span class="payload-label">内容</span>
+        <code>96385074</code>
+      </footer>
+    </article>
+    <article class="card">
+      <header class="card-head">
+        <div>
+          <h2>UPC-A</h2>
+          <p>北美零售码</p>
+        </div>
+        <span class="tag one">1D</span>
+      </header>
+      <div class="code"><svg role="img" aria-label="UPC-A 条形码，内容 123456789012" shape-rendering="crispEdges" viewBox="0 0 678 270"   version="1.1" xmlns="http://www.w3.org/2000/svg">
+ 
+ <g fill="#000000">
+  <rect x="0" y="0" width="678" height="270" fill="#FFFFFF"/>
+  <path d="M54 0h6v270h-6ZM66 0h6v270h-6ZM84 0h12v270h-12ZM108 0h6v270h-6ZM126 0h6v240h-6ZM144 0h12v240h-12ZM162 0h24v240h-24ZM192 0h6v240h-6ZM204 0h6v240h-6ZM228 0h12v240h-12ZM246 0h12v240h-12ZM276 0h6v240h-6ZM288 0h6v240h-6ZM300 0h24v240h-24ZM330 0h6v270h-6ZM342 0h6v270h-6ZM354 0h6v240h-6ZM378 0h6v240h-6ZM396 0h6v240h-6ZM414 0h6v240h-6ZM438 0h18v240h-18ZM462 0h6v240h-6ZM480 0h18v240h-18ZM510 0h6v240h-6ZM522 0h12v240h-12ZM546 0h12v240h-12ZM564 0h12v270h-12ZM582 0h12v270h-12ZM606 0h6v270h-6ZM618 0h6v270h-6Z"/>
+ </g>
+</svg>
+</div>
+      <footer class="payload">
+        <span class="payload-label">内容</span>
+        <code>123456789012</code>
+      </footer>
+    </article>
+    <article class="card">
+      <header class="card-head">
+        <div>
+          <h2>UPC-E</h2>
+          <p>压缩 UPC</p>
+        </div>
+        <span class="tag one">1D</span>
+      </header>
+      <div class="code"><svg role="img" aria-label="UPC-E 条形码，内容 01234565" shape-rendering="crispEdges" viewBox="0 0 402 270"   version="1.1" xmlns="http://www.w3.org/2000/svg">
+ 
+ <g fill="#000000">
+  <rect x="0" y="0" width="402" height="270" fill="#FFFFFF"/>
+  <path d="M54 0h6v270h-6ZM66 0h6v270h-6ZM78 0h12v240h-12ZM102 0h12v240h-12ZM126 0h6v240h-6ZM144 0h12v240h-12ZM162 0h24v240h-24ZM192 0h6v240h-6ZM210 0h18v240h-18ZM234 0h6v240h-6ZM246 0h18v240h-18ZM276 0h6v240h-6ZM288 0h6v240h-6ZM300 0h24v240h-24ZM330 0h6v270h-6ZM342 0h6v270h-6ZM354 0h6v270h-6Z"/>
+ </g>
+</svg>
+</div>
+      <footer class="payload">
+        <span class="payload-label">内容</span>
+        <code>01234565</code>
+      </footer>
+    </article>
+    <article class="card">
+      <header class="card-head">
+        <div>
+          <h2>ITF</h2>
+          <p>交叉二五码 · 物流</p>
+        </div>
+        <span class="tag one">1D</span>
+      </header>
+      <div class="code"><svg role="img" aria-label="ITF 条形码，内容 1234567890" shape-rendering="crispEdges" viewBox="0 0 594 240"   version="1.1" xmlns="http://www.w3.org/2000/svg">
+ 
+ <g fill="#000000">
+  <rect x="0" y="0" width="594" height="240" fill="#FFFFFF"/>
+  <path d="M0 0h6v240h-6ZM12 0h6v240h-6ZM24 0h18v240h-18ZM48 0h6v240h-6ZM72 0h6v240h-6ZM84 0h6v240h-6ZM96 0h18v240h-18ZM132 0h18v240h-18ZM156 0h18v240h-18ZM180 0h6v240h-6ZM204 0h6v240h-6ZM216 0h6v240h-6ZM240 0h18v240h-18ZM264 0h6v240h-6ZM288 0h18v240h-18ZM324 0h6v240h-6ZM336 0h6v240h-6ZM348 0h6v240h-6ZM372 0h6v240h-6ZM384 0h6v240h-6ZM396 0h18v240h-18ZM432 0h18v240h-18ZM456 0h6v240h-6ZM468 0h18v240h-18ZM492 0h6v240h-6ZM516 0h18v240h-18ZM552 0h6v240h-6ZM564 0h18v240h-18ZM588 0h6v240h-6Z"/>
+ </g>
+</svg>
+</div>
+      <footer class="payload">
+        <span class="payload-label">内容</span>
+        <code>1234567890</code>
+      </footer>
+    </article>
+    <article class="card">
+      <header class="card-head">
+        <div>
+          <h2>Codabar</h2>
+          <p>血库 · 图书馆</p>
+        </div>
+        <span class="tag one">1D</span>
+      </header>
+      <div class="code"><svg role="img" aria-label="Codabar 条形码，内容 A123456789A" shape-rendering="crispEdges" viewBox="0 0 672 240"   version="1.1" xmlns="http://www.w3.org/2000/svg">
+ 
+ <g fill="#000000">
+  <rect x="0" y="0" width="672" height="240" fill="#FFFFFF"/>
+  <path d="M0 0h6v240h-6ZM12 0h12v240h-12ZM36 0h6v240h-6ZM54 0h6v240h-6ZM66 0h6v240h-6ZM78 0h6v240h-6ZM90 0h12v240h-12ZM114 0h6v240h-6ZM126 0h6v240h-6ZM138 0h6v240h-6ZM156 0h6v240h-6ZM168 0h12v240h-12ZM186 0h12v240h-12ZM210 0h6v240h-6ZM222 0h6v240h-6ZM234 0h6v240h-6ZM246 0h6v240h-6ZM258 0h12v240h-12ZM276 0h6v240h-6ZM294 0h6v240h-6ZM306 0h12v240h-12ZM324 0h6v240h-6ZM336 0h6v240h-6ZM354 0h6v240h-6ZM366 0h6v240h-6ZM384 0h6v240h-6ZM396 0h6v240h-6ZM408 0h12v240h-12ZM426 0h6v240h-6ZM444 0h6v240h-6ZM456 0h12v240h-12ZM474 0h6v240h-6ZM486 0h6v240h-6ZM504 0h12v240h-12ZM522 0h6v240h-6ZM534 0h6v240h-6ZM546 0h12v240h-12ZM564 0h6v240h-6ZM582 0h6v240h-6ZM594 0h6v240h-6ZM606 0h6v240h-6ZM618 0h12v240h-12ZM642 0h6v240h-6ZM660 0h6v240h-6Z"/>
+ </g>
+</svg>
+</div>
+      <footer class="payload">
+        <span class="payload-label">内容</span>
+        <code>A123456789A</code>
+      </footer>
+    </article>
+  </section>
+
+  <footer class="page-foot">
+    <span>cam4u 扫码测试页 · Micro QR 容量有限，示例编码仓库路径</span>
+    <a href="https://github.com/bookshiyi/cam4u">github.com/bookshiyi/cam4u</a>
+  </footer>
+</main>
+</body>
+</html>
