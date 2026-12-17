@@ -323,8 +323,10 @@ impl Cam4uApp {
             let now = Instant::now();
             for detection in snapshot.detections.iter() {
                 if let Err(error) = self.scan_log.record(id, &camera_name, detection, now) {
-                    log::warn!("scan log write failed: {error}");
-                    if !self.scan_log_error_reported {
+                    if self.scan_log_error_reported {
+                        log::debug!("scan log write failed: {error}");
+                    } else {
+                        log::warn!("scan log write failed: {error}");
                         self.scan_log_error_reported = true;
                         let path = self.scan_log.path().display().to_string();
                         self.report_issue(

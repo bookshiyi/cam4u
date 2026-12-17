@@ -2,7 +2,8 @@
 //!
 //! 日志为 JSON Lines，每条一行，追加写入系统数据目录下的 `cam4u/scan-events.jsonl`。
 //! 去重键是 `(相机, 码制, 内容)`：同一目标持续出现时只写一条；离开超过窗口后
-//! 再次出现才视为新的一次扫码。规则与取舍见 `docs/scan-log-plan.md`。
+//! 再次出现才视为新的一次扫码。规则与取舍见
+//! `docs/plans/2026-12-18-scan-event-log.md`。
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -115,14 +116,10 @@ pub struct ScanLog {
 
 impl ScanLog {
     pub fn new(path: PathBuf) -> Self {
-        Self::with_window(path, DEDUP_WINDOW)
-    }
-
-    pub fn with_window(path: PathBuf, window: Duration) -> Self {
         Self {
             path,
             file: None,
-            deduper: ScanDeduper::new(window),
+            deduper: ScanDeduper::new(DEDUP_WINDOW),
         }
     }
 
@@ -540,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn detections_without_payload_or_format_are_ignored() {
+    fn detections_without_payload_are_ignored() {
         let (_directory, mut log) = temp_log();
         let now = Instant::now();
         let roi = Detection {

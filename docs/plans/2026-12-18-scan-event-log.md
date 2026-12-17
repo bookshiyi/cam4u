@@ -1,5 +1,8 @@
 # 扫码日志：实施计划
 
+日期：2026-12-18
+分支：`feat/scan-event-log`
+
 ## 目标
 
 1. 记录**每台相机**在**什么时间**识别到了**什么内容**的条形码/二维码（含具体码制）。
@@ -19,6 +22,7 @@
   ```json
   {"v":1,"time":"2026-12-18T09:15:04.123+08:00","camera_id":"...","camera":"Camera 0","format":"ean13","payload":"6901234567892"}
   ```
+  `format` 优先写稳定短名（`ean13` / `qr` / …）；上游返回未映射格式时退化为 `"qr"` / `"barcode"`。
 - 路径：系统**本地**数据目录下的 `cam4u/scan-events.jsonl`
   （`dirs::data_local_dir()`；Linux `~/.local/share/cam4u/`、macOS `~/Library/Application Support/cam4u/`、Windows `%LOCALAPPDATA%\cam4u\`）。
 - 可用环境变量 `CAM4U_SCAN_LOG` 覆盖完整路径（测试/开发用）。
@@ -50,7 +54,7 @@
 | `src/app/view.rs` | 下拉框下方添加 `Switch` |
 | `locales/en/ui.en.yml`、`locales/zh-CN/ui.zh-CN.yml` | 开关文案与写入失败提示 |
 | `README.md` 架构树 | 增加 `app/scan_log.rs` |
-| `docs/scan-log-plan.md` | 本计划 |
+| `docs/plans/2026-12-18-scan-event-log.md` | 本计划 |
 
 ## TDD 步骤
 

@@ -227,7 +227,7 @@ pub fn scan_log_toggle(
     Switch::new("scan-log-toggle")
         .xsmall()
         .checked(enabled)
-        .disabled(formats.is_empty())
+        .disabled(formats.is_empty() && !enabled)
         .label(t!("scan.log_toggle").to_string())
         .tooltip(t!("scan.log_tooltip", path = path.display().to_string()))
         .on_click(cx.listener(|app, checked: &bool, _, cx| {
