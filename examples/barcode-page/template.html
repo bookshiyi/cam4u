@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cam4u 扫码样本 · 条形码与二维码</title>
+<!--
+  单文件离线扫码测试页，覆盖 cam4u 支持的全部码制：
+  Code 128 / Code 39 / Code 93 / EAN-13 / EAN-8 / UPC-A / UPC-E / ITF / Codabar，
+  二维码包含 QR Code / Micro QR / rMQR 三种形态。
+  条码与二维码由 Zint 2.16.0 生成为内联 SVG，无外部依赖。
+-->
+<style>
+  :root {
+    --bg: #0b0f14;
+    --surface: #121822;
+    --border: #243040;
+    --text: #e6edf3;
+    --muted: #8493a5;
+    --green: #3ddc97;
+    --cyan: #35d0ff;
+    --ink: #101418;
+    --ink-muted: #5b6672;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+
+  html { -webkit-text-size-adjust: 100%; }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background:
+      radial-gradient(900px 520px at 10% -10%, rgba(53, 208, 255, 0.13), transparent 62%),
+      radial-gradient(820px 480px at 94% -4%, rgba(61, 220, 151, 0.10), transparent 58%),
+      var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  .page {
+    max-width: 1400px;
+    margin: 0 auto;
+    padding: clamp(22px, 4vw, 52px) clamp(16px, 3vw, 40px) 40px;
+  }
+
+  /* ---------- header ---------- */
+
+  .hero {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 18px 28px;
+    margin-bottom: clamp(24px, 3vw, 34px);
+  }
+
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--cyan);
+    font-size: 11px;
+    font-weight: 650;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+  }
+
+  .eyebrow::before {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--cyan);
+    box-shadow: 0 0 12px rgba(53, 208, 255, 0.9);
+  }
+
+  h1 {
+    margin: 10px 0 10px;
+    font-size: clamp(27px, 4vw, 42px);
+    line-height: 1.1;
+    letter-spacing: -0.025em;
+    font-weight: 750;
+  }
+
+  h1 em {
+    font-style: normal;
+    color: var(--green);
+  }
+
+  .sub {
+    margin: 0;
+    max-width: 60ch;
+    color: var(--muted);
+    font-size: 14px;
+    line-height: 1.65;
+  }
+
+  .repo-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 14px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: rgba(18, 24, 34, 0.8);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 12px;
+    text-decoration: none;
+    transition: border-color 0.18s ease, background 0.18s ease;
+  }
+
+  .repo-chip:hover {
+    border-color: rgba(53, 208, 255, 0.5);
+    background: rgba(53, 208, 255, 0.08);
+  }
+
+  .repo-chip svg { flex: none; color: var(--muted); }
+  .repo-chip:hover svg { color: var(--cyan); }
+
+  .counts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 18px;
+  }
+
+  .count {
+    padding: 5px 10px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    color: var(--muted);
+    font-size: 11.5px;
+    letter-spacing: 0.02em;
+  }
+
+  .count b {
+    color: var(--text);
+    font-weight: 650;
+  }
+
+  /* ---------- QR cards ---------- */
+
+  .card-qr {
+    border-color: rgba(53, 208, 255, 0.28);
+    background: linear-gradient(180deg, #ffffff 0%, #f7fbfd 100%);
+  }
+
+  .card-qr .code { height: 280px; }
+
+  .card-qr .payload code { color: #086f83; }
+
+  /* ---------- sample grid ---------- */
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+    gap: 16px;
+  }
+
+  .card {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 18px 18px 14px;
+    border: 1px solid rgba(255, 255, 255, 0.055);
+    border-radius: 16px;
+    background: #fff;
+    color: var(--ink);
+    box-shadow: 0 22px 46px -34px rgba(0, 0, 0, 0.95);
+  }
+
+  .card-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .card-head h2 {
+    margin: 0 0 3px;
+    font-size: 16px;
+    letter-spacing: -0.01em;
+    color: var(--ink);
+  }
+
+  .card-head p {
+    margin: 0;
+    color: var(--ink-muted);
+    font-size: 11.5px;
+    line-height: 1.4;
+  }
+
+  .tag {
+    flex: none;
+    padding: 5px 7px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    font-family: var(--mono);
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+  }
+
+  .tag.one {
+    border-color: rgba(61, 220, 151, 0.38);
+    background: rgba(61, 220, 151, 0.13);
+    color: #077c56;
+  }
+
+  .tag.two {
+    border-color: rgba(53, 208, 255, 0.4);
+    background: rgba(53, 208, 255, 0.12);
+    color: #087387;
+  }
+
+  .code {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 112px;
+  }
+
+  .code svg {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+
+  .payload {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+    padding-top: 10px;
+    border-top: 1px dashed #e5e9ee;
+  }
+
+  .payload-label {
+    flex: none;
+    color: #9aa4b2;
+    font-size: 9.5px;
+    font-weight: 650;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+  }
+
+  .payload code {
+    color: #27313d;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+
+  /* ---------- footer ---------- */
+
+  .page-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 18px;
+    margin-top: 26px;
+    color: var(--muted);
+    font-size: 11.5px;
+  }
+
+  .page-foot a {
+    color: var(--muted);
+    text-decoration: none;
+    font-family: var(--mono);
+  }
+
+  .page-foot a:hover { color: var(--cyan); }
+
+  /* ---------- responsive ---------- */
+
+  @media (max-width: 660px) {
+    .grid { grid-template-columns: 1fr; }
+    .card-qr .code { height: 260px; }
+  }
+
+  @media (max-width: 420px) {
+    .page { padding-left: 14px; padding-right: 14px; }
+    .card { padding: 16px 14px 12px; }
+    .card-qr .code { height: 230px; }
+  }
+
+  /* ---------- print ---------- */
+
+  @media print {
+    body {
+      background: #fff;
+      color: #000;
+    }
+    .page { max-width: none; padding: 0; }
+    .hero { margin-bottom: 16px; }
+    .eyebrow, .sub, .counts, .page-foot { color: #444; }
+    .repo-chip { border-color: #ccc; background: #fff; color: #000; }
+    .card {
+      border: 1px solid #c9d0d8;
+      box-shadow: none;
+      break-inside: avoid;
+    }
+    .grid { gap: 10px; }
+    .code { height: 100px; }
+    .card-qr .code { height: 220px; }
+  }
+</style>
+</head>
+<body>
+<main class="page">
+  <header class="hero">
+    <div>
+      <span class="eyebrow">cam4u · scan samples</span>
+      <h1>一页扫完 <em>12</em> 份扫码样本</h1>
+      <p class="sub">
+        覆盖 cam4u 支持的全部码制：9 种一维码，以及 QR Code / Micro QR / rMQR 三种二维码形态。相机对准即可识别，无需切换页面或模式。
+      </p>
+      <div class="counts" aria-label="覆盖范围">
+        <span class="count"><b>9</b> 种一维码</span>
+        <span class="count"><b>3</b> 种二维码</span>
+        <span class="count"><b>12</b> 份样本</span>
+        <span class="count">Code 128 · 39 · 93</span>
+        <span class="count">EAN · UPC · ITF · Codabar</span>
+      </div>
+    </div>
+    <a class="repo-chip" href="https://github.com/bookshiyi/cam4u" target="_blank" rel="noreferrer">
+      <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+        <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.5 7.5 0 0 1 2-.27c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
+      </svg>
+      github.com/bookshiyi/cam4u
+    </a>
+  </header>
+
+  <section class="grid" aria-label="二维码与一维码样本">
+    <!--QR_CARDS-->
+    <!--BARCODE_CARDS-->
+  </section>
+
+  <footer class="page-foot">
+    <span>cam4u 扫码测试页 · Micro QR 容量有限，示例编码仓库路径</span>
+    <a href="https://github.com/bookshiyi/cam4u">github.com/bookshiyi/cam4u</a>
+  </footer>
+</main>
+</body>
+</html>
