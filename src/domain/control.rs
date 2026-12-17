@@ -114,16 +114,34 @@ const DRIVER_KEYS: &[(&str, &str)] = &[
     ("exposurebiastarget", "control.exposure_bias"),
     ("exposurefacedriven", "control.exposure_face_driven"),
     ("exposureauto", "control.exposure_auto"),
+    // 部分驱动把 V4L2_CID_EXPOSURE_AUTO 命名为 "Auto Exposure"。
+    ("autoexposure", "control.exposure_auto"),
+    ("autoexposuremode", "control.exposure_auto"),
     ("exposureautopriority", "control.exposure_auto_priority"),
+    // V4L2_CID_EXPOSURE_AUTO_PRIORITY 的内核名称是 "Exposure, Dynamic Framerate"。
+    (
+        "exposuredynamicframerate",
+        "control.exposure_dynamic_framerate",
+    ),
+    ("dynamicframerate", "control.exposure_dynamic_framerate"),
     ("exposureabsolute", "control.exposure_absolute"),
+    ("exposure", "control.exposure"),
     ("exposurepointofinterest", "control.exposure_point"),
+    ("exposuremetering", "control.exposure_metering"),
+    ("exposuremeteringmode", "control.exposure_metering"),
     ("focusmode", "control.focus_mode"),
     ("focusmanuallensposition", "control.focus_lens_position"),
     ("focusabsolute", "control.focus_absolute"),
     ("focusrelative", "control.focus_relative"),
     ("focusautomatic", "control.focus_auto"),
+    // V4L2_CID_FOCUS_AUTO 的内核名称是 "Focus, Auto"。
+    ("focusauto", "control.focus_auto"),
+    ("autofocus", "control.focus_auto"),
     ("focusautomaticcontinuous", "control.focus_auto_continuous"),
     ("focuspointofinterest", "control.focus_point"),
+    // V4L2_CID_HUE_AUTO（"Hue, Automatic"）与 V4L2_CID_AUTOGAIN（"Gain, Automatic"）。
+    ("hueautomatic", "control.hue_auto"),
+    ("gainautomatic", "control.gain_auto"),
     ("whitebalancemode", "control.white_balance_mode"),
     (
         "whitebalancetemperature",
@@ -380,6 +398,38 @@ mod tests {
         assert_eq!(
             other_control("ExposureISO").label_key(),
             Some("control.exposure_iso")
+        );
+        assert_eq!(
+            other_control("Auto Exposure").label_key(),
+            Some("control.exposure_auto")
+        );
+        assert_eq!(
+            other_control("Exposure, Dynamic Framerate").label_key(),
+            Some("control.exposure_dynamic_framerate")
+        );
+        assert_eq!(
+            other_control("Focus, Auto").label_key(),
+            Some("control.focus_auto")
+        );
+        assert_eq!(
+            other_control("Hue, Automatic").label_key(),
+            Some("control.hue_auto")
+        );
+        assert_eq!(
+            other_control("Gain, Automatic").label_key(),
+            Some("control.gain_auto")
+        );
+        assert_eq!(
+            other_control("Exposure, Metering Mode").label_key(),
+            Some("control.exposure_metering")
+        );
+    }
+
+    #[test]
+    fn dynamic_framerate_uses_a_specific_tooltip() {
+        assert_eq!(
+            other_control("Exposure, Dynamic Framerate").description(),
+            t!("control.exposure_dynamic_framerate_desc").to_string()
         );
     }
 
