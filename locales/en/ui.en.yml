@@ -26,7 +26,7 @@ scan:
   only_barcodes: "1D only"
   items: "%{count} items"
   log_toggle: "Scan log"
-  log_tooltip: "Save recognized barcodes and QR codes to a log file"
+  log_tooltip: "Save recognized barcodes and QR codes to %{path}"
   log_write_failed: "Could not write the scan log"
   log_write_failed_detail: "%{path}: %{error}"
   log_write_failed_hint: "Check that the folder is writable, then toggle the scan log again."

@@ -670,6 +670,7 @@ impl Cam4uApp {
         }
         self.scan_logging = enabled;
         if enabled {
+            self.scan_log_error_reported = false;
             self.scan_log.reset();
             log::info!("scan log enabled: {}", self.scan_log.path().display());
         }

@@ -8,18 +8,20 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, SecondsFormat};
 use serde_json::json;
 
 use crate::domain::camera::CameraId;
-use crate::domain::detection::{Detection, ScanFormat};
+use crate::domain::detection::{Detection, DetectionKind, ScanFormat};
 
 /// 同一目标离开画面多久后再次出现才记为新的一条。
 pub const DEDUP_WINDOW: Duration = Duration::from_secs(2);
 
-/// 日志位置：`CAM4U_SCAN_LOG` 优先，否则使用系统数据目录下的 `cam4u/scan-events.jsonl`。
+/// 日志位置：`CAM4U_SCAN_LOG` 优先，否则使用系统本地数据目录下的
+/// `cam4u/scan-events.jsonl`。
 pub fn scan_log_path() -> PathBuf {
     let override_path = std::env::var_os("CAM4U_SCAN_LOG").filter(|value| !value.is_empty());
     resolve_log_path(override_path).unwrap_or_else(default_log_path)
@@ -30,24 +32,43 @@ fn resolve_log_path(override_path: Option<std::ffi::OsString>) -> Option<PathBuf
 }
 
 fn default_log_path() -> PathBuf {
-    dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("cam4u")
-        .join("scan-events.jsonl")
+    // 追加型日志放本地数据目录：Windows 的 roaming profile 不适合持续增长的文件。
+    match dirs::data_local_dir().or_else(dirs::data_dir) {
+        Some(directory) => directory.join("cam4u").join("scan-events.jsonl"),
+        None => {
+            static WARNED: Once = Once::new();
+            WARNED.call_once(|| {
+                log::warn!("system data directory is unavailable; saving scan log to ./cam4u");
+            });
+            PathBuf::from(".").join("cam4u").join("scan-events.jsonl")
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ScanKey {
     camera: CameraId,
-    format: ScanFormat,
+    kind: DetectionKind,
+    format: Option<ScanFormat>,
     payload: String,
 }
 
-/// 按 `(相机, 码制, 内容)` 去重。
+impl ScanKey {
+    fn new(camera: &CameraId, detection: &Detection, payload: &str) -> Self {
+        Self {
+            camera: camera.clone(),
+            kind: detection.kind,
+            format: detection.format,
+            payload: payload.to_string(),
+        }
+    }
+}
+
+/// 按 `(相机, 类型, 码制, 内容)` 去重。
 ///
-/// 每次观察先清掉超过窗口没有再次出现的键，再更新时间戳：
-/// 插入返回 `None` 说明这是首次出现或离开足够久，需要写一条新日志；
-/// 返回 `Some` 说明该目标仍在持续可见，只刷新时间。
+/// 持续可见时刷新 `last_seen` 但不写新记录；离开窗口后再次出现才写。
+/// 首次记录先检查、写盘成功后才调用 [`ScanDeduper::mark`]，
+/// 这样一次写失败不会把该目标压制到窗口过期之后。
 pub struct ScanDeduper {
     window: Duration,
     last_seen: HashMap<ScanKey, Instant>,
@@ -61,21 +82,21 @@ impl ScanDeduper {
         }
     }
 
-    pub fn observe(
-        &mut self,
-        camera: &CameraId,
-        format: ScanFormat,
-        payload: &str,
-        now: Instant,
-    ) -> bool {
-        let key = ScanKey {
-            camera: camera.clone(),
-            format,
-            payload: payload.to_string(),
-        };
+    fn is_new(&mut self, key: &ScanKey, now: Instant) -> bool {
         self.last_seen
             .retain(|_, last_seen| now.saturating_duration_since(*last_seen) < self.window);
-        self.last_seen.insert(key, now).is_none()
+        match self.last_seen.get_mut(key) {
+            Some(last_seen) => {
+                // 仍在持续可见：刷新时间，但不写新记录。
+                *last_seen = now;
+                false
+            }
+            None => true,
+        }
+    }
+
+    fn mark(&mut self, key: ScanKey, now: Instant) {
+        self.last_seen.insert(key, now);
     }
 
     /// 当前仍可能持续可见的键数量；用于验证过期清理。
@@ -133,42 +154,60 @@ impl ScanLog {
         now: Instant,
         at: DateTime<Local>,
     ) -> io::Result<bool> {
-        let (Some(format), Some(payload)) = (detection.format, detection.payload.as_deref()) else {
+        let Some(payload) = detection.payload.as_deref() else {
             return Ok(false);
         };
-        let payload = payload.trim();
-        if payload.is_empty() || !self.deduper.observe(camera, format, payload, now) {
+        // 只把 trim 用于过滤空内容；原始内容（可能带对业务有意义的空格/换行）
+        // 原样写入并参与去重。
+        if payload.trim().is_empty() {
+            return Ok(false);
+        }
+        // 极端情况下上游返回未映射的格式时仍按检测类型落一条，避免日志悄悄丢数据。
+        if detection.kind == DetectionKind::Roi {
+            return Ok(false);
+        }
+        let format = detection.format;
+        let key = ScanKey::new(camera, detection, payload);
+        if !self.deduper.is_new(&key, now) {
             return Ok(false);
         }
 
         let line = json!({
+            "v": 1,
             "time": at.to_rfc3339_opts(SecondsFormat::Millis, false),
             "camera_id": camera.as_str(),
             "camera": camera_name,
-            "format": format.key(),
-            "format_label": format.label().to_string(),
+            "format": format.map_or_else(
+                || if detection.kind == DetectionKind::QrCode { "qr" } else { "barcode" },
+                ScanFormat::key,
+            ),
             "payload": payload,
         })
         .to_string();
 
-        if let Some(parent) = self
-            .path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            fs::create_dir_all(parent)?;
-        }
         let file = match self.file.as_mut() {
             Some(file) => file,
-            None => self.file.insert(
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&self.path)?,
-            ),
+            None => {
+                // 目录只需要在首次打开文件时创建；已有句柄时不再重复 syscall。
+                if let Some(parent) = self
+                    .path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                self.file.insert(
+                    OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&self.path)?,
+                )
+            }
         };
         writeln!(file, "{line}")?;
         file.flush()?;
+        // 写盘成功后才标记已记录；失败时下一帧会重试同一目标。
+        self.deduper.mark(key, now);
         Ok(true)
     }
 }
@@ -273,7 +312,7 @@ mod tests {
             log.record_at(&camera(), "Camera 0", &barcode, start, stamp())
                 .expect("first")
         );
-        for offset in [100, 500, 1_000, 1_900] {
+        for offset in [100, 500, 1_000, 1_900, 3_000, 4_000] {
             assert!(
                 !log.record_at(
                     &camera(),
@@ -303,13 +342,80 @@ mod tests {
                 &camera(),
                 "Camera 0",
                 &barcode,
-                start + DEDUP_WINDOW + Duration::from_millis(1),
+                // 窗口边界本身就算“已经离开”，因为保留条件是严格小于窗口。
+                start + DEDUP_WINDOW,
                 stamp(),
             )
             .expect("reappeared")
         );
 
         assert_eq!(lines(log.path()).len(), 2);
+    }
+
+    #[test]
+    fn two_identical_detections_in_one_snapshot_write_once() {
+        let (_directory, mut log) = temp_log();
+        let now = Instant::now();
+        let barcode = detection(ScanFormat::QrCode, "same-frame");
+
+        assert!(
+            log.record_at(&camera(), "Camera 0", &barcode, now, stamp())
+                .expect("first")
+        );
+        assert!(
+            !log.record_at(&camera(), "Camera 0", &barcode, now, stamp())
+                .expect("duplicate")
+        );
+
+        assert_eq!(lines(log.path()).len(), 1);
+    }
+
+    #[test]
+    fn whitespace_only_payload_is_ignored() {
+        let (_directory, mut log) = temp_log();
+        let blank = detection(ScanFormat::Code128, " \t\n");
+
+        assert!(
+            !log.record_at(&camera(), "Camera 0", &blank, Instant::now(), stamp())
+                .expect("blank")
+        );
+        assert!(!log.path().exists());
+    }
+
+    #[test]
+    fn missing_format_falls_back_to_the_detection_kind() {
+        let (_directory, mut log) = temp_log();
+        let mut barcode = detection(ScanFormat::QrCode, "unmapped-format");
+        barcode.format = None;
+
+        assert!(
+            log.record_at(&camera(), "Camera 0", &barcode, Instant::now(), stamp())
+                .expect("fallback")
+        );
+        assert_eq!(lines(log.path())[0]["format"], "qr");
+    }
+
+    #[test]
+    fn failed_write_is_retried_after_the_path_is_fixed() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("scan-events.jsonl");
+        // 先让目标路径是一个目录，确保 open 失败。
+        fs::create_dir(&path).expect("create conflicting dir");
+        let mut log = ScanLog::new(path.clone());
+        let barcode = detection(ScanFormat::QrCode, "retry-me");
+        let now = Instant::now();
+
+        assert!(
+            log.record_at(&camera(), "Camera 0", &barcode, now, stamp())
+                .is_err()
+        );
+        fs::remove_dir(&path).expect("remove conflicting dir");
+
+        assert!(
+            log.record_at(&camera(), "Camera 0", &barcode, now, stamp())
+                .expect("retry after fixing the path")
+        );
+        assert_eq!(lines(&path).len(), 1);
     }
 
     #[test]

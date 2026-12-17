@@ -218,12 +218,18 @@ pub fn scan_formats_selector(formats: ScanFormats, cx: &mut Context<Cam4uApp>) -
 }
 
 /// 扫码下拉框下方的日志开关。
-pub fn scan_log_toggle(enabled: bool, cx: &mut Context<Cam4uApp>) -> AnyElement {
+pub fn scan_log_toggle(
+    enabled: bool,
+    formats: ScanFormats,
+    path: &std::path::Path,
+    cx: &mut Context<Cam4uApp>,
+) -> AnyElement {
     Switch::new("scan-log-toggle")
         .xsmall()
         .checked(enabled)
+        .disabled(formats.is_empty())
         .label(t!("scan.log_toggle").to_string())
-        .tooltip(t!("scan.log_tooltip"))
+        .tooltip(t!("scan.log_tooltip", path = path.display().to_string()))
         .on_click(cx.listener(|app, checked: &bool, _, cx| {
             app.set_scan_logging(*checked, cx);
         }))
@@ -387,7 +393,12 @@ impl Render for Cam4uApp {
             .gap_2()
             .when_some(selector, |element, selector| element.child(selector))
             .child(scan_formats_selector(self.scan_formats, cx))
-            .child(scan_log_toggle(self.scan_logging, cx));
+            .child(scan_log_toggle(
+                self.scan_logging,
+                self.scan_formats,
+                self.scan_log.path(),
+                cx,
+            ));
 
         let actions_group = div().flex().flex_col().child(actions);
 

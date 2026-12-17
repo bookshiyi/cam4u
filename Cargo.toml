@@ -11,7 +11,7 @@ license = "Apache-2.0"
 anyhow = "1"
 async-channel = "2"
 # 扫码日志的时间戳：本地时区 RFC 3339（带毫秒和偏移）。
-chrono = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 dirs = "7"
 env_logger = "0.11"
 # 使用 gpui-kit 的 gpui-fast 后端：它提供 ShapedLine::paint_transformed，

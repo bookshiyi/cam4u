@@ -385,7 +385,7 @@ impl ScanFormats {
 }
 
 /// 检测结果的类型。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DetectionKind {
     /// 检测到候选区域，但内容未识别。
     Roi,

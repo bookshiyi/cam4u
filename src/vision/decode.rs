@@ -319,7 +319,11 @@ fn to_scan_format(format: BarcodeFormat) -> Option<ScanFormat> {
         BarcodeFormat::UPCE => Some(ScanFormat::UpcE),
         BarcodeFormat::ITF => Some(ScanFormat::Itf),
         BarcodeFormat::Codabar => Some(ScanFormat::Codabar),
-        BarcodeFormat::QRCode | BarcodeFormat::MicroQRCode => Some(ScanFormat::QrCode),
+        BarcodeFormat::QRCode
+        | BarcodeFormat::QRCodeModel1
+        | BarcodeFormat::QRCodeModel2
+        | BarcodeFormat::MicroQRCode
+        | BarcodeFormat::RMQRCode => Some(ScanFormat::QrCode),
         _ => None,
     }
 }
@@ -366,6 +370,14 @@ mod tests {
         );
         assert_eq!(
             to_scan_format(BarcodeFormat::MicroQRCode),
+            Some(ScanFormat::QrCode)
+        );
+        assert_eq!(
+            to_scan_format(BarcodeFormat::QRCodeModel1),
+            Some(ScanFormat::QrCode)
+        );
+        assert_eq!(
+            to_scan_format(BarcodeFormat::RMQRCode),
             Some(ScanFormat::QrCode)
         );
         assert_eq!(to_scan_format(BarcodeFormat::DataMatrix), None);

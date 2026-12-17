@@ -17,23 +17,24 @@
 
 - 格式：JSON Lines，每条一行，便于追加和外部工具处理。
   ```json
-  {"time":"2026-12-18T09:15:04.123+08:00","camera_id":"...","camera":"Camera 0","format":"ean13","format_label":"EAN-13","payload":"6901234567892"}
+  {"v":1,"time":"2026-12-18T09:15:04.123+08:00","camera_id":"...","camera":"Camera 0","format":"ean13","payload":"6901234567892"}
   ```
-- 路径：系统数据目录下的 `cam4u/scan-events.jsonl`
-  （`dirs::data_dir()`，如 Linux `~/.local/share/cam4u/`、macOS `~/Library/Application Support/cam4u/`、Windows `%APPDATA%\cam4u\`）。
+- 路径：系统**本地**数据目录下的 `cam4u/scan-events.jsonl`
+  （`dirs::data_local_dir()`；Linux `~/.local/share/cam4u/`、macOS `~/Library/Application Support/cam4u/`、Windows `%LOCALAPPDATA%\cam4u\`）。
 - 可用环境变量 `CAM4U_SCAN_LOG` 覆盖完整路径（测试/开发用）。
-- 时间使用本地时区的 RFC 3339（带毫秒和偏移），由 `chrono` 生成。
-- 写入使用追加模式；启动后首次记录时惰性创建目录和文件。
+- 时间使用本地时区的 RFC 3339（带毫秒和偏移），由 `chrono` 生成；时间取 UI 处理快照的时刻（比实际解码晚约 0~300 ms）。
+- 写入使用追加模式；启动后首次记录时惰性创建目录和文件。当前不做轮转，持续运行数月时文件会缓慢增长。
 
 ## 去重策略
 
-按 `(相机 id, 码制, 内容)` 作为唯一键，记录每个键的 `last_seen`：
+按 `(相机 id, 检测类型, 码制, 内容)` 作为唯一键，记录每个键的 `last_seen`：
 
 - 键不存在：写入一条，记录当前时间。
 - 键存在且距 `last_seen` 小于 `DEDUP_WINDOW`（2 秒）：视为同一目标持续可见，**不写**，只刷新 `last_seen`。
 - 键存在且距 `last_seen` 大于等于窗口：认为码已经离开画面后重新出现，写入新的一条。
 - 每次观察时清理超过窗口未再出现的键，避免状态无限增长。
-- 状态按相机隔离；关闭开关时清空去重状态，重新打开后正在画面里的码会立即记录。
+- 状态按相机隔离；关闭开关后不写入，重新打开时清空去重状态，正在画面里的码会立即记录。
+- 写盘成功后才把键标记为已记录；一次写入失败不会让该目标被压制到窗口过期之后。
 
 这样持续对准一个码时每个码只产生一条记录；快速晃过又回来（<2 秒）不会刷屏。
 
