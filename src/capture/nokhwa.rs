@@ -11,7 +11,9 @@ use nokhwa::utils::{
 use nokhwa::{Camera, utils::RequestedFormat, utils::RequestedFormatType};
 use rust_i18n::t;
 
-use crate::capture::capabilities::{normalize_formats, rank_formats, settable_formats};
+use crate::capture::capabilities::{
+    normalize_formats, prioritize_preferred, rank_formats, settable_formats,
+};
 use crate::domain::camera::{CameraCapabilities, CameraId, CameraInfo, PixelFormat, StreamFormat};
 use crate::domain::control::{ControlId, ControlInfo, ControlKind, ControlValue};
 use crate::domain::error::{CaptureError, CaptureResult, Issue};
@@ -147,7 +149,13 @@ fn is_capture_device(_camera: &CameraInfo) -> bool {
     true
 }
 
+/// 单次打开最多尝试多少个格式，避免异常驱动上报几十上百个组合时启动过慢。
+const MAX_OPEN_ATTEMPTS: usize = 24;
+
 /// 打开相机并启动出流，返回实际使用的格式。
+///
+/// `preferred` 是用户手动选过的格式；不为空时优先尝试它，失败后仍按默认
+/// 排名回退，避免一个过期的选择让相机彻底打不开。
 ///
 /// 不直接依赖 `RequestedFormatType::Closest`：nokhwa 0.10 的 `Closest` 在
 /// 相机没有请求的精确分辨率时会返回 “Failed to Fufill”（例如只支持
@@ -156,7 +164,10 @@ fn is_capture_device(_camera: &CameraInfo) -> bool {
 ///
 /// 注意 macOS 的初格式由 [`open_device`] 决定：nokhwa 的 AVFoundation 后端
 /// 在构造时就会应用一个格式，而它会把帧率区间的下限也当成可设置的格式。
-pub(super) fn open_camera(info: &CameraInfo) -> CaptureResult<(Camera, StreamFormat)> {
+pub(super) fn open_camera(
+    info: &CameraInfo,
+    preferred: Option<StreamFormat>,
+) -> CaptureResult<(Camera, StreamFormat)> {
     let index = decode_backend_id(&info.backend_id)?;
     let mut camera = open_device(index.clone()).map_err(|error| {
         CaptureError::camera(info.name.clone(), format!("open camera: {error}"))
@@ -167,18 +178,24 @@ pub(super) fn open_camera(info: &CameraInfo) -> CaptureResult<(Camera, StreamFor
     let mut errors = Vec::new();
     let (candidates, enumeration_failed) = match camera.compatible_camera_formats() {
         Ok(formats) => (
-            rank_formats(formats.into_iter().map(from_camera_format)),
+            prioritize_preferred(
+                rank_formats(formats.into_iter().map(from_camera_format)),
+                preferred,
+            ),
             false,
         ),
         Err(error) => {
             log::debug!("camera {}: format enumeration failed: {error}", info.name);
             errors.push(format!("format enumeration failed: {error}"));
-            (Vec::new(), true)
+            (preferred.into_iter().collect(), true)
         }
     };
     // 枚举失败时设备状态可能已经异常，fallback 重新创建设备。
     let mut camera = (!enumeration_failed).then_some(camera);
-    for candidate in candidates.into_iter().take(24) {
+    // 用户指定的格式可能不在排名列表里（例如 HDMI 输入分辨率变化后）；
+    // 它占用额外一次尝试，而不是挤掉原本会尝试的最后一个候选。
+    let max_attempts = MAX_OPEN_ATTEMPTS + usize::from(preferred.is_some());
+    for candidate in candidates.into_iter().take(max_attempts) {
         let requested = exact_request(to_camera_format(&candidate));
         let mut camera = match camera.take() {
             Some(mut current) => match current.set_camera_requset(requested) {
@@ -271,6 +288,58 @@ pub(super) fn open_camera(info: &CameraInfo) -> CaptureResult<(Camera, StreamFor
                 describe_failure(error.to_string())
             ),
         )),
+    }
+}
+
+/// 不打开视频流，尽量读取设备支持的分辨率 / 帧率 / 控制项。
+///
+/// 相机因为带宽不足、格式被占用等原因打不开时，采集线程会立刻退出；如果
+/// 此时拿不到能力列表，界面上的分辨率 / 帧率下拉框就是空的，用户没有任何
+/// 手段改小格式再重试。这里复用正常的枚举路径（`Camera::new` 只应用格式，
+/// 不申请等时带宽），把能力交给 UI。
+///
+/// `preferred` 会写进 `capabilities.current`，保证错误磁贴显示的就是下一次
+/// 重试会优先尝试的组合，而不是设备默认格式。
+///
+/// 设备被独占或后端异常时返回 `None`，调用方保持原来的错误展示。
+pub(super) fn probe_capabilities(
+    info: &CameraInfo,
+    preferred: Option<StreamFormat>,
+) -> Option<CameraCapabilities> {
+    let index = decode_backend_id(&info.backend_id).ok()?;
+    let mut camera = open_device(index).ok()?;
+    // 只枚举格式：错误磁贴不需要控制项，而且部分后端的控制项探测很慢。
+    let mut capabilities = read_formats(&mut camera, &info.name);
+    if capabilities.formats.is_empty() {
+        return None;
+    }
+
+    align_probed_current(&mut capabilities, preferred);
+
+    log::info!(
+        "camera {}: probed {} formats while it could not be opened",
+        info.name,
+        capabilities.formats.len()
+    );
+    Some(capabilities)
+}
+
+/// 让探测出的 `current` 与下一次打开时实际会优先尝试的格式一致。
+///
+/// `open_camera` 的顺序是「用户选择 → 默认排名」，这里复用同一套规则；
+/// 否则错误磁贴会显示设备默认格式，而重试实际先试用户刚选的低分辨率。
+/// 用户选择必须仍在本次枚举结果里，避免下拉框显示一个当前并不存在的组合。
+fn align_probed_current(capabilities: &mut CameraCapabilities, preferred: Option<StreamFormat>) {
+    let preferred = preferred.filter(|format| capabilities.formats.contains(format));
+    let ranked = prioritize_preferred(
+        rank_formats(capabilities.formats.iter().copied()),
+        preferred,
+    );
+    if let Some(first) = ranked.first() {
+        capabilities.current = *first;
+    } else if let Some(first) = capabilities.formats.first() {
+        // 所有格式都被排名过滤掉（例如超小分辨率）时，仍要选一个真实存在的组合。
+        capabilities.current = *first;
     }
 }
 
@@ -369,6 +438,23 @@ pub(super) fn read_capabilities(
     camera: &mut Camera,
     camera_name: &str,
 ) -> (CameraCapabilities, Vec<Issue>) {
+    read_capabilities_impl(camera, camera_name, true)
+}
+
+/// 只读取格式，不枚举控制项。
+///
+/// 错误磁贴只需要分辨率 / 帧率 / 格式下拉框；控制项在会话已经退出时无法
+/// 写回，而且 Windows Media Foundation 的控制项探测会逐个尝试所有已知
+/// 控制，明显拖慢“相机打不开”时的错误界面。
+pub(super) fn read_formats(camera: &mut Camera, camera_name: &str) -> CameraCapabilities {
+    read_capabilities_impl(camera, camera_name, false).0
+}
+
+fn read_capabilities_impl(
+    camera: &mut Camera,
+    camera_name: &str,
+    with_controls: bool,
+) -> (CameraCapabilities, Vec<Issue>) {
     let current = from_camera_format(camera.camera_format());
     let mut issues = Vec::new();
 
@@ -390,30 +476,34 @@ pub(super) fn read_capabilities(
     let formats = settable_formats(normalize_formats(formats));
 
     let mut controls = Vec::new();
-    match camera.supported_camera_controls() {
-        Ok(ids) => {
-            for id in ids {
-                match camera.camera_control(id) {
-                    Ok(control) => {
-                        if let Some(info) = from_camera_control(&control) {
-                            controls.push(info);
+    if with_controls {
+        match camera.supported_camera_controls() {
+            Ok(ids) => {
+                for id in ids {
+                    match camera.camera_control(id) {
+                        Ok(control) => {
+                            if let Some(info) = from_camera_control(&control) {
+                                controls.push(info);
+                            }
                         }
-                    }
-                    Err(error) => {
-                        log::debug!("camera {camera_name}: failed to read control {id:?}: {error}");
+                        Err(error) => {
+                            log::debug!(
+                                "camera {camera_name}: failed to read control {id:?}: {error}"
+                            );
+                        }
                     }
                 }
             }
-        }
-        Err(error) => {
-            log::warn!("camera {camera_name}: failed to read camera controls: {error}");
-            issues.push(
-                Issue::warning(
-                    t!("capture.controls_unavailable", camera = camera_name),
-                    error.to_string(),
-                )
-                .with_hint(t!("capture.controls_unavailable_hint")),
-            );
+            Err(error) => {
+                log::warn!("camera {camera_name}: failed to read camera controls: {error}");
+                issues.push(
+                    Issue::warning(
+                        t!("capture.controls_unavailable", camera = camera_name),
+                        error.to_string(),
+                    )
+                    .with_hint(t!("capture.controls_unavailable_hint")),
+                );
+            }
         }
     }
 
@@ -589,5 +679,66 @@ mod tests {
         assert!(matches_filter(&camera, "hik"));
         assert!(matches_filter(&camera, "/dev/video4"));
         assert!(!matches_filter(&camera, "integrated"));
+    }
+
+    fn probed_capabilities() -> CameraCapabilities {
+        CameraCapabilities {
+            current: StreamFormat::new(1920, 1080, PixelFormat::Mjpeg, 60),
+            formats: vec![
+                StreamFormat::new(1920, 1080, PixelFormat::Mjpeg, 60),
+                StreamFormat::new(640, 480, PixelFormat::Mjpeg, 30),
+            ],
+            controls: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn probed_current_follows_the_preferred_format() {
+        let mut capabilities = probed_capabilities();
+        let preferred = StreamFormat::new(640, 480, PixelFormat::Mjpeg, 30);
+        align_probed_current(&mut capabilities, Some(preferred));
+
+        assert_eq!(capabilities.current, preferred);
+    }
+
+    #[test]
+    fn probed_current_falls_back_to_the_ranked_first_format() {
+        let mut capabilities = probed_capabilities();
+        align_probed_current(&mut capabilities, None);
+
+        // 1920×1080@60 的默认排名高于 640×480@30。
+        assert_eq!(
+            capabilities.current,
+            StreamFormat::new(1920, 1080, PixelFormat::Mjpeg, 60)
+        );
+    }
+
+    #[test]
+    fn probed_current_ignores_a_preference_not_in_the_enumeration() {
+        let mut capabilities = probed_capabilities();
+        let unsupported = StreamFormat::new(800, 600, PixelFormat::Mjpeg, 30);
+        align_probed_current(&mut capabilities, Some(unsupported));
+
+        assert!(capabilities.formats.contains(&capabilities.current));
+        assert_eq!(
+            capabilities.current,
+            StreamFormat::new(1920, 1080, PixelFormat::Mjpeg, 60)
+        );
+    }
+
+    #[test]
+    fn probed_current_falls_back_when_the_ranking_is_empty() {
+        let mut capabilities = CameraCapabilities {
+            current: StreamFormat::new(640, 480, PixelFormat::Mjpeg, 30),
+            formats: vec![StreamFormat::new(160, 120, PixelFormat::Mjpeg, 30)],
+            controls: Vec::new(),
+        };
+        align_probed_current(&mut capabilities, None);
+
+        assert!(capabilities.formats.contains(&capabilities.current));
+        assert_eq!(
+            capabilities.current,
+            StreamFormat::new(160, 120, PixelFormat::Mjpeg, 30)
+        );
     }
 }

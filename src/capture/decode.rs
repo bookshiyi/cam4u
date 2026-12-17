@@ -49,6 +49,21 @@ pub fn decode_mjpeg(data: &[u8]) -> Result<DecodedFrame> {
     })
 }
 
+/// 判断一帧 MJPEG 是否「没有图像内容」。
+///
+/// 实测（MacroSilicon MS2109 HDMI 采集卡）：1080p@60 只能真正输出 30fps，
+/// 其余时间发送 `FF D8 FF D9`（只有 SOI/EOI、没有图像数据）；把帧率降到
+/// 30fps 后所有帧都完整。这是设备固件行为，与 USB 带宽无关。
+///
+/// 没有输入信号时，不同后端可能给出空缓冲、只写了一半的 SOI、或者只有
+/// 文件头但没有 SOS（`FF DA`）段的 JPEG。这些都应当视为“没有画面”，而不是
+/// 坏帧：否则无信号会被误判成设备故障并停流。只有带 SOS 段、但熵数据损坏
+/// 的帧才算解码失败。
+pub fn is_empty_mjpeg(data: &[u8]) -> bool {
+    const SOS: [u8; 2] = [0xFF, 0xDA];
+    data.len() < 16 || !data.windows(2).any(|window| window == SOS)
+}
+
 /// nokhwa 的 Linux MJPEG buffer 可能按设备 buffer 容量返回（例如固定 1 MiB），
 /// 这里截断到 JPEG 的第一个 EOI 标记，避免录像文件被尾部填充撑大。
 ///
@@ -104,6 +119,30 @@ mod tests {
     use super::*;
     use crate::domain::frame::swap_red_blue;
     use yuvutils_rs::yuyv422_to_rgba;
+
+    #[test]
+    fn recognizes_empty_uvc_mjpeg_frames() {
+        // MS2109 在 1080p@60 下隔帧发送的空帧。
+        assert!(is_empty_mjpeg(&[0xFF, 0xD8, 0xFF, 0xD9]));
+        // 无信号时不同后端可能给出零字节、截断的 SOI，或没有 SOS 的头。
+        assert!(is_empty_mjpeg(&[]));
+        assert!(is_empty_mjpeg(&[0xFF]));
+        assert!(is_empty_mjpeg(&[0xFF, 0xD8]));
+        assert!(is_empty_mjpeg(&[0xFF, 0xD8, 0xFF, 0xD9, 0x00]));
+        assert!(is_empty_mjpeg(&[0xFF, 0xD8, 0xFF, 0xDB, 0x00]));
+        // 带 SOS 段但熵数据损坏的帧仍算解码失败。
+        assert!(!is_empty_mjpeg(&[
+            0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00, 0x08, 0x06, 0x06, 0x07, 0x06, 0x05, 0x08,
+            0x07, 0x07, 0x06, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
+        ]));
+    }
+
+    #[test]
+    fn recognizes_padded_placeholder_after_trimming() {
+        // 设备 buffer 尾部可能有填充；解码前会截断到第一个 EOI。
+        let padded = [0xFF, 0xD8, 0xFF, 0xD9, 0x00, 0x00, 0x00];
+        assert!(is_empty_mjpeg(mjpeg_payload(&padded)));
+    }
 
     #[test]
     fn trims_mjpeg_padding() {

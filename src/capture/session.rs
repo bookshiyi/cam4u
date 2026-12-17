@@ -103,6 +103,24 @@ impl CameraMailbox {
         self.update(wake, |state| state.capabilities = Some(capabilities));
     }
 
+    /// 采集线程已经退出时，控制项无法再写回设备。
+    ///
+    /// 保留分辨率 / 帧率 / 格式，让错误磁贴仍能改格式重连；但清掉控制项，
+    /// 避免设置面板显示一组看起来可用、实际会失败的滑杆。
+    fn clear_controls(&self, wake: &Sender<()>) {
+        self.update(wake, |state| {
+            let Some(capabilities) = state.capabilities.as_ref() else {
+                return;
+            };
+            if capabilities.controls.is_empty() {
+                return;
+            }
+            let mut updated = (**capabilities).clone();
+            updated.controls.clear();
+            state.capabilities = Some(Arc::new(updated));
+        });
+    }
+
     fn store_issue(&self, issue: Issue, wake: &Sender<()>) {
         // UI 每帧只取一次快照；保留少量最近错误，避免同一轮里后一条覆盖前一条。
         // 超过上限时丢弃最旧的条目，与通知面板的 32 条上限保持一致的“最新优先”。
@@ -143,6 +161,11 @@ impl FramePublisher {
 
     pub(super) fn set_capabilities(&self, capabilities: Arc<CameraCapabilities>) {
         self.mailbox.store_capabilities(capabilities, &self.wake);
+    }
+
+    /// 采集线程退出时清掉控制项，保留可切换的格式列表。
+    pub(super) fn clear_controls(&self) {
+        self.mailbox.clear_controls(&self.wake);
     }
 
     /// 报告一条需要 UI 展示的非致命错误。
@@ -223,6 +246,18 @@ impl CaptureSession {
         info: CameraInfo,
         scan_formats: ScanFormats,
     ) -> CaptureResult<(Self, Receiver<()>)> {
+        Self::start_with_format(info, scan_formats, None)
+    }
+
+    /// 启动采集线程，并优先使用用户上次手动选择的格式。
+    ///
+    /// 打开失败时 UI 会拿到该设备实际支持的能力列表，用户改小分辨率/帧率后
+    /// 再通过这里重建会话，而不会每次都回到默认选中的最高格式。
+    pub fn start_with_format(
+        info: CameraInfo,
+        scan_formats: ScanFormats,
+        preferred: Option<StreamFormat>,
+    ) -> CaptureResult<(Self, Receiver<()>)> {
         let (wake_tx, wake_rx) = async_channel::bounded(1);
         let mailbox = Arc::new(CameraMailbox::new());
         let stop = Arc::new(AtomicBool::new(false));
@@ -251,6 +286,7 @@ impl CaptureSession {
                     thread_stop,
                     command_rx,
                     scan_formats,
+                    preferred,
                     thread_metrics,
                 );
             })?;
@@ -321,6 +357,7 @@ impl Drop for CaptureSession {
 mod tests {
     use super::*;
     use crate::domain::camera::{PixelFormat, StreamFormat};
+    use crate::domain::control::{ControlId, ControlInfo, ControlKind, ControlValue};
 
     fn frame(value: u8) -> Frame {
         Frame {
@@ -413,5 +450,33 @@ mod tests {
         let snapshot = mailbox.take();
         assert_eq!(snapshot.status, CameraStatus::Connecting);
         assert!(snapshot.capabilities.is_some());
+    }
+
+    #[test]
+    fn clear_controls_keeps_formats_for_the_error_tile() {
+        let mailbox = CameraMailbox::new();
+        let (wake, _rx) = async_channel::bounded(1);
+        let capabilities = Arc::new(CameraCapabilities {
+            current: StreamFormat::new(640, 480, PixelFormat::Mjpeg, 30),
+            formats: vec![StreamFormat::new(640, 480, PixelFormat::Mjpeg, 30)],
+            controls: vec![ControlInfo {
+                id: ControlId::Brightness,
+                name: "Brightness".to_string(),
+                kind: ControlKind::Integer {
+                    min: 0,
+                    max: 255,
+                    step: 1,
+                    value: 128,
+                },
+                default: ControlValue::Integer(128),
+            }],
+        });
+
+        mailbox.store_capabilities(capabilities, &wake);
+        mailbox.clear_controls(&wake);
+
+        let capabilities = mailbox.take().capabilities.expect("capabilities kept");
+        assert_eq!(capabilities.formats.len(), 1);
+        assert!(capabilities.controls.is_empty());
     }
 }

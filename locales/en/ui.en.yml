@@ -66,7 +66,13 @@ issue:
 
 capture:
   stopped: "Camera %{camera} has stopped"
-  stopped_hint: "Check the device connection and click Retry; if bandwidth is short, disable another camera first."
+  stopped_hint: "Check the device connection and click Retry. If bandwidth is short, try a lower resolution or frame rate; when the dropdowns are available, choosing one reconnects automatically."
+  frame_decode_failed: "Camera %{camera} failed to decode a frame"
+  frame_decode_failed_detail: "%{error}"
+  frame_decode_failed_hint: "The bad frame was skipped. If it keeps happening, choose a lower resolution / frame rate or click Retry."
+  empty_frames: "Camera %{camera} is not receiving picture data"
+  empty_frames_detail: "The device keeps sending empty %{format} frames."
+  empty_frames_hint: "Check the HDMI input signal, or choose a lower frame rate. Some capture cards cannot actually sustain the frame rate they advertise."
   thread_exited: "Camera %{camera} capture thread exited unexpectedly"
   thread_exited_hint: "Click Retry to reopen the camera; if it keeps happening, check the logs and report it."
   vision_unavailable: "Barcode detection is unavailable for camera %{camera}"

@@ -33,7 +33,7 @@ use self::camera_tile::CameraTile;
 use self::control_sliders::ControlSliders;
 use self::registry::CameraRegistry;
 use crate::capture::{CameraSnapshot, CaptureSession, SessionReaper, list_cameras};
-use crate::domain::camera::{CameraId, CameraInfo, StreamFormat};
+use crate::domain::camera::{CameraId, CameraInfo, CameraStatus, StreamFormat};
 use crate::domain::control::{ControlId, ControlValue};
 use crate::domain::detection::{ScanFormat, ScanFormats};
 use crate::domain::error::{CaptureResult, Issue, Severity};
@@ -52,6 +52,17 @@ pub struct Cam4uApp {
     /// 回收是异步的；在这段时间内重新打开同一个设备会拿到 "device busy"，
     /// 因此启动路径必须跳过这些 id，等回收完成后再由回调恢复。
     reaping: BTreeSet<CameraId>,
+    /// 用户手动选过的格式。相机打不开（常见原因是带宽不足）时，重试会优先
+    /// 使用这里的组合，而不是重新按默认排名拉到最高分辨率。
+    preferred_formats: BTreeMap<CameraId, StreamFormat>,
+    /// 在相机仍处于 Connecting（`open_camera` 可能要逐个尝试多个格式）时
+    /// 用户选了新格式。打开若最终失败，磁贴进入 Error 后要按这个标记重连一次。
+    pending_retries: BTreeSet<CameraId>,
+    /// 会话启动后需要把 `preferred_formats` 修正为实际打开的格式。
+    ///
+    /// 只在“会话已经真正出流且拿到能力”时执行一次；用户中途重新选格式会
+    /// 移除标记，避免用旧格式覆盖用户的新选择。
+    preference_fix_pending: BTreeSet<CameraId>,
     /// 当前插着的全部相机（包括被用户关闭的）及启用状态。
     pub(crate) registry: CameraRegistry,
     /// 单相机聚焦视图。
@@ -95,6 +106,9 @@ impl Cam4uApp {
             sessions: BTreeMap::new(),
             reaper: SessionReaper::new(),
             reaping: BTreeSet::new(),
+            preferred_formats: BTreeMap::new(),
+            pending_retries: BTreeSet::new(),
+            preference_fix_pending: BTreeSet::new(),
             registry: CameraRegistry::new(),
             focused: None,
             layout_previous_focus: None,
@@ -220,11 +234,19 @@ impl Cam4uApp {
             return;
         }
 
-        match CaptureSession::start(info.clone(), self.scan_formats) {
+        match CaptureSession::start_with_format(
+            info.clone(),
+            self.scan_formats,
+            self.preferred_formats.get(&info.id).copied(),
+        ) {
             Ok((session, wake_rx)) => {
                 let mailbox = session.mailbox().clone();
                 let metrics = session.metrics().clone();
                 let id = info.id.clone();
+                if self.preferred_formats.contains_key(&id) {
+                    // 启动时先不做修正；等会话真正出流并发布能力后再对齐一次。
+                    self.preference_fix_pending.insert(id.clone());
+                }
                 self.sessions.insert(id.clone(), session);
                 self.cameras.push(CameraTile::new(info, Some(metrics)));
 
@@ -273,6 +295,32 @@ impl Cam4uApp {
         if let Some(issue) = applied.issue {
             self.report_issue(issue);
         }
+
+        // 用户在相机还在打开（Connecting）时选了格式，但打开最终失败：
+        // 现在拿到 Error 状态，按新格式重连一次。若打开成功则丢弃标记，
+        // 排队的 SetFormat 命令会正常切换。
+        if self.pending_retries.remove(id)
+            && self.tile(id).is_some_and(|tile| tile.status().is_error())
+        {
+            self.retry_camera(id, cx);
+            return;
+        }
+
+        // 会话真正出流并拿到能力后，用实际打开的格式修正用户偏好，避免下次
+        // 重试还先尝试一个已经失败的组合（例如带宽不足后的回退格式）。
+        // `preference_fix_pending` 保证只执行一次；用户中途选格式会移除它。
+        let current = self
+            .tile(id)
+            .filter(|tile| tile.status().is_live())
+            .and_then(CameraTile::capabilities)
+            .map(|capabilities| capabilities.current);
+        if let Some(current) = current
+            && self.preference_fix_pending.remove(id)
+            && self.preferred_formats.contains_key(id)
+        {
+            self.preferred_formats.insert(id.clone(), current);
+        }
+
         // 控制项只在 capabilities 真正更新时同步；逐帧比较会白跑一遍滑动条扫描。
         if applied.capabilities_changed {
             let capabilities = self.tile(id).and_then(CameraTile::capabilities).cloned();
@@ -368,6 +416,8 @@ impl Cam4uApp {
         }
 
         self.control_sliders.remove_camera(device);
+        self.pending_retries.remove(device);
+        self.preference_fix_pending.remove(device);
 
         if let Some(index) = self.tile_index(device) {
             let mut tile = self.cameras.remove(index);
@@ -568,10 +618,37 @@ impl Cam4uApp {
         format: StreamFormat,
         cx: &mut Context<Self>,
     ) {
+        // 记录用户意图：即使当前相机已经打不开，也会在下一次启动时优先用它。
+        // 设备已从注册表移除时不记录，避免失效的磁贴回调留下孤儿条目。
+        if self.registry.contains(device) || self.tile(device).is_some() {
+            self.preferred_formats.insert(device.clone(), format);
+        }
+        // 用户刚做的选择是权威的：不要再被“启动时修正偏好”覆盖。
+        self.preference_fix_pending.remove(device);
+
+        // 相机状态决定“选格式”应该怎样生效：
+        // - Error：采集线程已退出，直接按新格式重建会话并重连；
+        // - Connecting：可能还在逐个尝试格式，先记下标记，等真正失败时再重连；
+        // - Streaming：把切换命令交给采集线程即可。
+        match self.tile(device).map(|tile| tile.status().clone()) {
+            Some(CameraStatus::Error(_)) => {
+                self.retry_camera(device, cx);
+                cx.notify();
+                return;
+            }
+            Some(CameraStatus::Connecting) => {
+                self.pending_retries.insert(device.clone());
+            }
+            Some(CameraStatus::Streaming) | None => {}
+        }
+
         if let Some(session) = self.sessions.get(device)
             && let Err(error) = session.set_format(format)
         {
             self.report_issue(error.issue());
+            self.retry_camera(device, cx);
+            cx.notify();
+            return;
         }
         cx.notify();
     }
