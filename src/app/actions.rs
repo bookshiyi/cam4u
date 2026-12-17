@@ -26,7 +26,16 @@ use rust_i18n::t;
 /// 避免多台 4K 相机同时截图时卡住 GPUI 主线程。
 pub(crate) struct SnapshotReport {
     pub(crate) saved: usize,
+    /// 成功写入的文件；最后一项用于通知里的“打开所在文件夹”。
+    pub(crate) saved_paths: Vec<PathBuf>,
     pub(crate) failed: Vec<Issue>,
+}
+
+impl SnapshotReport {
+    fn record_saved(&mut self, path: PathBuf) {
+        self.saved += 1;
+        self.saved_paths.push(path);
+    }
 }
 
 /// 已从 UI 线程移交给后台线程的截图任务。
@@ -35,7 +44,7 @@ pub(crate) struct SnapshotReport {
 /// `Arc` 即可读取，不需要在 UI 线程先复制整帧。
 struct SnapshotJob {
     camera: String,
-    index: u32,
+    path: PathBuf,
     image: Arc<RenderImage>,
 }
 
@@ -64,6 +73,7 @@ impl Cam4uApp {
                 let report = catch_unwind(AssertUnwindSafe(|| write_snapshots(jobs)))
                     .unwrap_or_else(|payload| SnapshotReport {
                         saved: 0,
+                        saved_paths: Vec::new(),
                         failed: vec![
                             Issue::error(
                                 t!("actions.snapshot_all_failed", failed = 1),
@@ -116,14 +126,14 @@ impl Cam4uApp {
         for report in reports {
             if report.failed.is_empty() {
                 let saved = report.saved;
+                let paths = report.saved_paths;
                 window.defer(cx, move |window, cx| {
                     if saved == 0 {
                         window.push_notification(Notification::info(t!("actions.no_frame")), cx);
                     } else {
                         log::info!("saved {saved} snapshots");
                         window.push_notification(
-                            Notification::success(t!("actions.saved_count", saved = saved))
-                                .title(t!("actions.snapshot_saved_title")),
+                            super::notices::snapshot_saved_notification(saved, paths),
                             cx,
                         );
                     }
@@ -170,6 +180,11 @@ impl Cam4uApp {
                         Err(error) => failures.push(error.issue()),
                     }
                 }
+            }
+
+            if started > 0 {
+                // 新一次录像从 0 开始累计，上一次停止留下的保存结果不再混入。
+                self.recording_saved.clear();
             }
 
             if !failures.is_empty() {
@@ -268,7 +283,7 @@ impl Cam4uApp {
 fn snapshot_job(tile: &CameraTile) -> Option<SnapshotJob> {
     Some(SnapshotJob {
         camera: tile.info.short_name().to_string(),
-        index: tile.info.index,
+        path: snapshot_path(tile.info.index),
         image: tile.image()?,
     })
 }
@@ -282,23 +297,26 @@ fn no_frame_issue(camera: &str) -> Issue {
 }
 
 fn write_snapshots(jobs: Vec<SnapshotJob>) -> SnapshotReport {
-    let mut saved = 0;
-    let mut failed = Vec::new();
+    let mut report = SnapshotReport {
+        saved: 0,
+        saved_paths: Vec::new(),
+        failed: Vec::new(),
+    };
 
     for job in jobs {
         match write_snapshot_job(job) {
-            Ok(_) => saved += 1,
-            Err(issue) => failed.push(issue),
+            Ok(path) => report.record_saved(path),
+            Err(issue) => report.failed.push(issue),
         }
     }
 
-    SnapshotReport { saved, failed }
+    report
 }
 
 fn write_snapshot_job(job: SnapshotJob) -> Result<PathBuf, Issue> {
     let SnapshotJob {
         camera,
-        index,
+        path,
         image,
     } = job;
     let size = image.size(0);
@@ -322,7 +340,6 @@ fn write_snapshot_job(job: SnapshotJob) -> Result<PathBuf, Issue> {
     let mut pixels = bytes.to_vec();
     drop(image);
 
-    let path = snapshot_path(index);
     write_snapshot_png(&camera, width, height, &mut pixels, &path)?;
     Ok(path)
 }
@@ -414,11 +431,88 @@ fn snapshot_issue(saved: usize, failed: Vec<Issue>) -> Issue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::{Frame as ImageFrame, RgbaImage};
+
+    fn test_snapshot_job(index: u32, path: PathBuf) -> SnapshotJob {
+        let pixels = vec![0, 0, 255, 255];
+        let image = RgbaImage::from_raw(1, 1, pixels).expect("1x1 image");
+        SnapshotJob {
+            camera: format!("camera-{index}"),
+            path,
+            image: Arc::new(RenderImage::new(vec![ImageFrame::new(image)])),
+        }
+    }
+
+    #[test]
+    fn write_snapshots_keeps_a_path_for_every_saved_camera() {
+        let directory = std::env::temp_dir().join(format!(
+            "cam4u-snapshot-report-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let first = directory.join("snapshot_1.png");
+        let second = directory.join("snapshot_2.png");
+
+        let report = write_snapshots(vec![
+            test_snapshot_job(1, first.clone()),
+            test_snapshot_job(2, second.clone()),
+        ]);
+
+        assert_eq!(report.saved, 2);
+        assert_eq!(report.saved_paths, vec![first.clone(), second.clone()]);
+        assert!(report.failed.is_empty());
+        assert!(first.is_file());
+        assert!(second.is_file());
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn write_snapshots_keeps_only_successful_paths_when_one_camera_fails() {
+        let directory = std::env::temp_dir().join(format!(
+            "cam4u-snapshot-mixed-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&directory).expect("create test directory");
+        let blocker = directory.join("not-a-directory");
+        std::fs::write(&blocker, b"file").expect("create blocking file");
+        let good = directory.join("snapshot_1.png");
+        let bad = blocker.join("snapshot_2.png");
+
+        let report = write_snapshots(vec![
+            test_snapshot_job(1, good.clone()),
+            test_snapshot_job(2, bad),
+        ]);
+
+        assert_eq!(report.saved, 1);
+        assert_eq!(report.saved_paths, vec![good.clone()]);
+        assert_eq!(report.failed.len(), 1);
+        assert!(good.is_file());
+        let _ = std::fs::remove_dir_all(directory);
+    }
 
     #[test]
     fn render_image_can_move_to_the_snapshot_writer() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<gpui_kit::RenderImage>();
+    }
+
+    #[test]
+    fn snapshot_report_keeps_each_successful_path() {
+        let mut report = SnapshotReport {
+            saved: 0,
+            saved_paths: Vec::new(),
+            failed: Vec::new(),
+        };
+
+        report.record_saved(PathBuf::from("/tmp/snapshot_0_1.png"));
+        report.record_saved(PathBuf::from("/tmp/snapshot_1_2.png"));
+
+        assert_eq!(report.saved, 2);
+        assert_eq!(
+            super::super::notices::reveal_target(&report.saved_paths),
+            Some(Path::new("/tmp/snapshot_1_2.png"))
+        );
     }
 
     #[test]

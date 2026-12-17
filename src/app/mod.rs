@@ -31,12 +31,14 @@ use gpui_kit::{Context, Entity};
 use self::actions::SnapshotReport;
 use self::camera_tile::CameraTile;
 use self::control_sliders::ControlSliders;
+use self::notices::RecordingSavedTotals;
 use self::registry::CameraRegistry;
 use crate::capture::{CameraSnapshot, CaptureSession, SessionReaper, list_cameras};
 use crate::domain::camera::{CameraId, CameraInfo, CameraStatus, StreamFormat};
 use crate::domain::control::{ControlId, ControlValue};
 use crate::domain::detection::{ScanFormat, ScanFormats};
 use crate::domain::error::{CaptureResult, Issue, Severity};
+use crate::domain::recording::RecordingSummary;
 use crate::platform::{MetricsHistory, MetricsPoint, app_metrics};
 use crate::ui::metrics::format_gpu;
 use crate::util::{env_flag, format_bytes};
@@ -93,6 +95,10 @@ pub struct Cam4uApp {
     pub(crate) pending_notices: VecDeque<Issue>,
     /// 后台截图线程完成后的汇总结果；渲染时统一转成通知。
     pub(crate) pending_snapshot_reports: VecDeque<SnapshotReport>,
+    /// 采集线程收尾完成的录像；渲染时转成带“打开文件夹”按钮的通知。
+    pub(crate) pending_recording_reports: VecDeque<RecordingSummary>,
+    /// 本次“停止录像”累计保存的数量/帧数/最后一个文件；跨渲染帧累计。
+    pub(crate) recording_saved: RecordingSavedTotals,
     /// 截图写入进行中；用于禁用入口，避免重复点击产生多个 writer。
     pub(crate) snapshot_in_flight: bool,
     /// 上一次设备枚举是否失败；只在状态变化时提示，避免每 2 秒重复弹出。
@@ -124,6 +130,8 @@ impl Cam4uApp {
             update: update::UpdateModel::default(),
             pending_notices: VecDeque::new(),
             pending_snapshot_reports: VecDeque::new(),
+            pending_recording_reports: VecDeque::new(),
+            recording_saved: RecordingSavedTotals::default(),
             snapshot_in_flight: false,
             enumeration_failed: false,
         };
@@ -285,6 +293,12 @@ impl Cam4uApp {
         // 采集线程已经记录过这些日志，这里只负责交给 UI。
         for issue in std::mem::take(&mut snapshot.issues) {
             self.show_issue(issue);
+        }
+        if !snapshot.recording_reports.is_empty() {
+            self.pending_recording_reports
+                .extend(std::mem::take(&mut snapshot.recording_reports));
+            // 磁贴可能刚好被移除；仍要触发一次渲染来展示已经保存的录像。
+            cx.notify();
         }
 
         let Some(index) = self.tile_index(id) else {

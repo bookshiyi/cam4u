@@ -15,7 +15,7 @@ use crate::domain::control::{ControlId, ControlValue};
 use crate::domain::detection::{Detection, ScanFormats};
 use crate::domain::error::{CaptureError, CaptureResult, Issue};
 use crate::domain::frame::Frame;
-use crate::domain::recording::RecordingState;
+use crate::domain::recording::{RecordingState, RecordingSummary};
 use crate::platform::CameraMetrics;
 use rust_i18n::t;
 
@@ -32,6 +32,8 @@ pub struct CameraSnapshot {
     pub capabilities: Option<Arc<CameraCapabilities>>,
     /// 采集线程产生的非致命错误；UI 消费一次后清空。
     pub issues: Vec<Issue>,
+    /// 最近收尾完成的录像；UI 消费一次后清空。
+    pub recording_reports: Vec<RecordingSummary>,
 }
 
 /// 只保留「最新一帧」的邮箱。
@@ -49,6 +51,7 @@ struct MailboxState {
     recording: RecordingState,
     capabilities: Option<Arc<CameraCapabilities>>,
     issues: VecDeque<Issue>,
+    recording_reports: VecDeque<RecordingSummary>,
 }
 
 impl CameraMailbox {
@@ -61,6 +64,7 @@ impl CameraMailbox {
                 recording: RecordingState::Idle,
                 capabilities: None,
                 issues: VecDeque::new(),
+                recording_reports: VecDeque::new(),
             }),
         }
     }
@@ -74,6 +78,7 @@ impl CameraMailbox {
             recording: state.recording.clone(),
             capabilities: state.capabilities.clone(),
             issues: state.issues.drain(..).collect(),
+            recording_reports: state.recording_reports.drain(..).collect(),
         }
     }
 
@@ -132,6 +137,18 @@ impl CameraMailbox {
             state.issues.push_back(issue);
         });
     }
+
+    fn store_recording_report(&self, summary: RecordingSummary, wake: &Sender<()>) {
+        // 录像收尾很少同时发生；保留少量结果，避免 UI 暂时停帧时丢掉成功通知。
+        const MAX_PENDING_REPORTS: usize = 8;
+        self.update(wake, |state| {
+            if state.recording_reports.len() >= MAX_PENDING_REPORTS {
+                log::warn!("dropping the oldest pending recording report; UI is not draining");
+                state.recording_reports.pop_front();
+            }
+            state.recording_reports.push_back(summary);
+        });
+    }
 }
 
 fn wake_ui(wake: &Sender<()>) {
@@ -171,6 +188,11 @@ impl FramePublisher {
     /// 报告一条需要 UI 展示的非致命错误。
     pub(super) fn report_issue(&self, issue: Issue) {
         self.mailbox.store_issue(issue, &self.wake);
+    }
+
+    /// 报告一次已成功收尾的录像，由 UI 展示带“打开文件夹”按钮的通知。
+    pub(super) fn report_recording_saved(&self, summary: RecordingSummary) {
+        self.mailbox.store_recording_report(summary, &self.wake);
     }
 }
 
@@ -410,6 +432,64 @@ mod tests {
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].summary, "录制失败");
         assert!(mailbox.take().issues.is_empty());
+    }
+
+    #[test]
+    fn recording_reports_are_delivered_once() {
+        let mailbox = CameraMailbox::new();
+        let (wake, rx) = async_channel::bounded(1);
+        let summary = crate::domain::recording::RecordingSummary {
+            path: std::path::PathBuf::from("/tmp/record_0.mkv"),
+            frames: 120,
+            dropped: 0,
+            duration: std::time::Duration::from_secs(4),
+            bytes: 1024,
+        };
+
+        mailbox.store_recording_report(summary.clone(), &wake);
+
+        assert!(rx.try_recv().is_ok());
+        assert_eq!(mailbox.take().recording_reports, vec![summary]);
+        assert!(mailbox.take().recording_reports.is_empty());
+    }
+
+    fn recording_summary(index: usize) -> crate::domain::recording::RecordingSummary {
+        crate::domain::recording::RecordingSummary {
+            path: std::path::PathBuf::from(format!("/tmp/record_{index}.mkv")),
+            frames: index as u64,
+            dropped: 0,
+            duration: std::time::Duration::from_secs(1),
+            bytes: 1024,
+        }
+    }
+
+    #[test]
+    fn multiple_recording_reports_are_all_delivered() {
+        let mailbox = CameraMailbox::new();
+        let (wake, _rx) = async_channel::bounded(1);
+
+        mailbox.store_recording_report(recording_summary(1), &wake);
+        mailbox.store_recording_report(recording_summary(2), &wake);
+
+        assert_eq!(
+            mailbox.take().recording_reports,
+            vec![recording_summary(1), recording_summary(2)]
+        );
+    }
+
+    #[test]
+    fn recording_report_overflow_drops_the_oldest() {
+        let mailbox = CameraMailbox::new();
+        let (wake, _rx) = async_channel::bounded(1);
+
+        for index in 0..10 {
+            mailbox.store_recording_report(recording_summary(index), &wake);
+        }
+
+        let reports = mailbox.take().recording_reports;
+        assert_eq!(reports.len(), 8);
+        assert_eq!(reports[0], recording_summary(2));
+        assert_eq!(reports[7], recording_summary(9));
     }
 
     #[test]

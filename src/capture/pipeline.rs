@@ -390,8 +390,8 @@ fn capture_loop(
         while let Ok(command) = recording_rx.try_recv() {
             match command {
                 CameraCommand::StartRecording(path) => {
-                    if let Some(mut previous) = recorder.take()
-                        && let Err(error) = previous.finalize()
+                    if let Some(previous) = recorder.take()
+                        && let Err(error) = finish_recording(previous, publisher, info)
                     {
                         report(
                             publisher,
@@ -434,20 +434,9 @@ fn capture_loop(
                     }
                 }
                 CameraCommand::StopRecording => {
-                    if let Some(mut active) = recorder.take() {
-                        match active.finalize() {
-                            Ok(summary) => {
-                                log::info!(
-                                    "camera {}: recording saved to {} ({} frames, {} dropped, {:.1}s, {})",
-                                    info.name,
-                                    summary.path.display(),
-                                    summary.frames,
-                                    summary.dropped,
-                                    summary.duration.as_secs_f32(),
-                                    format_bytes(summary.bytes)
-                                );
-                                publisher.set_recording(RecordingState::Idle);
-                            }
+                    if let Some(active) = recorder.take() {
+                        match finish_recording(active, publisher, info) {
+                            Ok(()) => publisher.set_recording(RecordingState::Idle),
                             Err(error) => {
                                 let issue = Issue::error(
                                     t!(
@@ -472,8 +461,8 @@ fn capture_loop(
                     }
                 }
                 CameraCommand::SetFormat(requested) => {
-                    if let Some(mut active) = recorder.take()
-                        && let Err(error) = active.finalize()
+                    if let Some(active) = recorder.take()
+                        && let Err(error) = finish_recording(active, publisher, info)
                     {
                         report(
                             publisher,
@@ -782,6 +771,37 @@ fn capture_loop(
             loop_started.elapsed(),
         );
     }
+}
+
+/// 收尾一段录像：成功时记录日志并把结果交给 UI，失败时由调用方按场景提示。
+fn finish_recording(
+    mut active: FfmpegRecorder,
+    publisher: &FramePublisher,
+    info: &CameraInfo,
+) -> std::io::Result<()> {
+    let summary = active.finalize()?;
+    if summary.frames == 0 {
+        // 快速开始/停止可能留下只有容器头的空文件；不留无用文件也不弹通知。
+        let _ = std::fs::remove_file(&summary.path);
+        log::info!(
+            "camera {}: discarded empty recording {}",
+            info.name,
+            summary.path.display()
+        );
+        return Ok(());
+    }
+    log::info!(
+        "camera {}: recording saved to {} ({} frames, {} dropped, {:.1}s, {})",
+        info.name,
+        summary.path.display(),
+        summary.frames,
+        summary.dropped,
+        summary.duration.as_secs_f32(),
+        format_bytes(summary.bytes)
+    );
+    // 成功收尾才报告；失败分支用 Issue 通知，避免同时弹两条。
+    publisher.report_recording_saved(summary);
+    Ok(())
 }
 
 #[cfg(test)]
