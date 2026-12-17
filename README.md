@@ -79,6 +79,7 @@ macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app
   - 面向多相机 demo 做高召回：默认开启更努力的检测、旋转、反色、多尺度和去噪；检测到候选但解码失败时，会依次换用全局直方图和固定阈值二值化器重试
   - 4K 相机最多降到 2560 长边分析，保留小条码细节；EAN/UPC 附加码也会尝试读取
   - 左侧栏相机列表下方的扫码设置面板可以逐个勾选码制，并提供全部 / 一维码 / 二维码 / 关闭快捷项；选择会实时同步到所有相机的分析线程，取消全部勾选时只停止识别与绿框绘制
+  - 扫码下拉框下方的「扫码日志」开关打开后，按「相机 + 码制 + 内容」去重（持续可见 2 秒窗口内只记一次），把识别结果以 JSON Lines 追加到系统数据目录的 `cam4u/scan-events.jsonl`；可用 `CAM4U_SCAN_LOG` 覆盖路径
 - UI 使用 [gpui-kit](https://github.com/longbridge/gpui-kit) 的 `Button` / `Tag` / `Empty` / `Checkbox` / `Popover` / `Slider` / `Switch` 组件
 - 界面文案跟随系统语言自动切换：中文系统用简体中文，其他语言回退英文；文案按语言/领域拆分在 `locales/<locale>/*.yml`，启动时用 `sys-locale` 检测一次，`gpui-kit` / `gpui-component` 自带的组件文案也会一起切换；驱动报告的相机控制项名称会映射到 `control.*`，macOS/Linux 的专有名称同样有中文文案；码制名称、`ffmpeg` / `PATH` / `Release` 等专有名词保持原样，不强行翻译
 
@@ -438,6 +439,7 @@ src/
 │   ├── format_select.rs    # 生成格式下拉选项 + 菜单（缓存由 CameraTile 持有）
 │   ├── control_sliders.rs  # 数字控制项滑动条实体与 capabilities 同步
 │   ├── camera_settings.rs  # 相机控制面板（滑动条 / Switch / 重置）
+│   ├── scan_log.rs         # 扫码日志：去重 + JSONL 追加
 │   ├── notices.rs          # 后台结果/错误 → GPUI Kit 通知（复用上游 toast）
 │   └── update.rs           # 更新状态、左下角入口、详情对话框
 ├── ui/                     # 可复用展示组件，不反向依赖 app

@@ -25,6 +25,11 @@ scan:
   only_qr: "仅二维码"
   only_barcodes: "仅一维码"
   items: "%{count} 项"
+  log_toggle: "扫码日志"
+  log_tooltip: "将识别到的条码/二维码保存到日志文件"
+  log_write_failed: "写入扫码日志失败"
+  log_write_failed_detail: "%{path}：%{error}"
+  log_write_failed_hint: "请检查目录是否可写，然后重新打开扫码日志开关。"
 
 settings:
   title: "相机设置"

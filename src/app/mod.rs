@@ -17,13 +17,14 @@ mod detection_label;
 mod format_select;
 mod notices;
 pub mod registry;
+mod scan_log;
 mod update;
 mod view;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_fps::FpsMonitor;
 use gpui_kit::{Context, Entity};
@@ -33,6 +34,7 @@ use self::camera_tile::CameraTile;
 use self::control_sliders::ControlSliders;
 use self::notices::RecordingSavedTotals;
 use self::registry::CameraRegistry;
+use self::scan_log::{ScanLog, scan_log_path};
 use crate::capture::{CameraSnapshot, CaptureSession, SessionReaper, list_cameras};
 use crate::domain::camera::{CameraId, CameraInfo, CameraStatus, StreamFormat};
 use crate::domain::control::{ControlId, ControlValue};
@@ -77,6 +79,12 @@ pub struct Cam4uApp {
     pub(crate) settings: Option<CameraId>,
     /// 全局扫码检测码制；新建的相机会沿用当前选择。
     pub(crate) scan_formats: ScanFormats,
+    /// 扫码日志开关；关闭时不写入任何日志。
+    pub(crate) scan_logging: bool,
+    /// 扫码日志：按相机 + 码制 + 内容去重后追加 JSONL。
+    scan_log: ScanLog,
+    /// 日志写入失败只提示一次，避免持续刷通知。
+    scan_log_error_reported: bool,
     /// UI 渲染帧计数；后台采样线程据此计算应用 FPS。
     pub(crate) frames: Arc<AtomicU64>,
     /// 整个应用的历史汇总曲线；最后一个点即当前值。
@@ -121,6 +129,9 @@ impl Cam4uApp {
             layout_animation: 0,
             settings: None,
             scan_formats: ScanFormats::default(),
+            scan_logging: false,
+            scan_log: ScanLog::new(scan_log_path()),
+            scan_log_error_reported: false,
             frames: Arc::new(AtomicU64::new(0)),
             summary_history: MetricsHistory::new(),
             fps_monitor: None,
@@ -304,6 +315,29 @@ impl Cam4uApp {
         let Some(index) = self.tile_index(id) else {
             return;
         };
+
+        // 扫码日志只观察最终保留下来的已解码结果；ROI 候选不记录。
+        // 去重发生在 ScanLog 内，同一目标持续可见时这里只有第一次会真正写盘。
+        if self.scan_logging {
+            let camera_name = self.cameras[index].info.short_name().to_string();
+            let now = Instant::now();
+            for detection in snapshot.detections.iter() {
+                if let Err(error) = self.scan_log.record(id, &camera_name, detection, now) {
+                    log::warn!("scan log write failed: {error}");
+                    if !self.scan_log_error_reported {
+                        self.scan_log_error_reported = true;
+                        let path = self.scan_log.path().display().to_string();
+                        self.report_issue(
+                            Issue::warning(
+                                t!("scan.log_write_failed"),
+                                t!("scan.log_write_failed_detail", path = path, error = error),
+                            )
+                            .with_hint(t!("scan.log_write_failed_hint")),
+                        );
+                    }
+                }
+            }
+        }
 
         let applied = self.cameras[index].apply(snapshot, cx);
         if let Some(issue) = applied.issue {
@@ -622,6 +656,22 @@ impl Cam4uApp {
             let issue = Issue::warning(t!("app.scan_sync_failed", count = failures.len()), detail)
                 .with_hint(t!("app.scan_sync_hint"));
             self.report_issue_at(issue, Severity::Warning);
+        }
+        cx.notify();
+    }
+
+    /// 开关扫码日志。
+    ///
+    /// 打开时清空去重状态，让当前画面里已经出现的码立即记录一条；
+    /// 关闭时不写入，但保留已经写入的文件内容。
+    pub(crate) fn set_scan_logging(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.scan_logging == enabled {
+            return;
+        }
+        self.scan_logging = enabled;
+        if enabled {
+            self.scan_log.reset();
+            log::info!("scan log enabled: {}", self.scan_log.path().display());
         }
         cx.notify();
     }
