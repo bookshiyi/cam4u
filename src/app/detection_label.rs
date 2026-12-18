@@ -11,6 +11,7 @@ use std::sync::{Arc, Once};
 use gpui_kit::{
     App, Bounds, Font, IndentAdjustment, LineFragment, PathBuilder, Pixels, Radians, ShapedLine,
     SharedString, TextAlign, TextRun, TransformationMatrix, Window, font as text_font, point, px,
+    quad,
 };
 
 use crate::domain::detection::NormalizedQuad;
@@ -23,6 +24,20 @@ struct LabelPlacement {
     /// 与条码长边（读取方向）一致的角度，弧度。
     angle: f32,
 }
+
+/// 标签内边距。
+const LABEL_PADDING: f32 = 4.0;
+/// 复制按钮的图标边长及其与文字之间的间距。
+const COPY_ICON_SIZE: f32 = 12.0;
+const COPY_ICON_GAP: f32 = 4.0;
+/// 标签除文字列之外的固定宽度：左右内边距 + 复制图标 + 图标间距。
+const LABEL_CHROME_WIDTH: f32 = LABEL_PADDING * 2.0 + COPY_ICON_GAP + COPY_ICON_SIZE;
+/// 悬停提示（tooltip）的字号、内边距和与标签的间距。
+const HINT_FONT_SIZE: f32 = 11.0;
+const HINT_PADDING_X: f32 = 8.0;
+const HINT_PADDING_Y: f32 = 4.0;
+const HINT_GAP: f32 = 6.0;
+const HINT_MARGIN: f32 = 8.0;
 
 const MAX_LABEL_LINES: usize = 6;
 /// 避免不同条码文本/画面宽度的组合无限增长。
@@ -50,6 +65,24 @@ struct LabelStyle {
     font: Font,
     font_size: Pixels,
     text_color: gpui_kit::Hsla,
+}
+
+/// 预先排好版、等待绘制的识别标签。
+///
+/// 排版和命中区域在 prepaint 阶段完成，绘制在 paint 阶段完成；整个标签的
+/// 点击命中框因此在 prepaint 中注册时就能拿到最终的画面坐标。
+pub(super) struct LabelRender {
+    layout: Arc<LabelLayout>,
+    placement: LabelPlacement,
+    label_width: Pixels,
+    label_height: Pixels,
+    text_color: gpui_kit::Hsla,
+    /// 旋转后标签矩形的轴对齐包围盒，用于注册鼠标命中。
+    pub(super) hit_bounds: Bounds<Pixels>,
+    /// 旋转后标签的四角（窗口坐标），用于把命中范围收紧到标签本身。
+    pub(super) corners: [(f32, f32); 4],
+    /// 点击复制时写入剪贴板的原文（保留换行）。
+    pub(super) payload: String,
 }
 
 thread_local! {
@@ -169,11 +202,11 @@ fn build_label_layout(
     }
 }
 
-/// 在条码绿框的长边上方或下方绘制识别内容。
+/// 计算识别标签的排版、放置位置和复制按钮命中区域。
 ///
 /// 文字和底色框都沿条码长边旋转；优先放在框外上方，上方放不下时放下方。
-/// 文字在底色框内水平、垂直居中，底色框严格等于「文字尺寸 + 内边距」。
-pub(super) fn paint(
+/// 底色框等于「文字尺寸 + 复制图标 + 内边距」；复制图标固定在文字右侧。
+pub(super) fn layout_label(
     window: &mut Window,
     cx: &mut App,
     detection: Bounds<Pixels>,
@@ -181,8 +214,8 @@ pub(super) fn paint(
     frame: Bounds<Pixels>,
     other_quads: &[[(f32, f32); 4]],
     payload: &str,
-) {
-    let padding = px(4.0);
+) -> Option<LabelRender> {
+    let padding = px(LABEL_PADDING);
     let gap = px(4.0);
     let style = LabelStyle {
         font: text_font(".SystemUIFont"),
@@ -209,19 +242,19 @@ pub(super) fn paint(
     } else {
         f32::INFINITY
     };
-    let max_content_width = available_width
-        .min(available_height)
+    let max_content_width = (available_width.min(available_height) - LABEL_CHROME_WIDTH)
         .max(style.font_size.as_f32() * 2.0);
     let wrap_width = px(max_content_width);
     let sanitized = payload.replace(['\n', '\r'], " ");
     if sanitized.trim().is_empty() {
-        return;
+        return None;
     }
 
     let scale = (window.scale_factor() * 100.0).round() as u32;
     let layout = label_layout(window, cx, &sanitized, wrap_width, &style, scale);
     let line_height = layout.line_height;
-    let label_width = layout.text_width + padding * 2.0;
+    // 复制图标占用文字右侧的固定宽度，避免长文本把它挤出底色框。
+    let label_width = label_outer_width(layout.text_width);
     let label_height = line_height * layout.lines.len() as f32 + padding * 2.0;
 
     let Some(placement) = (match quad {
@@ -238,26 +271,57 @@ pub(super) fn paint(
         ),
     }) else {
         // 两侧都会压住检测框时宁可不画文字，也不遮挡框线。
-        return;
+        return None;
     };
 
-    paint_background(window, placement, label_width, label_height);
+    let corners = rotated_corners(
+        (placement.center.x.as_f32(), placement.center.y.as_f32()),
+        label_width.as_f32(),
+        label_height.as_f32(),
+        placement.angle,
+    );
+
+    Some(LabelRender {
+        layout,
+        placement,
+        label_width,
+        label_height,
+        text_color: style.text_color,
+        hit_bounds: bounds_of_corners(&corners),
+        corners,
+        payload: payload.to_string(),
+    })
+}
+
+/// 绘制已经排好版的识别标签：底色、文字和复制图标。
+pub(super) fn paint_label(window: &mut Window, cx: &mut App, render: &LabelRender) {
+    paint_background(
+        window,
+        render.placement,
+        render.label_width,
+        render.label_height,
+    );
 
     let top_left = point(
-        placement.center.x - label_width / 2.0,
-        placement.center.y - label_height / 2.0,
+        render.placement.center.x - render.label_width / 2.0,
+        render.placement.center.y - render.label_height / 2.0,
     );
-    let transformation = rotation_about(placement.center, placement.angle, window.scale_factor());
-    for (index, line) in layout.lines.iter().enumerate() {
+    let transformation = rotation_about(
+        render.placement.center,
+        render.placement.angle,
+        window.scale_factor(),
+    );
+    let line_height = render.layout.line_height;
+    for (index, line) in render.layout.lines.iter().enumerate() {
         let origin = point(
-            top_left.x,
-            top_left.y + padding + line_height * index as f32,
+            top_left.x + px(LABEL_PADDING),
+            top_left.y + px(LABEL_PADDING) + line_height * index as f32,
         );
         if let Err(error) = line.paint_transformed(
             origin,
             line_height,
             TextAlign::Center,
-            Some(label_width),
+            Some(render.layout.text_width),
             transformation,
             window,
             cx,
@@ -268,6 +332,207 @@ pub(super) fn paint(
             });
             break;
         }
+    }
+
+    let icon_center = copy_icon_center(
+        render.placement.center,
+        top_left,
+        render.layout.text_width,
+        render.label_height,
+        render.placement.angle,
+    );
+    paint_copy_icon(
+        window,
+        icon_center,
+        render.placement.angle,
+        render.text_color,
+    );
+}
+
+/// 标签外框宽度：文字列 + 固定 chrome（内边距、图标与间距）。
+fn label_outer_width(text_width: Pixels) -> Pixels {
+    text_width + px(LABEL_CHROME_WIDTH)
+}
+
+/// 复制图标中心：文字右侧 `COPY_ICON_GAP` 处、垂直居中于整个标签，
+/// 再随标签绕中心旋转。
+fn copy_icon_center(
+    label_center: gpui_kit::Point<Pixels>,
+    top_left: gpui_kit::Point<Pixels>,
+    text_width: Pixels,
+    label_height: Pixels,
+    angle: f32,
+) -> gpui_kit::Point<Pixels> {
+    let unrotated = point(
+        top_left.x + px(LABEL_PADDING) + text_width + px(COPY_ICON_GAP) + px(COPY_ICON_SIZE / 2.0),
+        top_left.y + label_height / 2.0,
+    );
+    rotate_point(
+        label_center,
+        angle,
+        (unrotated.x - label_center.x).as_f32(),
+        (unrotated.y - label_center.y).as_f32(),
+    )
+}
+
+/// 画一个线框「复制」图标：前后两页纸，随标签一起旋转。
+fn paint_copy_icon(
+    window: &mut Window,
+    center: gpui_kit::Point<Pixels>,
+    angle: f32,
+    color: gpui_kit::Hsla,
+) {
+    let half = COPY_ICON_SIZE / 2.0;
+    let inset = (COPY_ICON_SIZE * 0.22).max(1.5);
+    // 后页（右上）与前页（左下）错开，和常见复制图标一致。
+    let back = [
+        (-half + inset, -half),
+        (half, -half),
+        (half, half - inset),
+        (-half + inset, half - inset),
+    ];
+    let front = [
+        (-half, -half + inset),
+        (half - inset, -half + inset),
+        (half - inset, half),
+        (-half, half),
+    ];
+
+    for corners in [back, front] {
+        let points = corners.map(|(x, y)| rotate_point(center, angle, x, y));
+        let mut path = PathBuilder::stroke(px(1.2));
+        path.add_polygon(&points, true);
+        if let Ok(path) = path.build() {
+            window.paint_path(path, color);
+        }
+    }
+}
+
+/// 把以 `center` 为原点的局部坐标按 `angle` 旋转后换算回窗口坐标。
+fn rotate_point(
+    center: gpui_kit::Point<Pixels>,
+    angle: f32,
+    x: f32,
+    y: f32,
+) -> gpui_kit::Point<Pixels> {
+    let (sin, cos) = angle.sin_cos();
+    point(
+        center.x + px(x * cos - y * sin),
+        center.y + px(x * sin + y * cos),
+    )
+}
+
+/// 四角的轴对齐包围盒。
+fn bounds_of_corners(corners: &[(f32, f32); 4]) -> Bounds<Pixels> {
+    let (left, top, right, bottom) = corners.iter().fold(
+        (
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ),
+        |(left, top, right, bottom), (x, y)| {
+            (left.min(*x), top.min(*y), right.max(*x), bottom.max(*y))
+        },
+    );
+    Bounds {
+        origin: point(px(left), px(top)),
+        size: gpui_kit::size(px(right - left), px(bottom - top)),
+    }
+}
+
+/// 点是否落在凸四边形内（含边界）。标签是旋转后的矩形，包围盒四角并不都属于标签。
+pub(super) fn quad_contains(corners: &[(f32, f32); 4], x: f32, y: f32) -> bool {
+    crate::domain::detection::convex_quad_contains(corners, x, y)
+}
+
+/// 在标签外绘制悬停提示：优先放到标签下方，空间不足时放到上方。
+///
+/// 标签绘制在 canvas 里，无法挂载 gpui-component 的 tooltip 元素；这里沿用
+/// 标签自身的绘制方式画一个轻量气泡，它不注册命中框，因此不会挡住点击。
+pub(super) fn paint_copy_hint(
+    window: &mut Window,
+    cx: &mut App,
+    label: &LabelRender,
+    frame: Bounds<Pixels>,
+    hint: &str,
+) {
+    let style = LabelStyle {
+        font: text_font(".SystemUIFont"),
+        font_size: px(HINT_FONT_SIZE),
+        text_color: theme::text().into(),
+    };
+    let scale = (window.scale_factor() * 100.0).round() as u32;
+    let wrap_width =
+        px((frame.size.width.as_f32() - 2.0 * (HINT_PADDING_X + HINT_MARGIN)).max(1.0));
+    let layout = label_layout(window, cx, hint, wrap_width, &style, scale);
+    if layout.lines.is_empty() {
+        return;
+    }
+
+    let hint_width = layout.text_width + px(HINT_PADDING_X * 2.0);
+    let hint_height = layout.line_height * layout.lines.len() as f32 + px(HINT_PADDING_Y * 2.0);
+    let bounds = hint_bounds(label.hit_bounds, hint_width, hint_height, frame);
+
+    window.paint_quad(quad(
+        bounds,
+        px(4.0),
+        gpui_kit::rgba(0x0b0f14f2),
+        px(1.0),
+        theme::border(),
+        Default::default(),
+    ));
+
+    for (index, line) in layout.lines.iter().enumerate() {
+        let origin = point(
+            bounds.origin.x + px(HINT_PADDING_X),
+            bounds.origin.y + px(HINT_PADDING_Y) + layout.line_height * index as f32,
+        );
+        if let Err(error) = line.paint(
+            origin,
+            layout.line_height,
+            TextAlign::Left,
+            Some(layout.text_width),
+            window,
+            cx,
+        ) {
+            static HINT_PAINT_ERROR: Once = Once::new();
+            HINT_PAINT_ERROR.call_once(|| {
+                log::warn!("failed to paint copy hint: {error:#}");
+            });
+            break;
+        }
+    }
+}
+
+/// 悬停提示矩形：水平居中对齐标签，竖直方向优先放在标签下方，并夹在画面内。
+fn hint_bounds(
+    label: Bounds<Pixels>,
+    width: Pixels,
+    height: Pixels,
+    frame: Bounds<Pixels>,
+) -> Bounds<Pixels> {
+    let frame_left = frame.origin.x.as_f32() + HINT_MARGIN;
+    let frame_right = frame.origin.x.as_f32() + frame.size.width.as_f32() - HINT_MARGIN;
+    let frame_top = frame.origin.y.as_f32() + HINT_MARGIN;
+    let frame_bottom = frame.origin.y.as_f32() + frame.size.height.as_f32() - HINT_MARGIN;
+
+    let max_left = (frame_right - width.as_f32()).max(frame_left);
+    let centered = label.origin.x.as_f32() + label.size.width.as_f32() / 2.0 - width.as_f32() / 2.0;
+    let left = centered.clamp(frame_left, max_left);
+
+    let below = label.origin.y.as_f32() + label.size.height.as_f32() + HINT_GAP;
+    let desired_top = if below + height.as_f32() <= frame_bottom {
+        below
+    } else {
+        label.origin.y.as_f32() - HINT_GAP - height.as_f32()
+    };
+    let max_top = (frame_bottom - height.as_f32()).max(frame_top);
+    let top = desired_top.clamp(frame_top, max_top);
+
+    Bounds {
+        origin: point(px(left), px(top)),
+        size: gpui_kit::size(width, height),
     }
 }
 
@@ -504,19 +769,15 @@ fn fits_frame(
 }
 
 fn rotated_aabb(center: (f32, f32), width: f32, height: f32, angle: f32) -> (f32, f32, f32, f32) {
-    rotated_corners(center, width, height, angle)
-        .into_iter()
-        .fold(
-            (
-                f32::INFINITY,
-                f32::INFINITY,
-                f32::NEG_INFINITY,
-                f32::NEG_INFINITY,
-            ),
-            |(left, top, right, bottom), (x, y)| {
-                (left.min(x), top.min(y), right.max(x), bottom.max(y))
-            },
-        )
+    let bounds = bounds_of_corners(&rotated_corners(center, width, height, angle));
+    let left = bounds.origin.x.as_f32();
+    let top = bounds.origin.y.as_f32();
+    (
+        left,
+        top,
+        left + bounds.size.width.as_f32(),
+        top + bounds.size.height.as_f32(),
+    )
 }
 
 fn rotated_corners(center: (f32, f32), width: f32, height: f32, angle: f32) -> [(f32, f32); 4] {
@@ -534,6 +795,8 @@ fn rotated_corners(center: (f32, f32), width: f32, height: f32, angle: f32) -> [
 
 #[cfg(test)]
 mod tests {
+    use std::f32::consts::FRAC_PI_4;
+
     use gpui_kit::{Bounds, point, px, size};
 
     use super::*;
@@ -708,5 +971,129 @@ mod tests {
         assert!((upright_angle(3.0) - (3.0 - PI)).abs() < 1e-6);
         assert!((upright_angle(-3.0) - (-3.0 + PI)).abs() < 1e-6);
         assert!((upright_angle(0.3) - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn copy_icon_sits_after_the_text_inside_the_label() {
+        let center = point(px(160.0), px(61.0));
+        let top_left = point(px(100.0), px(50.0));
+        let text_width = px(80.0);
+        let icon = copy_icon_center(center, top_left, text_width, px(22.0), 0.0);
+
+        let icon_left = icon.x.as_f32() - COPY_ICON_SIZE / 2.0;
+        let expected_left = 100.0 + LABEL_PADDING + 80.0 + COPY_ICON_GAP;
+        assert!((icon_left - expected_left).abs() < 1e-3);
+        // 垂直居中于标签。
+        assert!((icon.y.as_f32() - 61.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn copy_icon_rotates_around_the_label_center() {
+        let center = point(px(160.0), px(61.0));
+        let top_left = point(px(100.0), px(50.0));
+        let icon = copy_icon_center(center, top_left, px(80.0), px(22.0), FRAC_PI_2);
+
+        // 标签中心到图标中心原本“向右”偏 34px，旋转 90° 后变成“向下”。
+        assert!((icon.x.as_f32() - 160.0).abs() < 1e-3);
+        assert!((icon.y.as_f32() - 95.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn bounds_of_rotated_corners_centers_on_the_label() {
+        let corners = rotated_corners((100.0, 100.0), 80.0, 20.0, FRAC_PI_4);
+        let bounds = bounds_of_corners(&corners);
+
+        // 45° 旋转后的包围盒边长是 (80 + 20) / √2。
+        let extent = (80.0 + 20.0) / std::f32::consts::SQRT_2;
+        assert!((bounds.size.width.as_f32() - extent).abs() < 1e-2);
+        assert!((bounds.size.height.as_f32() - extent).abs() < 1e-2);
+        assert!((bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0 - 100.0).abs() < 1e-2);
+        assert!(
+            (bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0 - 100.0).abs() < 1e-2
+        );
+    }
+
+    #[test]
+    fn quad_contains_ignores_the_aabb_corners_of_a_rotated_label() {
+        let corners = rotated_corners((100.0, 100.0), 80.0, 20.0, FRAC_PI_4);
+
+        assert!(quad_contains(&corners, 100.0, 100.0));
+        // 沿读取方向的点仍在标签内。
+        let along = 40.0 * FRAC_PI_4.cos();
+        assert!(quad_contains(&corners, 100.0 + along, 100.0 + along));
+
+        // 包围盒左上角不属于旋转后的细长矩形。
+        let bounds = bounds_of_corners(&corners);
+        let x = bounds.origin.x.as_f32() + 1.0;
+        let y = bounds.origin.y.as_f32() + 1.0;
+        assert!(!quad_contains(&corners, x, y));
+    }
+
+    #[test]
+    fn copy_hint_prefers_below_then_flips_above() {
+        let frame = bounds(0.0, 0.0, 640.0, 480.0);
+        let label = bounds(200.0, 100.0, 100.0, 22.0);
+        let hint = hint_bounds(label, px(120.0), px(22.0), frame);
+
+        // 下方：y = 100 + 22 + 6，水平居中：x = 250 - 60。
+        assert!((hint.origin.y.as_f32() - 128.0).abs() < 1e-3);
+        assert!((hint.origin.x.as_f32() - 190.0).abs() < 1e-3);
+
+        let near_bottom = bounds(200.0, 440.0, 100.0, 22.0);
+        let hint = hint_bounds(near_bottom, px(120.0), px(22.0), frame);
+        // 上方：y = 440 - 6 - 22。
+        assert!((hint.origin.y.as_f32() - 412.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn copy_hint_stays_inside_the_frame_horizontally() {
+        let frame = bounds(0.0, 0.0, 640.0, 480.0);
+        let left = hint_bounds(bounds(4.0, 100.0, 40.0, 22.0), px(120.0), px(22.0), frame);
+        assert!((left.origin.x.as_f32() - HINT_MARGIN).abs() < 1e-3);
+
+        let right = hint_bounds(bounds(600.0, 100.0, 36.0, 22.0), px(120.0), px(22.0), frame);
+        assert!(
+            (right.origin.x.as_f32() + right.size.width.as_f32() - (640.0 - HINT_MARGIN)).abs()
+                < 1e-3
+        );
+    }
+
+    #[test]
+    fn copy_hint_is_pushed_inside_when_the_label_is_above_the_frame() {
+        let frame = bounds(0.0, 0.0, 640.0, 480.0);
+        let hint = hint_bounds(
+            bounds(200.0, -30.0, 100.0, 22.0),
+            px(120.0),
+            px(22.0),
+            frame,
+        );
+
+        assert!((hint.origin.y.as_f32() - HINT_MARGIN).abs() < 1e-3);
+    }
+
+    #[test]
+    fn copy_hint_flips_above_when_the_label_is_below_frame_space() {
+        let frame = bounds(0.0, 0.0, 640.0, 480.0);
+        let hint = hint_bounds(
+            bounds(200.0, 470.0, 100.0, 22.0),
+            px(120.0),
+            px(22.0),
+            frame,
+        );
+
+        assert!((hint.origin.y.as_f32() - (470.0 - HINT_GAP - 22.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn copy_hint_keeps_the_left_margin_on_tiny_frames() {
+        let frame = bounds(0.0, 0.0, 60.0, 60.0);
+        let hint = hint_bounds(bounds(10.0, 20.0, 20.0, 10.0), px(120.0), px(22.0), frame);
+
+        assert!((hint.origin.x.as_f32() - HINT_MARGIN).abs() < 1e-3);
+    }
+
+    #[test]
+    fn label_outer_width_reserves_the_copy_icon() {
+        assert!((label_outer_width(px(80.0)).as_f32() - (80.0 + LABEL_CHROME_WIDTH)).abs() < 1e-3);
     }
 }

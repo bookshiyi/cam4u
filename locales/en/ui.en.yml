@@ -52,6 +52,8 @@ tile:
   waiting_frame: "Waiting for a frame"
   retry: "Retry"
   retry_tooltip: "Reconnect the camera"
+  copied: "Scan result copied"
+  copy_hint: "Click to copy scan result"
 
 metrics:
   app_resources: "App resources"

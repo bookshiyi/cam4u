@@ -2,6 +2,8 @@
 //!
 //! 画面和检测框的绘制在 [`super::camera_overlay`]。
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -64,6 +66,9 @@ pub struct CameraTile {
     sample: MetricsPoint,
     /// 无效帧只提示一次，避免逐帧错误刷爆通知面板。
     invalid_frame_reported: bool,
+    /// 识别标签复制会消费本次点击；磁贴据此跳过聚焦切换。
+    /// 必须跨帧保留：渲染每帧都会重新注册鼠标监听和 click 回调。
+    copy_clicked: Rc<Cell<bool>>,
 }
 
 /// 一次快照应用后需要应用层处理的结果。
@@ -93,6 +98,7 @@ impl CameraTile {
             history: MetricsHistory::new(),
             sample: MetricsPoint::default(),
             invalid_frame_reported: false,
+            copy_clicked: Rc::new(Cell::new(false)),
         }
     }
 
@@ -364,6 +370,10 @@ impl CameraTile {
         // 出流后即可点击聚焦；首帧到达前只是额外显示等待遮罩。
         let status_live = self.status.is_live();
         let show_overlay = !self.has_image() || self.status.is_error();
+        let labels_interactive = labels_interactive(&self.status, self.has_image());
+        // 标签复制会写剪贴板并消费这次点击，磁贴不再进入/退出主画面。
+        let copy_clicked = Rc::clone(&self.copy_clicked);
+        let click_consumed = Rc::clone(&self.copy_clicked);
         let device = self.info.id.clone();
 
         div()
@@ -385,16 +395,18 @@ impl CameraTile {
                     .min_h_0()
                     .bg(gpui_kit::black())
                     .when(status_live, |element| {
-                        element.cursor_pointer().on_click(cx.listener(
-                            move |app, event: &ClickEvent, _, cx| {
-                                app.handle_camera_click(&device, event.click_count(), cx);
-                            },
-                        ))
+                        element.on_click(cx.listener(move |app, event: &ClickEvent, _, cx| {
+                            // 识别标签上的点击已经用于复制，不再切换主画面。
+                            if click_consumed.replace(false) {
+                                return;
+                            }
+                            app.handle_camera_click(&device, event.click_count(), cx);
+                        }))
                     })
                     .child(if thumbnail {
-                        self.render_thumbnail_surface()
+                        self.render_thumbnail_surface(labels_interactive, Rc::clone(&copy_clicked))
                     } else {
-                        self.render_surface()
+                        self.render_surface(labels_interactive, Rc::clone(&copy_clicked))
                     })
                     .child(self.render_badges())
                     .when(show_overlay, |element| {
@@ -403,6 +415,7 @@ impl CameraTile {
                     .when_some(name_overlay, |element, name| {
                         element.child(
                             div()
+                                .occlude()
                                 .absolute()
                                 .left_2()
                                 .bottom_2()
@@ -436,14 +449,33 @@ impl CameraTile {
         )
     }
 
-    fn render_surface(&self) -> AnyElement {
-        super::camera_overlay::render_surface(self.image.clone(), self.detections.clone())
+    /// `interactive` 为 false（错误遮罩/等待遮罩覆盖画面）时不注册标签命中框，
+    /// 避免复制逻辑抢走 Retry 按钮之类的点击。
+    fn render_surface(&self, interactive: bool, copy_clicked: Rc<Cell<bool>>) -> AnyElement {
+        super::camera_overlay::render_surface(
+            self.image.clone(),
+            self.detections.clone(),
+            interactive,
+            copy_clicked,
+        )
     }
 
     /// 次要画面优先使用缩小图；首帧缩略图还没生成时回退到完整画面。
-    fn render_thumbnail_surface(&self) -> AnyElement {
+    ///
+    /// 缩略图上的识别标签同样支持点击复制：点击标签优先复制，点击缩略图
+    /// 其他区域仍然切换主画面。
+    fn render_thumbnail_surface(
+        &self,
+        interactive: bool,
+        copy_clicked: Rc<Cell<bool>>,
+    ) -> AnyElement {
         let image = self.thumbnail.clone().or_else(|| self.image.clone());
-        super::camera_overlay::render_surface(image, self.detections.clone())
+        super::camera_overlay::render_surface(
+            image,
+            self.detections.clone(),
+            interactive,
+            copy_clicked,
+        )
     }
 
     fn render_badges(&self) -> AnyElement {
@@ -481,6 +513,7 @@ impl CameraTile {
         };
 
         div()
+            .occlude()
             .absolute()
             .top_2()
             .left_2()
@@ -672,6 +705,14 @@ impl CameraTile {
     }
 }
 
+/// 只有正在出流且有画面时，识别标签才可悬停/点击复制。
+///
+/// 错误遮罩或重连期间即使还留着上一帧，也隐藏标签，避免复制过期结果，
+/// 同时避免标签命中框抢走 Retry 等按钮的点击。
+fn labels_interactive(status: &CameraStatus, has_image: bool) -> bool {
+    status.is_live() && has_image
+}
+
 /// 一次缩略图刷新决策。
 enum ThumbnailRefresh {
     /// 本次不刷新。
@@ -781,6 +822,18 @@ mod tests {
         assert!(matches!(
             thumbnail_refresh(&pixels, 960, 540, false),
             ThumbnailRefresh::Skip
+        ));
+    }
+
+    #[test]
+    fn labels_need_a_live_stream_and_an_image() {
+        assert!(!labels_interactive(&CameraStatus::Connecting, false));
+        assert!(!labels_interactive(&CameraStatus::Connecting, true));
+        assert!(!labels_interactive(&CameraStatus::Streaming, false));
+        assert!(labels_interactive(&CameraStatus::Streaming, true));
+        assert!(!labels_interactive(
+            &CameraStatus::Error(Issue::error("camera failed", "detail")),
+            true
         ));
     }
 }

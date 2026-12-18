@@ -52,6 +52,8 @@ tile:
   waiting_frame: "正在等待画面"
   retry: "重试"
   retry_tooltip: "重试连接相机"
+  copied: "已复制识别结果"
+  copy_hint: "点击复制识别结果"
 
 metrics:
   app_resources: "应用资源"
