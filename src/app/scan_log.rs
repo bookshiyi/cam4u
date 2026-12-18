@@ -243,7 +243,14 @@ fn open_append(path: &Path) -> io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    options.open(path)
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        // `mode` 只对新建文件生效；旧版本创建的文件也要收紧权限。
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -522,6 +529,30 @@ mod tests {
             .expect("after close")
         );
         assert_eq!(lines(log.path()).len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_log_with_loose_permissions_is_tightened() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("scan-events.jsonl");
+        fs::write(&path, "").expect("seed file");
+        fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("loosen");
+
+        let mut log = ScanLog::new(path.clone());
+        log.record_at(
+            &camera(),
+            "Camera 0",
+            &detection(ScanFormat::Ean13, "tighten"),
+            Instant::now(),
+            stamp(),
+        )
+        .expect("write");
+
+        let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[cfg(unix)]

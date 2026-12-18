@@ -3,7 +3,7 @@ name: Publish MS Store
 # 环节：publish-msstore。把 package 环节产出的 msixbundle 提交到 Microsoft Store。
 #
 # 工具链全部是上游官方的：
-#   - microsoft/microsoft-store-apppublisher@v1.1 安装 Microsoft Store Developer CLI
+#   - microsoft/microsoft-store-apppublisher@v1.4 安装 Microsoft Store Developer CLI
 #   - msstore reconfigure / msstore publish 负责实际提交
 # Microsoft Store 会对提交的 MSIX 重新签名，所以不需要购买代码签名证书。
 #
