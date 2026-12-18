@@ -249,8 +249,7 @@ pub(super) fn run(
         }
     }
 
-    // 放在状态收敛之后：收尾失败时保留 `RecordingState::Error`，不被上面的
-    // `Idle` 覆盖。
+    // 统一收尾：成功置 Idle，失败置 Error；此时相机状态已经确定。
     finish_leftover_recording(runtime.recorder.take(), &publisher, &info);
 }
 
