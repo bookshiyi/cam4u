@@ -252,6 +252,10 @@ fn scan(
                     corners.3.y,
                 );
             }
+            let format = payload
+                .as_ref()
+                .and_then(|_| to_scan_format(barcode.format()));
+
             let kind = if payload.is_some() {
                 if is_qr {
                     DetectionKind::QrCode
@@ -266,6 +270,7 @@ fn scan(
                 rect: quad.bounding_rect(),
                 quad: Some(quad),
                 kind,
+                format,
                 payload,
             })
         })
@@ -299,6 +304,30 @@ fn to_zxing(format: ScanFormat) -> BarcodeFormat {
     }
 }
 
+/// 把上游识别出的码制映射回应用内的 [`ScanFormat`]。
+///
+/// zxing 可能返回同一族的变体（例如 Micro QR、QR Model 1），日志里统一按
+/// 用户可选择的码制归类；未识别的格式返回 `None`。
+fn to_scan_format(format: BarcodeFormat) -> Option<ScanFormat> {
+    match format {
+        BarcodeFormat::Code128 => Some(ScanFormat::Code128),
+        BarcodeFormat::Code39 => Some(ScanFormat::Code39),
+        BarcodeFormat::Code93 => Some(ScanFormat::Code93),
+        BarcodeFormat::EAN13 => Some(ScanFormat::Ean13),
+        BarcodeFormat::UPCA => Some(ScanFormat::UpcA),
+        BarcodeFormat::EAN8 => Some(ScanFormat::Ean8),
+        BarcodeFormat::UPCE => Some(ScanFormat::UpcE),
+        BarcodeFormat::ITF => Some(ScanFormat::Itf),
+        BarcodeFormat::Codabar => Some(ScanFormat::Codabar),
+        BarcodeFormat::QRCode
+        | BarcodeFormat::QRCodeModel1
+        | BarcodeFormat::QRCodeModel2
+        | BarcodeFormat::MicroQRCode
+        | BarcodeFormat::RMQRCode => Some(ScanFormat::QrCode),
+        _ => None,
+    }
+}
+
 fn is_qr(format: BarcodeFormat) -> bool {
     matches!(
         format,
@@ -326,6 +355,32 @@ mod tests {
         assert!(is_qr(BarcodeFormat::QRCode));
         assert!(is_qr(BarcodeFormat::MicroQRCode));
         assert!(!is_qr(BarcodeFormat::Code128));
+    }
+
+    #[test]
+    fn upstream_formats_map_back_to_scan_formats() {
+        assert_eq!(
+            to_scan_format(BarcodeFormat::EAN13),
+            Some(ScanFormat::Ean13)
+        );
+        assert_eq!(to_scan_format(BarcodeFormat::UPCA), Some(ScanFormat::UpcA));
+        assert_eq!(
+            to_scan_format(BarcodeFormat::Code128),
+            Some(ScanFormat::Code128)
+        );
+        assert_eq!(
+            to_scan_format(BarcodeFormat::MicroQRCode),
+            Some(ScanFormat::QrCode)
+        );
+        assert_eq!(
+            to_scan_format(BarcodeFormat::QRCodeModel1),
+            Some(ScanFormat::QrCode)
+        );
+        assert_eq!(
+            to_scan_format(BarcodeFormat::RMQRCode),
+            Some(ScanFormat::QrCode)
+        );
+        assert_eq!(to_scan_format(BarcodeFormat::DataMatrix), None);
     }
 
     #[test]
@@ -363,6 +418,7 @@ mod tests {
             } else {
                 DetectionKind::Roi
             },
+            format: payload.is_some().then_some(ScanFormat::Code128),
             payload: payload.map(str::to_string),
         }
     }

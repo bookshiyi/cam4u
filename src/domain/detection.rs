@@ -226,7 +226,7 @@ pub(crate) fn normalize(vector: (f32, f32)) -> Option<(f32, f32)> {
 }
 
 /// 一个可以单独开关的码制。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum ScanFormat {
     Code128 = 0,
@@ -385,7 +385,7 @@ impl ScanFormats {
 }
 
 /// 检测结果的类型。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DetectionKind {
     /// 检测到候选区域，但内容未识别。
     Roi,
@@ -411,6 +411,8 @@ pub struct Detection {
     /// 拟合/扩展后的旋转矩形；绘制绿色框时优先使用。
     pub quad: Option<NormalizedQuad>,
     pub kind: DetectionKind,
+    /// 上游识别出的具体码制；只有成功解码的检测才有值。
+    pub format: Option<ScanFormat>,
     /// 条码/二维码的识别内容，未识别时为 `None`。
     pub payload: Option<String>,
 }

@@ -10,6 +10,8 @@ license = "Apache-2.0"
 [dependencies]
 anyhow = "1"
 async-channel = "2"
+# 扫码日志的时间戳：本地时区 RFC 3339（带毫秒和偏移）。
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 dirs = "7"
 env_logger = "0.11"
 # 使用 gpui-kit 的 gpui-fast 后端：它提供 ShapedLine::paint_transformed，
@@ -26,6 +28,8 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
 # 界面文案国际化：编译期加载 locales/，运行时按系统语言切换。
 rust-i18n = "4"
+# 扫码日志按 JSON Lines 追加；只用到 json! 构造，不需要 derive。
+serde_json = "1"
 # 读取系统语言（Linux/macOS/Windows），只在启动时调用一次。
 sys-locale = "0.3"
 # 应用内更新：只读 GitHub Release 上的 latest.json，不经过 GitHub API。
@@ -61,6 +65,10 @@ zune-jpeg = "0.5.15"
 libc = "0.2"
 # 仅用于枚举阶段过滤 UVC metadata 节点，采集本身走 nokhwa。
 v4l = "0.14"
+
+[dev-dependencies]
+# 扫码日志测试用临时目录；只影响测试构建。
+tempfile = "3"
 
 [features]
 
