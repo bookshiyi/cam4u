@@ -466,23 +466,36 @@ fn architecture_entries(architecture: &str) -> BTreeSet<&str> {
 #[test]
 fn locale_files_have_matching_key_trees() {
     let root = repo_root();
-    let english = locale_tree(&root.join("locales/en"));
-    let chinese = locale_tree(&root.join("locales/zh-CN"));
+    let mut trees = Language::ALL.iter().map(|language| {
+        (
+            *language,
+            locale_tree(&root.join("locales").join(language.locale())),
+        )
+    });
+    let (reference_language, reference) = trees.next().expect("at least one language");
 
-    assert_eq!(
-        english.all, chinese.all,
-        "locales/en/ and locales/zh-CN/ must keep the same key tree"
-    );
-    assert_eq!(
-        english.leaves, chinese.leaves,
-        "locales/en/ and locales/zh-CN/ must keep the same string keys"
-    );
+    for (language, tree) in trees {
+        assert_eq!(
+            reference.all,
+            tree.all,
+            "locales/{}/ and locales/{}/ must keep the same key tree",
+            reference_language.locale(),
+            language.locale()
+        );
+        assert_eq!(
+            reference.leaves,
+            tree.leaves,
+            "locales/{}/ and locales/{}/ must keep the same string keys",
+            reference_language.locale(),
+            language.locale()
+        );
+    }
 }
 
 #[test]
 fn every_language_has_a_locale_directory() {
     let root = repo_root();
-    for language in [Language::En, Language::ZhCn] {
+    for language in Language::ALL {
         let path = root.join("locales").join(language.locale());
         assert!(
             path.is_dir(),
@@ -608,6 +621,40 @@ fn readme_architecture_lists_every_top_level_module() {
     );
 }
 
+/// Top-level module directories (`├── domain/`) shown in the README tree.
+///
+/// Files (`│   ├── camera.rs`) and the bare `src/` line are not modules.
+fn architecture_modules(architecture: &str) -> BTreeSet<&str> {
+    architecture
+        .lines()
+        .filter_map(|line| {
+            let (prefix, entry) = line.split_once("── ")?;
+            if !prefix.trim().is_empty() {
+                return None;
+            }
+            entry.split_whitespace().next()?.strip_suffix('/')
+        })
+        .collect()
+}
+
+#[test]
+fn readme_architecture_lists_only_real_modules() {
+    let root = repo_root();
+    let modules = lib_modules(&root);
+    let architecture = readme_architecture(&root);
+    let documented = architecture_modules(&architecture);
+    let extras: Vec<&str> = documented
+        .iter()
+        .copied()
+        .filter(|module| !modules.contains(*module))
+        .collect();
+
+    assert!(
+        extras.is_empty(),
+        "README.md architecture section lists modules that do not exist: {extras:?}"
+    );
+}
+
 #[test]
 fn readme_architecture_lists_every_source_file() {
     let root = repo_root();
@@ -632,8 +679,8 @@ fn module_dependencies_follow_the_layering() {
             &["capture", "domain", "platform", "util", "vision"],
         ),
         ("vision", &["domain", "util", "vision"]),
-        ("platform", &["platform", "util"]),
-        ("ui", &["platform", "ui", "util"]),
+        ("platform", &["domain", "platform", "util"]),
+        ("ui", &["domain", "ui", "util"]),
         ("update", &["domain", "update", "util"]),
         (
             "app",

@@ -21,7 +21,8 @@ fn scan_adds_enables_and_removes_cameras() {
     let diff = registry.apply_scan(vec![camera("a", 0), camera("b", 1)], |_| false);
     assert_eq!(diff.added.len(), 2);
     assert_eq!(registry.discovered().len(), 2);
-    assert_eq!(registry.enabled().len(), 2);
+    assert!(registry.is_enabled(&"a".into()));
+    assert!(registry.is_enabled(&"b".into()));
 
     let diff = registry.apply_scan(vec![camera("a", 0)], |_| false);
     assert_eq!(diff.removed.len(), 1);

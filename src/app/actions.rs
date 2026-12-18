@@ -14,11 +14,36 @@ use gpui_kit::{Context, RenderImage, Window};
 use super::Cam4uApp;
 use super::camera_tile::CameraTile;
 use crate::capture::{recording_path, snapshot_path};
-use crate::domain::camera::CameraId;
+use crate::domain::camera::{CameraId, CameraStatus};
 use crate::domain::error::{Issue, io_hint};
 use crate::domain::frame::swap_red_blue;
 use crate::util::panic_message;
 use rust_i18n::t;
+
+/// 相机仍在打开（`Connecting`）时用户选了新格式，打开结束后如何处置该标记。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PendingRetry {
+    /// 仍在打开：保留标记，等终态再决定。
+    Keep,
+    /// 已经出流：排队中的 `SetFormat` 会生效，标记不再需要。
+    Clear,
+    /// 打开失败：按用户新选的格式重连一次。
+    Retry,
+}
+
+/// 只有进入终态（出流/失败）时才消费用户选择的格式。
+///
+/// 打开失败会先发布 `Connecting` + 新 capabilities，再发布 `Error`；如果在
+/// `Connecting` 快照上就消费标记，用户意图会在两次通知之间丢失。
+pub(super) fn pending_retry(status: &CameraStatus) -> PendingRetry {
+    if status.is_error() {
+        PendingRetry::Retry
+    } else if status.is_live() {
+        PendingRetry::Clear
+    } else {
+        PendingRetry::Keep
+    }
+}
 
 /// 一次「保存全部截图」的后台结果。
 ///
@@ -432,6 +457,24 @@ fn snapshot_issue(saved: usize, failed: Vec<Issue>) -> Issue {
 mod tests {
     use super::*;
     use image::{Frame as ImageFrame, RgbaImage};
+
+    #[test]
+    fn pending_retry_waits_for_a_final_status() {
+        assert_eq!(
+            pending_retry(&CameraStatus::Connecting),
+            PendingRetry::Keep,
+            "an intermediate Connecting snapshot must not consume the user's format choice"
+        );
+        assert_eq!(
+            pending_retry(&CameraStatus::Streaming),
+            PendingRetry::Clear,
+            "a live stream already received the queued SetFormat"
+        );
+        assert_eq!(
+            pending_retry(&CameraStatus::Error(Issue::error("failed", "detail"))),
+            PendingRetry::Retry
+        );
+    }
 
     fn test_snapshot_job(index: u32, path: PathBuf) -> SnapshotJob {
         let pixels = vec![0, 0, 255, 255];

@@ -94,10 +94,15 @@ impl CameraMailbox {
     }
 
     fn store_frame(&self, frame: Frame, detections: Arc<Vec<Detection>>, wake: &Sender<()>) {
-        self.update(wake, |state| {
-            state.frame = Some(frame);
+        // 旧帧可能是一帧 4K BGRA（33 MB）；在锁内释放会把 munmap 的时间算到
+        // UI 的 `take()` 上。先换出旧帧，放锁后再丢弃。
+        let previous = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.detections = detections;
-        });
+            state.frame.replace(frame)
+        };
+        drop(previous);
+        wake_ui(wake);
     }
 
     fn store_recording(&self, recording: RecordingState, wake: &Sender<()>) {
@@ -132,6 +137,7 @@ impl CameraMailbox {
         const MAX_PENDING_ISSUES: usize = 8;
         self.update(wake, |state| {
             if state.issues.len() >= MAX_PENDING_ISSUES {
+                log::warn!("dropping the oldest pending issue; UI is not draining");
                 state.issues.pop_front();
             }
             state.issues.push_back(issue);
@@ -198,61 +204,29 @@ impl FramePublisher {
 
 /// 在后台线程回收采集会话，避免 `join` 阻塞 GPUI 主线程。
 ///
-/// 线程创建失败属于启动期的不可恢复错误；这里直接失败，而不是退回到
-/// 在 UI 线程同步回收相机（那会违反本类型存在的目的）。
-pub struct SessionReaper {
-    tx: CommandSender<(CaptureSession, Sender<()>)>,
-}
-
-impl SessionReaper {
-    pub fn new() -> Self {
-        let (tx, rx) = mpsc::channel::<(CaptureSession, Sender<()>)>();
-        thread::Builder::new()
-            .name("camera-reaper".to_string())
-            .spawn(move || {
-                while let Ok((session, done)) = rx.recv() {
-                    drop(session);
-                    let _ = done.send_blocking(());
-                }
-            })
-            .expect("failed to spawn camera reaper");
-        Self { tx }
+/// 每次回收使用独立线程：某个驱动卡在关闭里时，不会阻塞其他相机的回收与重开。
+/// 返回的通道在设备真正关闭后收到通知；线程创建失败时，会话已在调用方线程
+/// 同步关闭，通道立即关闭，等待方可以继续。
+pub fn reap(session: CaptureSession) -> Receiver<()> {
+    let (done_tx, done_rx) = async_channel::bounded(1);
+    let spawned = thread::Builder::new()
+        .name("camera-reaper".to_string())
+        .spawn(move || {
+            drop(session);
+            let _ = done_tx.send_blocking(());
+        });
+    if let Err(error) = spawned {
+        // spawn 失败时闭包（连同 session 和 done_tx）已经被丢弃：
+        // 设备会在调用方线程同步关闭，done_rx 也会立即关闭。
+        log::error!("camera reaper thread failed to spawn: {error}");
     }
-
-    /// 把会话交给后台线程回收，并在设备真正关闭后通过返回的通道通知调用方。
-    pub fn reap(&self, session: CaptureSession) -> Receiver<()> {
-        let (done_tx, done_rx) = async_channel::bounded(1);
-        if let Err(error) = self.tx.send((session, done_tx)) {
-            // reaper 线程已退出（应用销毁中）：把阻塞的 Drop 移到临时线程，
-            // 并在真正关闭后再通知调用方。
-            let (session, done) = error.0;
-            if let Err(error) = thread::Builder::new()
-                .name("camera-reaper-fallback".to_string())
-                .spawn(move || {
-                    drop(session);
-                    let _ = done.send_blocking(());
-                })
-            {
-                // spawn 失败时闭包（连同 session 和 done）已经被丢弃：设备会在
-                // 调用方线程同步关闭，done 关闭会让等待方立即继续。记录原因，
-                // 不把这个极少见的失败伪装成成功；这是可能短暂阻塞调用方的例外。
-                log::error!("camera reaper fallback failed to spawn: {error}");
-            }
-        }
-        done_rx
-    }
-}
-
-impl Default for SessionReaper {
-    fn default() -> Self {
-        Self::new()
-    }
+    done_rx
 }
 
 /// 一个正在运行的采集会话。
 ///
 /// Drop 时会通知线程退出并等待其结束，确保设备节点被关闭。
-/// 注意：这个 Drop 可能阻塞，应用层应通过 [`SessionReaper`] 在后台执行回收。
+/// 注意：这个 Drop 可能阻塞，应用层应通过 [`reap`] 在后台执行回收。
 pub struct CaptureSession {
     mailbox: Arc<CameraMailbox>,
     stop: Arc<AtomicBool>,
@@ -369,8 +343,14 @@ impl CaptureSession {
 impl Drop for CaptureSession {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
+        if let Some(join) = self.join.take()
+            && let Err(payload) = join.join()
+        {
+            log::error!(
+                "camera {} capture thread panicked: {}",
+                self.camera,
+                crate::util::panic_message(payload.as_ref())
+            );
         }
     }
 }

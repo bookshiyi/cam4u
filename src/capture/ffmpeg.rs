@@ -78,16 +78,24 @@ fn find_in(dirs: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
         .find(|path| is_executable(path))
 }
 
+#[cfg(unix)]
+const FIXED_DIRS: [&str; 2] = [
+    "/opt/homebrew/bin", // Apple Silicon Homebrew
+    "/usr/local/bin",    // Intel Homebrew / 手工安装
+];
+
+#[cfg(unix)]
+const LAST_FIXED_DIR: &str = "/usr/bin"; // 极少见，兜底
+
 fn candidate_dirs(path_var: Option<OsString>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     #[cfg(unix)]
     {
-        dirs.push(PathBuf::from("/opt/homebrew/bin")); // Apple Silicon Homebrew
-        dirs.push(PathBuf::from("/usr/local/bin")); // Intel Homebrew / 手工安装
+        dirs.extend(FIXED_DIRS.map(PathBuf::from));
         if let Some(home) = dirs::home_dir() {
             dirs.push(home.join(".local/bin")); // cargo/pipx 等
         }
-        dirs.push(PathBuf::from("/usr/bin")); // 极少见，兜底
+        dirs.push(PathBuf::from(LAST_FIXED_DIR));
     }
     // 最后才退回到 PATH（从终端启动时才有意义）
     if let Some(path) = path_var.as_deref() {
@@ -98,15 +106,15 @@ fn candidate_dirs(path_var: Option<OsString>) -> Vec<PathBuf> {
     dirs
 }
 
-/// 供错误文案使用的查找范围描述，必须与 [`candidate_dirs`] 保持一致。
+/// 供错误文案使用的查找范围描述，复用 [`candidate_dirs`] 的同一组目录。
 fn search_summary() -> String {
     #[cfg(unix)]
     {
-        let mut parts = vec!["/opt/homebrew/bin", "/usr/local/bin"];
+        let mut parts: Vec<String> = FIXED_DIRS.map(str::to_string).to_vec();
         if dirs::home_dir().is_some() {
-            parts.push("~/.local/bin");
+            parts.push("~/.local/bin".to_string());
         }
-        parts.push("/usr/bin");
+        parts.push(LAST_FIXED_DIR.to_string());
         format!("{} 与 PATH", parts.join("、"))
     }
     #[cfg(not(unix))]
@@ -149,6 +157,24 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(mode)).unwrap();
         (dir, fake)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn error_text_lists_the_same_search_directories() {
+        let dirs = candidate_dirs(None);
+        assert!(
+            dirs.starts_with(&FIXED_DIRS.map(PathBuf::from)),
+            "fixed dirs must be searched first: {dirs:?}"
+        );
+        assert!(dirs.contains(&PathBuf::from(LAST_FIXED_DIR)));
+
+        let summary = search_summary();
+        for dir in FIXED_DIRS {
+            assert!(summary.contains(dir), "{dir} missing from {summary}");
+        }
+        assert!(summary.contains(LAST_FIXED_DIR));
+        assert!(summary.contains("PATH"));
     }
 
     #[cfg(unix)]

@@ -12,7 +12,9 @@ use gpui_kit::{AnyElement, Context, SharedString, div, prelude::*, px, rgba};
 
 use super::Cam4uApp;
 use crate::ui::theme;
-use crate::update::{AvailableUpdate, UpdateEvent, manifest_url, spawn_check, spawn_install};
+use crate::update::{
+    AvailableUpdate, UpdateEvent, manifest_url, restart, spawn_check, spawn_install,
+};
 use crate::util::format_bytes;
 use rust_i18n::t;
 
@@ -156,14 +158,15 @@ impl Cam4uApp {
                     cx.background_executor().timer(RESTART_DELAY).await;
                     // restart() 成功时不会返回（Unix 用 exec，Windows 启动新进程后退出），
                     // 因此能走到这里的只有错误分支。
-                    let Err(error) = self_update::restart::restart();
-                    log::error!("failed to restart after update: {error}");
-                    let _ = this.update(cx, |app, cx| {
-                        app.update.status = UpdateStatus::InstallFailed(
-                            t!("update.restart_failed", error = error).to_string(),
-                        );
-                        cx.notify();
-                    });
+                    if let Err(error) = restart() {
+                        log::error!("failed to restart after update: {error}");
+                        let _ = this.update(cx, |app, cx| {
+                            app.update.status = UpdateStatus::InstallFailed(
+                                t!("update.restart_failed", error = error).to_string(),
+                            );
+                            cx.notify();
+                        });
+                    }
                 })
                 .detach();
                 return;

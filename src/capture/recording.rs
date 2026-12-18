@@ -166,6 +166,28 @@ impl FfmpegRecorder {
         let _ = self.free_tx.try_send(buffer);
     }
 
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 丢弃一段没有写入任何帧的录像，不等 ffmpeg 正常收尾。
+    ///
+    /// ffmpeg 在收不到任何帧时会以 "Output file does not contain any stream"
+    /// 失败；与其把这条内部错误展示给用户，不如明确告知「这次录像没有内容」
+    /// 并清掉可能残留的空文件。
+    pub fn discard(mut self) {
+        self.finalized = true;
+        drop(self.tx.take());
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+
     /// 关闭队列，等待写入线程和 ffmpeg 退出。
     pub fn finalize(&mut self) -> io::Result<RecordingSummary> {
         if self.finalized {

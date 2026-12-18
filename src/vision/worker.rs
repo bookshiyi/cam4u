@@ -48,6 +48,31 @@ fn analysis_interval() -> Duration {
         .unwrap_or(DEFAULT_ANALYSIS_INTERVAL)
 }
 
+/// 两次“识别线程出错”提示之间的最小间隔。
+///
+/// zxing 在异常画面上可能连续 panic；只提示一次会让用户以为识别仍在工作，
+/// 每次都提示又会刷爆通知面板，所以按时间冷却。
+const PANIC_REPORT_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// 分析线程 panic 的限流器：只记录「值得让用户知道」的那一次。
+#[derive(Debug, Default)]
+struct PanicReporter {
+    last_report: Option<Instant>,
+}
+
+impl PanicReporter {
+    fn should_report(&mut self, now: Instant) -> bool {
+        if self
+            .last_report
+            .is_some_and(|at| now.saturating_duration_since(at) < PANIC_REPORT_COOLDOWN)
+        {
+            return false;
+        }
+        self.last_report = Some(now);
+        true
+    }
+}
+
 /// 最近结果与代次放在同一把锁里，保证 `clear` 之后不会写回旧结果。
 struct Latest {
     epoch: u64,
@@ -58,6 +83,8 @@ pub struct VisionWorker {
     job: Arc<Mutex<Option<Job>>>,
     wake: Option<SyncSender<()>>,
     latest: Arc<Mutex<Latest>>,
+    /// 分析线程 panic 的最近一条信息；采集线程取走后上报一次。
+    error: Arc<Mutex<Option<String>>>,
     /// 分析线程归还的 luma 缓冲；只复用于没有发生缩放的分辨率。
     recycled: Arc<Mutex<Option<Vec<u8>>>>,
     /// 工作线程是否正在分析；忙时采集线程不再准备新请求。
@@ -80,10 +107,12 @@ impl VisionWorker {
         }));
         let recycled = Arc::new(Mutex::new(None::<Vec<u8>>));
         let busy = Arc::new(AtomicBool::new(false));
+        let error = Arc::new(Mutex::new(None::<String>));
         let thread_job = Arc::clone(&job);
         let thread_latest = Arc::clone(&latest);
         let thread_recycled = Arc::clone(&recycled);
         let thread_busy = Arc::clone(&busy);
+        let thread_error = Arc::clone(&error);
         let interval = analysis_interval();
         let label = label.into();
 
@@ -97,6 +126,7 @@ impl VisionWorker {
                 let mut analysis_total = Duration::ZERO;
                 let mut report_started = Instant::now();
                 let mut panics = 0u64;
+                let mut panic_reporter = PanicReporter::default();
 
                 while wake_rx.recv().is_ok() {
                     let Some(Job {
@@ -124,13 +154,17 @@ impl VisionWorker {
                         Ok(detections) => detections,
                         Err(payload) => {
                             panics += 1;
-                            // 上游 C++ 检测器异常时只影响识别，不能让分析线程静默退出。
+                            let message = crate::util::panic_message(payload.as_ref());
                             // 同一条错误只打印前几次，避免异常帧持续刷日志。
                             if panics <= 3 {
-                                let message = crate::util::panic_message(payload.as_ref());
                                 log::error!(
                                     "vision worker [{thread_label}]: analysis panicked: {message}"
                                 );
+                            }
+                            // 识别失败不能静默：采集线程会取走这条信息，由界面提示一次。
+                            if panic_reporter.should_report(Instant::now()) {
+                                *thread_error.lock().unwrap_or_else(PoisonError::into_inner) =
+                                    Some(message);
                             }
                             Vec::new()
                         }
@@ -178,6 +212,7 @@ impl VisionWorker {
             job,
             wake: Some(wake_tx),
             latest,
+            error,
             recycled,
             busy,
             interval,
@@ -259,6 +294,14 @@ impl VisionWorker {
         *self.job.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
+    /// 最近一次分析线程 panic；采集线程取走后由界面提示。
+    pub fn take_error(&self) -> Option<String> {
+        self.error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
     /// 最近一次分析结果。坐标已归一化，可直接用于当前帧。
     pub fn latest(&self) -> Arc<Vec<Detection>> {
         self.latest
@@ -273,8 +316,13 @@ impl Drop for VisionWorker {
     fn drop(&mut self) {
         // 先关闭唤醒通道，让工作线程处理完当前请求后退出。
         self.wake.take();
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
+        if let Some(join) = self.join.take()
+            && let Err(payload) = join.join()
+        {
+            log::error!(
+                "vision worker thread panicked: {}",
+                crate::util::panic_message(payload.as_ref())
+            );
         }
     }
 }
@@ -283,6 +331,25 @@ impl Drop for VisionWorker {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn panic_reports_are_rate_limited() {
+        let start = Instant::now();
+        let mut reporter = PanicReporter::default();
+
+        assert!(
+            reporter.should_report(start),
+            "the first panic must be visible"
+        );
+        assert!(
+            !reporter.should_report(start + Duration::from_secs(59)),
+            "repeated panics within the cooldown must not spam notifications"
+        );
+        assert!(
+            reporter.should_report(start + Duration::from_secs(60)),
+            "a sustained failure must be visible again after the cooldown"
+        );
+    }
 
     #[test]
     fn worker_eventually_publishes_barcode_detection() {

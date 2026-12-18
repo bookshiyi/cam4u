@@ -23,8 +23,9 @@ use crate::domain::camera::{CameraCapabilities, CameraId, CameraInfo, CameraStat
 use crate::domain::detection::{Detection, empty_detections};
 use crate::domain::error::Issue;
 use crate::domain::frame::Frame;
+use crate::domain::metrics::{MetricsHistory, MetricsPoint};
 use crate::domain::recording::RecordingState;
-use crate::platform::{CameraMetrics, MetricsHistory, MetricsPoint};
+use crate::platform::CameraMetrics;
 use crate::ui::metrics::{format_gpu, metrics_row};
 use crate::ui::theme;
 use rust_i18n::t;

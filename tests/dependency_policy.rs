@@ -526,3 +526,88 @@ version = "0.2.0"
     let error = check_lock(lock).expect_err("gpui-fast 0.2 is a breaking core change");
     assert!(error.contains("0.1.23+"), "unexpected error: {error}");
 }
+
+/// Recursively collect every `.rs` file under `directory`.
+fn rust_files(directory: &std::path::Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) => panic!("read {}: {error}", directory.display()),
+        };
+        for entry in entries {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+#[test]
+fn self_update_is_confined_to_the_update_module() {
+    let root = repo_root();
+    let update_module = root.join("src/update.rs");
+    assert!(
+        fs::read_to_string(&update_module)
+            .expect("read src/update.rs")
+            .contains("self_update"),
+        "the update module should own the self_update dependency"
+    );
+
+    let mut offenders = Vec::new();
+    for file in rust_files(&root.join("src")) {
+        if file == update_module {
+            continue;
+        }
+        let source = fs::read_to_string(&file)
+            .unwrap_or_else(|error| panic!("read {}: {error}", file.display()));
+        if source.contains("self_update") {
+            offenders.push(file.display().to_string());
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "self_update must stay behind crate::update; leaked into: {offenders:#?}"
+    );
+}
+
+/// Read `[package] version` from a Cargo manifest without pulling in a TOML parser.
+fn manifest_version(manifest: &str) -> &str {
+    manifest
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("version = \""))
+        .and_then(|rest| rest.split('"').next())
+        .expect("manifest has a package version")
+}
+
+#[test]
+fn vendored_nokhwa_matches_the_locked_version() {
+    let manifest = read_repo_file("Cargo.toml");
+    assert!(
+        manifest.contains("nokhwa = { path = \"vendor/nokhwa\" }"),
+        "the macOS frame-rate fix must stay applied through the vendored patch"
+    );
+
+    let vendor = read_repo_file("vendor/nokhwa/Cargo.toml");
+    let vendored = manifest_version(&vendor);
+    let lock = read_repo_file("Cargo.lock");
+    let packages = lock_packages(&lock);
+    let locked = single_version(&packages, "nokhwa").expect("nokhwa is locked");
+    assert_eq!(
+        vendored, locked,
+        "vendor/nokhwa drifted from Cargo.lock; re-vendor the exact upstream version"
+    );
+
+    // The patch is only justified by the AVFoundation frame-rate filter fix.
+    let backend = read_repo_file("vendor/nokhwa/src/backends/capture/avfoundation.rs");
+    assert!(
+        backend.contains("x.format() == fourcc"),
+        "the vendored AVFoundation filter fix is missing"
+    );
+}

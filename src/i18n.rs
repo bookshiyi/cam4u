@@ -35,6 +35,9 @@ pub enum Language {
 }
 
 impl Language {
+    /// 所有支持的语言；新增语言时只需改这里和 `locales/`。
+    pub const ALL: [Language; 2] = [Self::En, Self::ZhCn];
+
     /// rust-i18n 的 locale 名称，同时也是 `locales/<name>/` 目录名。
     pub fn locale(self) -> &'static str {
         match self {
