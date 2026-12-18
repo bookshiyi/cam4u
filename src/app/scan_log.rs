@@ -180,10 +180,11 @@ impl ScanDeduper {
         true
     }
 
-    /// 新解码出一个目标时，清掉占据同一位置、但当前帧里并没有同时出现的旧身份目标。
+    /// 新解码出一个目标时，清掉与它**实际重叠**、但当前帧里并没有同时出现的旧身份目标。
     ///
     /// 例如 A 离开后 B 在同一位置只以黄框存在：黄框能暂时续命 A（无法区分），
     /// 但 B 一旦解码成功，就必须把 A 替换掉，否则两个重叠目标会一直争抢黄框。
+    /// 只按重叠判断，避免误删旁边仅距离较近、本帧恰好短暂丢框的独立目标。
     fn retire_conflicting(
         &mut self,
         key: &ScanKey,
@@ -193,7 +194,7 @@ impl ScanDeduper {
         self.targets.retain(|target| {
             if &target.identity == key
                 || target.identity.camera != key.camera
-                || match_score(target.rect, rect).is_none()
+                || overlap_coefficient(target.rect, rect) < MIN_OVERLAP
             {
                 return true;
             }
@@ -216,7 +217,8 @@ impl ScanDeduper {
             rect,
             last_seen: now,
             last_decoded: now,
-            touched: false,
+            // 本帧刚被解码结果创建，同帧的 ROI 不应再覆盖它的框。
+            touched: true,
         });
     }
 
@@ -772,6 +774,51 @@ mod tests {
                 start + Duration::from_millis(1_600),
             )
             .expect("both still alive"),
+            0
+        );
+        assert_eq!(lines(log.path()).len(), 2);
+    }
+
+    #[test]
+    fn adjacent_neighbor_without_a_detection_is_not_retired() {
+        let (_directory, mut log) = temp_log();
+        let start = Instant::now();
+        let a = rect_detection(ScanFormat::QrCode, "A", 0.25, 0.3, 0.1, 0.4);
+        let b = rect_detection(ScanFormat::QrCode, "B", 0.40, 0.3, 0.1, 0.4);
+
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                std::slice::from_ref(&a),
+                start,
+            )
+            .expect("A"),
+            1
+        );
+        // B 在 A 旁边首次解码；A 本帧恰好完全没框（短暂丢框），不能被误判成旧身份替换。
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                std::slice::from_ref(&b),
+                start + Duration::from_millis(1_000),
+            )
+            .expect("B"),
+            1
+        );
+        assert_eq!(log.deduper.len(), 2);
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                &[a, b],
+                start + Duration::from_millis(1_600),
+            )
+            .expect("A is still within the window"),
             0
         );
         assert_eq!(lines(log.path()).len(), 2);
