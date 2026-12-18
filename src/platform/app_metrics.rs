@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "linux")]
 use std::fs;
 
-use crate::platform::MetricsPoint;
+use crate::domain::metrics::MetricsPoint;
 
 /// 整个应用的资源采样器。
 pub struct AppMetrics {
@@ -177,12 +177,6 @@ pub(crate) fn spawn(sender: Sender<MetricsPoint>, frames: Arc<AtomicU64>) {
         });
     if let Err(error) = spawn {
         log::warn!("app metrics: failed to spawn background sampler: {error}");
-    }
-}
-
-impl Default for AppMetrics {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

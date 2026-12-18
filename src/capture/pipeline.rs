@@ -49,6 +49,16 @@ const NO_PICTURE_NOTICE_AFTER: Duration = Duration::from_secs(2);
 /// 重新弹一次通知。
 const NO_PICTURE_NOTICE_COOLDOWN: Duration = Duration::from_secs(30);
 
+/// 采集循环里需要跨 panic 边界保留的状态。
+///
+/// 录像必须在 `catch_unwind` 之外收尾：否则相机掉线/线程 panic 时，
+/// `FfmpegRecorder` 会在 Drop 里静默结束，用户既看不到已保存的文件，
+/// 也看不到失败原因。扫码码制与录像属于同一条循环的可变状态，一起放置。
+struct CaptureRuntime {
+    scan_formats: ScanFormats,
+    recorder: Option<FfmpegRecorder>,
+}
+
 /// 采集线程的帧健康度：区分偶发坏帧、设备空帧和持续解码故障。
 ///
 /// - 空帧（设备占位帧）永不致命：没有 HDMI 信号时采集卡就是这种状态，
@@ -169,25 +179,28 @@ pub(super) fn run(
     preferred: Option<StreamFormat>,
     metrics: Arc<CameraMetrics>,
 ) {
+    // 录像归属采集线程之外：正常停止、取帧错误和 panic 退出都要让录像到达
+    // 可上报的终态，而不是在 Drop 里静默收尾。
+    let mut runtime = CaptureRuntime {
+        scan_formats,
+        recorder: None,
+    };
     let result = catch_unwind(AssertUnwindSafe(|| {
         capture_loop(
             &info,
             &publisher,
             &stop,
             recording_rx,
-            scan_formats,
             preferred,
             &metrics,
+            &mut runtime,
         )
     }));
 
     match result {
         Ok(Ok(())) => {}
         Ok(Err(error)) if !stop.load(Ordering::Relaxed) => {
-            // 线程退出时录像已经由 `FfmpegRecorder::drop` 收尾；必须同时把
-            // 录像状态收敛，否则 UI 会一直认为该相机仍在录像，全局录像和
-            // 更新入口都会永久卡住。
-            publisher.set_recording(RecordingState::Idle);
+            // 录像会在函数末尾统一收尾（成功置 Idle，失败置 Error）。
             // 打开相机失败时保留 `CaptureError` 的结构化摘要/建议；
             // 其他采集错误（取帧、解码等）用带相机名的通用文案。
             let issue = match error.downcast_ref::<CaptureError>() {
@@ -210,9 +223,13 @@ pub(super) fn run(
             // 致命错误只通过 CameraStatus 传递，避免磁贴和通知面板重复展示同一条错误。
             publisher.set_status(CameraStatus::Error(issue));
         }
-        Ok(Err(_)) => {}
+        Ok(Err(error)) => {
+            log::debug!(
+                "camera {}: capture stopped during shutdown: {error:#}",
+                info.name
+            );
+        }
         Err(payload) if !stop.load(Ordering::Relaxed) => {
-            publisher.set_recording(RecordingState::Idle);
             let detail = panic_message(payload.as_ref());
             let issue = Issue::error(
                 t!("capture.thread_exited", camera = info.short_name()),
@@ -223,8 +240,17 @@ pub(super) fn run(
             publisher.clear_controls();
             publisher.set_status(CameraStatus::Error(issue));
         }
-        Err(_) => {}
+        Err(payload) => {
+            log::debug!(
+                "camera {}: capture thread panicked during shutdown: {}",
+                info.name,
+                panic_message(payload.as_ref())
+            );
+        }
     }
+
+    // 统一收尾：成功置 Idle，失败置 Error；此时相机状态已经确定。
+    finish_leftover_recording(runtime.recorder.take(), &publisher, &info);
 }
 
 /// 记录一条非致命错误，同时同步给 UI。
@@ -321,9 +347,9 @@ fn capture_loop(
     publisher: &FramePublisher,
     stop: &AtomicBool,
     recording_rx: CommandReceiver<CameraCommand>,
-    mut scan_formats: ScanFormats,
     preferred: Option<StreamFormat>,
     metrics: &CameraMetrics,
+    runtime: &mut CaptureRuntime,
 ) -> Result<()> {
     let (mut camera, mut format) = match open_camera(info, preferred) {
         Ok(opened) => opened,
@@ -353,7 +379,6 @@ fn capture_loop(
     let mut fps_meter = FpsMeter::default();
     let mut frame_count = 0u64;
     let mut frame_health = FrameHealth::default();
-    let mut recorder: Option<FfmpegRecorder> = None;
     let label = format!("{}-{}", info.index, info.short_name());
     let vision = if env_flag("CAM4U_DISABLE_VISION") {
         None
@@ -390,7 +415,7 @@ fn capture_loop(
         while let Ok(command) = recording_rx.try_recv() {
             match command {
                 CameraCommand::StartRecording(path) => {
-                    if let Some(previous) = recorder.take()
+                    if let Some(previous) = runtime.recorder.take()
                         && let Err(error) = finish_recording(previous, publisher, info)
                     {
                         report(
@@ -412,7 +437,7 @@ fn capture_loop(
                     ) {
                         Ok(created) => {
                             log::info!("camera {}: recording to {}", info.name, path.display());
-                            recorder = Some(created);
+                            runtime.recorder = Some(created);
                             publisher.set_recording(RecordingState::Recording {
                                 started_at: Instant::now(),
                             });
@@ -434,7 +459,7 @@ fn capture_loop(
                     }
                 }
                 CameraCommand::StopRecording => {
-                    if let Some(active) = recorder.take() {
+                    if let Some(active) = runtime.recorder.take() {
                         match finish_recording(active, publisher, info) {
                             Ok(()) => publisher.set_recording(RecordingState::Idle),
                             Err(error) => {
@@ -455,13 +480,13 @@ fn capture_loop(
                     }
                 }
                 CameraCommand::SetScanFormats(requested) => {
-                    scan_formats = requested;
+                    runtime.scan_formats = requested;
                     if let Some(vision) = &vision {
                         vision.clear();
                     }
                 }
                 CameraCommand::SetFormat(requested) => {
-                    if let Some(active) = recorder.take()
+                    if let Some(active) = runtime.recorder.take()
                         && let Err(error) = finish_recording(active, publisher, info)
                     {
                         report(
@@ -720,7 +745,7 @@ fn capture_loop(
         let frame = Frame::from_bgra(decoded.width, decoded.height, decoded.pixels, capture_fps);
         frame_count += 1;
 
-        if let Some(active) = recorder.as_mut()
+        if let Some(active) = runtime.recorder.as_mut()
             && let Err(error) = active.push_frame(
                 mjpeg_payload.unwrap_or_else(|| buffer.buffer()),
                 &frame.pixels,
@@ -734,17 +759,29 @@ fn capture_loop(
                 )
                 .with_hint(t!("capture.recording_interrupted_hint")),
             );
+            // 中断错误已经上报；这里只回收进程并尽量保留已写入的文件，
+            // 不再重复发「空录像」或「未收尾」通知，状态保持 Error。
+            salvage_interrupted_recording(runtime.recorder.take(), publisher, info);
             publisher.set_recording(RecordingState::Error);
-            recorder = None;
         }
 
         // 分析走独立线程，队列容量为 1；采集线程按 10Hz 提交，工作线程忙时直接
         // 跳过准备，保证尽量用最新画面识别，同时不拖慢取帧。
         let vision_started = Instant::now();
         let detections = if let Some(vision) = &vision
-            && !scan_formats.is_empty()
+            && !runtime.scan_formats.is_empty()
         {
-            vision.submit(&frame, scan_formats);
+            vision.submit(&frame, runtime.scan_formats);
+            if let Some(error) = vision.take_error() {
+                report(
+                    publisher,
+                    Issue::warning(
+                        t!("capture.vision_failed", camera = info.short_name()),
+                        t!("capture.vision_failed_detail", error = error),
+                    )
+                    .with_hint(t!("capture.vision_failed_hint")),
+                );
+            }
             vision.latest()
         } else {
             empty_detections()
@@ -773,23 +810,84 @@ fn capture_loop(
     }
 }
 
+/// 写入过程中已经上报 `recording_interrupted`：静默回收进程，已写入的帧尽量保留。
+fn salvage_interrupted_recording(
+    recorder: Option<FfmpegRecorder>,
+    publisher: &FramePublisher,
+    info: &CameraInfo,
+) {
+    let Some(active) = recorder else {
+        return;
+    };
+    if active.frames() == 0 {
+        active.discard();
+        return;
+    }
+    if let Err(error) = finish_recording(active, publisher, info) {
+        log::debug!(
+            "camera {}: interrupted recording could not be finalized: {error:#}",
+            info.name
+        );
+    }
+}
+
+/// 采集线程退出时仍有录像在写：统一收尾并上报，避免用户数据静默结束。
+fn finish_leftover_recording(
+    recorder: Option<FfmpegRecorder>,
+    publisher: &FramePublisher,
+    info: &CameraInfo,
+) {
+    let Some(active) = recorder else {
+        return;
+    };
+    match finish_recording(active, publisher, info) {
+        Ok(()) => publisher.set_recording(RecordingState::Idle),
+        Err(error) => {
+            report(
+                publisher,
+                Issue::warning(
+                    t!("capture.recording_unfinalized", camera = info.short_name()),
+                    error.to_string(),
+                )
+                .with_hint(t!("capture.recording_unfinalized_hint")),
+            );
+            // 收尾失败时保留 Error，避免磁贴看起来像正常结束。
+            publisher.set_recording(RecordingState::Error);
+        }
+    }
+}
+
 /// 收尾一段录像：成功时记录日志并把结果交给 UI，失败时由调用方按场景提示。
 fn finish_recording(
     mut active: FfmpegRecorder,
     publisher: &FramePublisher,
     info: &CameraInfo,
 ) -> std::io::Result<()> {
-    let summary = active.finalize()?;
-    if summary.frames == 0 {
-        // 快速开始/停止可能留下只有容器头的空文件；不留无用文件也不弹通知。
-        let _ = std::fs::remove_file(&summary.path);
+    if active.frames() == 0 {
+        // 快速开始/停止（或队列一直满）时 ffmpeg 收不到任何帧。它会以
+        // "Output file does not contain any stream" 失败；这里提前丢弃，
+        // 给用户一条准确的提示，而不是内部错误。
+        let path = active.path().to_path_buf();
+        active.discard();
         log::info!(
             "camera {}: discarded empty recording {}",
             info.name,
-            summary.path.display()
+            path.display()
+        );
+        report(
+            publisher,
+            Issue::warning(
+                t!("capture.recording_empty", camera = info.short_name()),
+                t!(
+                    "capture.recording_empty_detail",
+                    path = path.display().to_string()
+                ),
+            )
+            .with_hint(t!("capture.recording_empty_hint")),
         );
         return Ok(());
     }
+    let summary = active.finalize()?;
     log::info!(
         "camera {}: recording saved to {} ({} frames, {} dropped, {:.1}s, {})",
         info.name,

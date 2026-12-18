@@ -30,10 +30,6 @@ impl CameraRegistry {
         &self.discovered
     }
 
-    pub fn enabled(&self) -> &BTreeSet<CameraId> {
-        &self.enabled
-    }
-
     pub fn contains(&self, id: &CameraId) -> bool {
         self.discovered.contains_key(id)
     }

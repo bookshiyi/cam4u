@@ -71,6 +71,18 @@ pub(crate) enum UpdateEvent {
     InstallFailed(String),
 }
 
+/// 替换完成后重启到新版本。
+///
+/// 成功时不会返回（Unix 用 `exec`，Windows 启动新进程后退出）；返回 `Err`
+/// 表示重启没有启动成功，调用方应把原因展示给用户。
+///
+/// 这里包一层，让 `self_update` 只出现在更新模块；UI 不再直接依赖它的返回类型。
+pub(crate) fn restart() -> Result<(), String> {
+    self_update::restart::restart()
+        .map_err(|error| error.to_string())
+        .map(|never| match never {})
+}
+
 fn describe_error(error: &self_update::Error) -> String {
     match error {
         self_update::Error::AppTranslocated { .. } => {

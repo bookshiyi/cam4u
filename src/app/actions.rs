@@ -3,6 +3,7 @@
 //! 这些方法只处理「用户意图 → 会话命令 / 文件写入 → 通知」，
 //! 不参与布局，便于和视图代码分开维护。
 
+use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,11 +15,33 @@ use gpui_kit::{Context, RenderImage, Window};
 use super::Cam4uApp;
 use super::camera_tile::CameraTile;
 use crate::capture::{recording_path, snapshot_path};
-use crate::domain::camera::CameraId;
+use crate::domain::camera::{CameraId, CameraStatus};
 use crate::domain::error::{Issue, io_hint};
 use crate::domain::frame::swap_red_blue;
 use crate::util::panic_message;
 use rust_i18n::t;
+
+/// 相机仍在打开（`Connecting`）时用户选了新格式：只在终态消费该标记。
+///
+/// 打开失败会先发布 `Connecting` + 新 capabilities，再发布 `Error`；如果在
+/// `Connecting` 快照上就消费标记，用户意图会在两次通知之间丢失。
+///
+/// 返回 `true` 表示打开失败、应按新格式重连；出流时只是丢弃标记（排队的
+/// `SetFormat` 会生效），仍在打开时保留。
+pub(super) fn consume_pending_retry(
+    status: &CameraStatus,
+    pending: &mut BTreeSet<CameraId>,
+    id: &CameraId,
+) -> bool {
+    if status.is_error() {
+        pending.remove(id)
+    } else {
+        if status.is_live() {
+            pending.remove(id);
+        }
+        false
+    }
+}
 
 /// 一次「保存全部截图」的后台结果。
 ///
@@ -432,6 +455,33 @@ fn snapshot_issue(saved: usize, failed: Vec<Issue>) -> Issue {
 mod tests {
     use super::*;
     use image::{Frame as ImageFrame, RgbaImage};
+
+    #[test]
+    fn pending_retry_is_consumed_only_at_a_final_status() {
+        let id = CameraId::from("cam0");
+        let mut pending = BTreeSet::from([id.clone()]);
+
+        assert!(
+            !consume_pending_retry(&CameraStatus::Connecting, &mut pending, &id),
+            "an intermediate Connecting snapshot must not consume the user's format choice"
+        );
+        assert!(pending.contains(&id));
+
+        pending.insert(id.clone());
+        assert!(
+            !consume_pending_retry(&CameraStatus::Streaming, &mut pending, &id),
+            "a live stream already received the queued SetFormat"
+        );
+        assert!(!pending.contains(&id));
+
+        pending.insert(id.clone());
+        assert!(consume_pending_retry(
+            &CameraStatus::Error(Issue::error("failed", "detail")),
+            &mut pending,
+            &id
+        ));
+        assert!(!pending.contains(&id));
+    }
 
     fn test_snapshot_job(index: u32, path: PathBuf) -> SnapshotJob {
         let pixels = vec![0, 0, 255, 255];

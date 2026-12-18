@@ -6,6 +6,13 @@ use cam4u::domain::detection::{DetectionKind, ScanFormats};
 use cam4u::domain::frame::Frame;
 use cam4u::vision::{analyze, analyze_with_formats};
 
+/// 从仓库根目录定位 fixture；不依赖测试进程的当前目录。
+fn fixture(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
 /// 测试图片是 RGBA；`Frame::from_rgba` 负责转换成 BGRA。
 fn frame_from_rgba(width: u32, height: u32, pixels: Vec<u8>) -> Frame {
     Frame::from_rgba(width, height, pixels, 30.0)
@@ -13,7 +20,7 @@ fn frame_from_rgba(width: u32, height: u32, pixels: Vec<u8>) -> Frame {
 
 #[test]
 fn decodes_code128_fixture() {
-    let image = image::open("tests/fixtures/code128.png")
+    let image = image::open(fixture("code128.png"))
         .expect("fixture image")
         .to_rgba8();
     let (width, height) = image.dimensions();
@@ -31,7 +38,7 @@ fn decodes_code128_fixture() {
 
 #[test]
 fn one_barcode_produces_one_box() {
-    let image = image::open("tests/fixtures/code128.png")
+    let image = image::open(fixture("code128.png"))
         .expect("fixture image")
         .to_rgba8();
     let (width, height) = image.dimensions();
@@ -60,7 +67,7 @@ fn one_barcode_produces_one_box() {
 
 #[test]
 fn decodes_rotated_barcode() {
-    let barcode = image::open("tests/fixtures/code128.png")
+    let barcode = image::open(fixture("code128.png"))
         .expect("fixture image")
         .to_rgba8();
     let rotated = image::imageops::rotate90(&barcode);
@@ -98,7 +105,7 @@ fn decodes_rotated_barcode() {
 
 #[test]
 fn tiny_blurry_barcode_does_not_create_a_giant_false_roi() {
-    let barcode = image::open("tests/fixtures/code128.png")
+    let barcode = image::open(fixture("code128.png"))
         .expect("fixture image")
         .to_rgba8();
     let tiny = image::imageops::resize(&barcode, 120, 48, image::imageops::FilterType::Triangle);
@@ -121,7 +128,7 @@ fn tiny_blurry_barcode_does_not_create_a_giant_false_roi() {
 
 #[test]
 fn decodes_small_barcode_inside_a_large_frame() {
-    let barcode = image::open("tests/fixtures/code128.png")
+    let barcode = image::open(fixture("code128.png"))
         .expect("fixture image")
         .to_rgba8();
     let small = image::imageops::resize(&barcode, 400, 160, image::imageops::FilterType::Nearest);
@@ -144,7 +151,7 @@ fn decodes_small_barcode_inside_a_large_frame() {
 
 #[test]
 fn scan_formats_filter_barcode_and_qr() {
-    let barcode = image::open("tests/fixtures/code128.png")
+    let barcode = image::open(fixture("code128.png"))
         .expect("fixture image")
         .to_rgba8();
     let (width, height) = barcode.dimensions();
@@ -160,7 +167,7 @@ fn scan_formats_filter_barcode_and_qr() {
         "QR-only formats should not report a 1D barcode"
     );
 
-    let qr = image::open("tests/fixtures/qr.png")
+    let qr = image::open(fixture("qr.png"))
         .expect("qr fixture")
         .to_rgba8();
     let (width, height) = qr.dimensions();
@@ -183,7 +190,7 @@ fn scan_formats_filter_barcode_and_qr() {
 
 #[test]
 fn decodes_qr_and_keeps_a_square_box() {
-    let image = image::open("tests/fixtures/qr.png")
+    let image = image::open(fixture("qr.png"))
         .expect("qr fixture")
         .to_rgba8();
     let (width, height) = image.dimensions();

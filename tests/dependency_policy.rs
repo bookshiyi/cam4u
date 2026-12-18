@@ -9,7 +9,8 @@
 //! 迁移到 1.0 之前（0.13 + gpui-pre）这些测试会失败；升级后通过。
 //! 解析函数另外用 fixture 覆盖“旧版本被拒绝”的红灯路径和“1.0 被接受”的绿灯路径。
 //!
-//! 边界：只校验本包的 Cargo.toml 与已解析的 Cargo.lock。
+//! 边界：校验本包的 Cargo.toml、已解析的 Cargo.lock、`src/**` 的依赖收敛
+//! （`self_update` 只能在 `src/update.rs`）以及 `vendor/` 补丁版本。
 //! 其它 crate（含 `[dev-dependencies]`）通过 feature 合并重新启用 `gpui-pre`
 //! 时，官方 gpui 已经是 lock 里的可选依赖，lock 不会变化，这里也发现不了；
 //! 需要时用 `cargo tree -i gpui` 做人工核对。
@@ -525,4 +526,125 @@ version = "0.2.0"
 "#;
     let error = check_lock(lock).expect_err("gpui-fast 0.2 is a breaking core change");
     assert!(error.contains("0.1.23+"), "unexpected error: {error}");
+}
+
+/// Recursively collect every `.rs` file under `directory`.
+fn rust_files(directory: &std::path::Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) => panic!("read {}: {error}", directory.display()),
+        };
+        for entry in entries {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+#[test]
+fn self_update_is_confined_to_the_update_module() {
+    let root = repo_root();
+    let update_module = root.join("src/update.rs");
+    assert!(
+        fs::read_to_string(&update_module)
+            .expect("read src/update.rs")
+            .contains("self_update"),
+        "the update module should own the self_update dependency"
+    );
+
+    let mut offenders = Vec::new();
+    for file in rust_files(&root.join("src")) {
+        if file == update_module {
+            continue;
+        }
+        let source = fs::read_to_string(&file)
+            .unwrap_or_else(|error| panic!("read {}: {error}", file.display()));
+        if source.contains("self_update::") {
+            offenders.push(file.display().to_string());
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "self_update must stay behind crate::update; leaked into: {offenders:#?}"
+    );
+}
+
+/// Read `[package] version` from a Cargo manifest without pulling in a TOML parser.
+fn manifest_version(manifest: &str) -> &str {
+    let mut in_package = false;
+    for line in manifest.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+            continue;
+        }
+        if in_package
+            && let Some(rest) = line.strip_prefix("version = \"")
+            && let Some(version) = rest.split('"').next()
+        {
+            return version;
+        }
+    }
+    panic!("manifest [package] has no literal version");
+}
+
+/// True when `[patch.crates-io]` maps `nokhwa` to the vendored copy.
+fn patches_nokhwa_to_vendor(manifest: &str) -> bool {
+    let mut in_patch = false;
+    for line in manifest.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.starts_with('[') {
+            in_patch = line == "[patch.crates-io]";
+            continue;
+        }
+        if in_patch && line.starts_with("nokhwa") && line.contains("vendor/nokhwa") {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn vendor_patch_detection_ignores_comments() {
+    assert!(patches_nokhwa_to_vendor(
+        "[patch.crates-io]\nnokhwa = { path = \"vendor/nokhwa\" }\n"
+    ));
+    assert!(!patches_nokhwa_to_vendor(
+        "# see vendor/nokhwa/README.cam4u.md\n[dependencies]\nnokhwa = \"0.10\"\n"
+    ));
+}
+
+#[test]
+fn vendored_nokhwa_matches_the_locked_version() {
+    let manifest = read_repo_file("Cargo.toml");
+    assert!(
+        patches_nokhwa_to_vendor(&manifest),
+        "the macOS frame-rate fix must stay applied through the vendored patch"
+    );
+
+    let vendor = read_repo_file("vendor/nokhwa/Cargo.toml");
+    let vendored = manifest_version(&vendor);
+    let lock = read_repo_file("Cargo.lock");
+    let packages = lock_packages(&lock);
+    let locked = single_version(&packages, "nokhwa").expect("nokhwa is locked");
+    assert_eq!(
+        vendored, locked,
+        "vendor/nokhwa drifted from Cargo.lock; re-vendor the exact upstream version"
+    );
+
+    // The patch is only justified by the AVFoundation frame-rate filter fix.
+    let backend = read_repo_file("vendor/nokhwa/src/backends/capture/avfoundation.rs");
+    assert!(
+        backend.contains("x.format() == fourcc"),
+        "the vendored AVFoundation filter fix is missing"
+    );
 }

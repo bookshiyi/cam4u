@@ -33,7 +33,10 @@ pub fn decode_mjpeg(data: &[u8]) -> Result<DecodedFrame> {
 
     let width = u32::try_from(width).context("JPEG width overflow")?;
     let height = u32::try_from(height).context("JPEG height overflow")?;
-    let expected = width as usize * height as usize * 4;
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .context("JPEG frame size overflow")?;
     if pixels.len() != expected {
         bail!(
             "unexpected JPEG buffer size: got {}, expected {expected}",
@@ -80,7 +83,7 @@ pub fn mjpeg_payload(data: &[u8]) -> &[u8] {
 pub fn decode_yuyv(data: &[u8], width: u32, height: u32) -> Result<DecodedFrame> {
     let width_usize = width as usize;
     let height_usize = height as usize;
-    let stride = width_usize * 2;
+    let stride = width_usize.checked_mul(2).context("YUYV stride overflow")?;
     let needed = stride
         .checked_mul(height_usize)
         .context("YUYV buffer size overflow")?;
@@ -91,7 +94,14 @@ pub fn decode_yuyv(data: &[u8], width: u32, height: u32) -> Result<DecodedFrame>
         );
     }
 
-    let mut bgra = vec![0u8; width_usize * height_usize * 4];
+    let bgra_len = width_usize
+        .checked_mul(height_usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .context("YUYV frame size overflow")?;
+    let bgra_stride = width_usize
+        .checked_mul(4)
+        .context("YUYV output stride overflow")?;
+    let mut bgra = vec![0u8; bgra_len];
     let source = YuvPackedImage {
         yuy: &data[..needed],
         yuy_stride: stride as u32,
@@ -101,7 +111,7 @@ pub fn decode_yuyv(data: &[u8], width: u32, height: u32) -> Result<DecodedFrame>
     yuvutils_yuyv422_to_bgra(
         &source,
         &mut bgra,
-        (width_usize * 4) as u32,
+        bgra_stride as u32,
         YuvRange::Limited,
         YuvStandardMatrix::Bt601,
     )

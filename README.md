@@ -70,7 +70,9 @@ macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app
   - 设置面板的「重置」按钮会把相机控制恢复为驱动报告的默认值（不影响分辨率/格式/FPS）
   - 预览页信息条的分辨率 / 格式 / FPS 下拉框共享相机真实 capabilities；切换分辨率/格式时自动选择合法 FPS，不会产生相机不支持的组合
 - 截图：保存当前画面为 PNG
-- 录像：通过 ffmpeg 写成 MKV（MJPEG 直接 copy，其他格式编码为 H.264），不自己实现封装
+- 录像：通过 ffmpeg 写成 MKV（MJPEG 直接 copy，其他格式编码为 H.264），不自己实现封装；
+  相机掉线或采集线程退出时会先收尾并提示文件是否保存成功，快速开始/停止导致没有写入任何帧时
+  会删除空文件并提示「录像没有写入任何帧」
 - 自动 ROI + 条形码/二维码识别：使用 [zxing-cpp](https://crates.io/crates/zxing-cpp) 的上游检测器，后台 vision 线程异步分析
   - 检测器直接返回四角定位；检测框会拟合成真正的旋转矩形，已解码为绿色、只检测到候选但未解码为黄色；一维码再沿短边扩展到完整条码高度，而不是只框住扫描线附近
   - 识别成功后，内容字符串与底色框一起平行于条码长边（读取方向）旋转，贴着长边的上方或下方显示；长文本按当前画面可用宽度自动换行（最多 6 行，超出以省略号结尾），文字在图标左侧的文字列内居中；标签与检测框保持固定间距，空间不足时宁可被画面裁剪或跳过标签，也不会覆盖框线
@@ -139,11 +141,14 @@ just ci          # 按 CI 的阶梯顺序跑一遍（含发布链路的静态校
 just verify-inputs             # 只跑发布链路的静态校验（脚本语法、清单、workflow 引用）
 just lint-workflows            # 用 actionlint 检查 workflow 语义（需联网下载固定版本）
 just release-check v<version>  # 复现发布 tag 判定（tag 必须已存在）
-just run      # 启动应用
-just probe    # 相机/格式诊断
-just detect   # 识别坐标诊断 + 叠加图
-just release  # release 构建
+just run                       # 启动应用
+just probe                     # 相机/格式诊断
+just detect                    # 识别坐标诊断 + 叠加图
+just release                   # release 构建
 ```
+
+`just ci` / `just verify-inputs` 需要 `jq`、Python 3，以及 PyYAML 或 Ruby；缺少时
+`verify-inputs` 会直接报错而不是静默跳过。`just ci` 只构建宿主平台。
 
 ### 元素检查器
 
@@ -218,7 +223,8 @@ AppImage 由独立的 `appimage` job 在对应架构的 runner 上构建：
 
 | 资产 | 适用 |
 | --- | --- |
-| `cam4u-<triple>.tar.gz` | 通用压缩包，也是自更新使用的资产 |
+| `cam4u-<triple>.tar.gz` | Linux / macOS 压缩包，也是自更新使用的资产 |
+| `cam4u-<triple>.zip` | Windows 压缩包（内含 `cam4u.exe`），也是自更新使用的资产 |
 | `cam4u_<version>_amd64.deb` / `cam4u_<version>_arm64.deb` | Debian / Ubuntu |
 | `cam4u-<version>-1.x86_64.rpm` / `cam4u-<version>-1.aarch64.rpm` | Fedora / openSUSE / RHEL |
 | `cam4u-<version>-x86_64.AppImage` / `cam4u-<version>-aarch64.AppImage` | 免安装，单文件运行 |
@@ -239,6 +245,7 @@ deb / rpm 的 `libc6` / `glibc` 依赖带版本下限，数值由 `package-deb-r
 
 AUR 上是 `cam4u-bin`：直接安装 Release 里的预编译二进制，由
 `.github/workflows/publish-aur.yml` 在 tag 发布后渲染 PKGBUILD（版本号 + 资产 SHA-256）并推送。
+目前 PKGBUILD 只声明 `x86_64`；Linux arm64 请使用 Release 归档或 AppImage。
 只提供 `-bin` 不违反 AUR 规则（规则只要求预编译包必须带 `-bin` 后缀）；Arch 是滚动
 发行版，glibc 始终比构建机新，所以不需要再维护源码包。
 
@@ -351,7 +358,7 @@ Windows 侧除了 GitHub Release 的 zip 和 WinGet，还会提交到 Microsoft 
 > 跳过，Store 也不会自动重试。
 - `winapp` 首次运行会从 NuGet 拉 Windows SDK 的 BuildTools 并校验签名，所以
   `package` 环节需要网络。两个 CLI 的版本已在 workflow 里钉死；action 本身目前仍是
-  可移动的 tag（`@v0.3` / `@v1.1`），供应链加固时应改为 commit SHA。
+  可移动的 tag（`@v0.3` / `@v1.4`），供应链加固时应改为 commit SHA。
 - 通过商店安装的副本由商店自己更新，应用内的自动更新在这种安装方式下不可用
   （它没有权限改写 `WindowsApps` 下的文件）。
 
@@ -408,6 +415,7 @@ src/
 │   ├── control.rs          # ControlId / ControlValue / ControlInfo
 │   ├── detection.rs        # Detection / NormalizedRect / NormalizedQuad
 │   ├── frame.rs            # Frame 与 BGRA 校验
+│   ├── metrics.rs          # MetricsPoint / MetricsHistory（相机与应用共用的采样窗口）
 │   ├── recording.rs        # 录像状态与统计
 │   └── error.rs            # CaptureError / Issue（统一摘要、细节、建议）
 ├── capture/                # 采集适配器：nokhwa / ffmpeg
@@ -422,8 +430,8 @@ src/
 │   ├── fps.rs              # 平滑帧率
 │   ├── frame_size.rs       # 原始帧期望长度
 │   └── storage.rs          # 截图/录像输出路径
-├── platform/               # 平台/运行时观测
-│   ├── mod.rs              # MetricsPoint + MetricsHistory（相机与应用共用的采样/曲线窗口）
+├── platform/               # 平台/运行时观测（采样器；纯数据类型在 domain/metrics.rs）
+│   ├── mod.rs              # 模块声明与采样器导出
 │   ├── metrics.rs          # 每相机 CPU / 堆内存（tracking-allocator）
 │   └── app_metrics.rs      # 应用 FPS / CPU / GPU / RSS（Linux GPU 读 DRM fdinfo）
 ├── util.rs                 # 跨层小工具：环境变量、字节格式化、panic 文案
@@ -511,13 +519,17 @@ Canvas 绘制图像 + 绿色旋转框 + 随框旋转的识别文字
 4. **数据流**：`VisionWorker` 独立线程分析，结果随 `CameraSnapshot.detections` 交给 UI（不写回 `Frame`，因为分析可能落后于当前画面）；重叠的重复框/候选框会先合并，UI 再在条码长边上方或下方绘制识别内容（空间不足时换边，并夹在画面内）；长文本在当前画面可用宽度内尽量单行显示，超出才换行（最多 6 行）；文字和底色框沿长边旋转，底色严格包住文字并在框内居中。标签会避开所有检测框，保持固定间距；两侧都被占用时跳过标签，而不是遮住框线。
 5. **坐标**：`Detection.rect` 是裁剪到 0..1 的轴对齐外接框；`Detection.quad` 是实际旋转四角框，边缘点可能略超出 0..1，由 Canvas 绘制时裁剪。
 
+用真实相机验证各码制时，可以打开 [`docs/index.html`](docs/index.html)：
+单文件离线样本页，覆盖全部支持的条形码与二维码（生成方式见 `examples/barcode-page/README.md`）。
+
 测试覆盖：
 
 - `tests/barcode_decode.rs` 使用真实 Code 128 图片（`tests/fixtures/code128.png`）验证端到端识别；
 - 把条码缩小后嵌入 1280×720 画面，验证小目标识别；
 - 旋转 90° 后验证返回四角框是倾斜的，而不是横平竖直；
 - 极小/模糊条码不产生覆盖大半画面的假 ROI；
-- `domain/camera.rs` 的单元测试覆盖格式组合规则；`tests/domain_rules.rs` 覆盖控制值裁剪和帧校验，`tests/camera_registry.rs` 覆盖设备发现差量，不依赖硬件或 UI。
+- `domain/camera.rs` 的单元测试覆盖格式组合规则，`domain/frame.rs` 覆盖帧布局校验，
+  `domain/metrics.rs` 覆盖历史窗口；`tests/camera_registry.rs` 覆盖设备发现差量，不依赖硬件或 UI。
 - `tests/consistency.rs` 校验中英文文案 key 树、代码里的字面量 `t!` key、动态控件 key、
   README 架构树中的源文件列表、语言枚举与 locale 文件、模块依赖方向是否一致，
   防止文档、文案与分层漂移。

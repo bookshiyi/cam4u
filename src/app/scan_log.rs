@@ -21,6 +21,12 @@ use crate::domain::detection::{Detection, DetectionKind, ScanFormat};
 /// 同一目标离开画面多久后再次出现才记为新的一条。
 pub const DEDUP_WINDOW: Duration = Duration::from_secs(2);
 
+/// 写盘失败后的重试间隔。
+///
+/// 扫码日志由 UI 在每帧快照里观察；磁盘满或目录不可写时，如果每帧都重试
+/// 会产生持续的 syscall 和日志噪声。退避期间直接跳过，恢复后自动继续。
+const WRITE_RETRY_DELAY: Duration = Duration::from_secs(5);
+
 /// 日志位置：`CAM4U_SCAN_LOG` 优先，否则使用系统本地数据目录下的
 /// `cam4u/scan-events.jsonl`。
 pub fn scan_log_path() -> PathBuf {
@@ -112,6 +118,8 @@ pub struct ScanLog {
     path: PathBuf,
     file: Option<File>,
     deduper: ScanDeduper,
+    /// 上次写盘失败后的最早重试时间；之前不再尝试打开/写入。
+    retry_at: Option<Instant>,
 }
 
 impl ScanLog {
@@ -120,6 +128,7 @@ impl ScanLog {
             path,
             file: None,
             deduper: ScanDeduper::new(DEDUP_WINDOW),
+            retry_at: None,
         }
     }
 
@@ -130,6 +139,13 @@ impl ScanLog {
     /// 清空去重状态；重新打开开关时让当前画面里的码立即记录。
     pub fn reset(&mut self) {
         self.deduper = ScanDeduper::new(self.deduper.window);
+        self.retry_at = None;
+    }
+
+    /// 关闭文件句柄；关闭日志开关时调用，避免长期占用已删除/已轮转的文件。
+    pub fn close(&mut self) {
+        self.file = None;
+        self.retry_at = None;
     }
 
     /// 观察一帧中的单个检测；返回是否写入了新记录。
@@ -168,6 +184,10 @@ impl ScanLog {
         if !self.deduper.is_new(&key, now) {
             return Ok(false);
         }
+        // 上一个写入还在退避期内：跳过，等窗口结束再试。
+        if self.retry_at.is_some_and(|retry_at| now < retry_at) {
+            return Ok(false);
+        }
 
         let line = json!({
             "v": 1,
@@ -182,6 +202,19 @@ impl ScanLog {
         })
         .to_string();
 
+        if let Err(error) = self.write_line(&line) {
+            // 失败后关闭句柄并退避：目录不可写/磁盘满时不再每帧重试。
+            self.file = None;
+            self.retry_at = now.checked_add(WRITE_RETRY_DELAY);
+            return Err(error);
+        }
+        self.retry_at = None;
+        // 写盘成功后才标记已记录；失败时下一帧会重试同一目标。
+        self.deduper.mark(key, now);
+        Ok(true)
+    }
+
+    fn write_line(&mut self, line: &str) -> io::Result<()> {
         let file = match self.file.as_mut() {
             Some(file) => file,
             None => {
@@ -193,20 +226,34 @@ impl ScanLog {
                 {
                     fs::create_dir_all(parent)?;
                 }
-                self.file.insert(
-                    OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&self.path)?,
-                )
+                self.file.insert(open_append(&self.path)?)
             }
         };
         writeln!(file, "{line}")?;
-        file.flush()?;
-        // 写盘成功后才标记已记录；失败时下一帧会重试同一目标。
-        self.deduper.mark(key, now);
-        Ok(true)
+        file.flush()
     }
+}
+
+/// 以仅当前用户可读写的权限追加打开日志。
+fn open_append(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        // `mode` 只对新建文件生效；旧版本创建的文件也要收紧权限。
+        // 某些文件系统（FAT/FUSE）不支持 chmod，此时不应让整个日志写入失败。
+        if let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            log::debug!("scan log: could not tighten file permissions: {error}");
+        }
+    }
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -406,13 +453,132 @@ mod tests {
             log.record_at(&camera(), "Camera 0", &barcode, now, stamp())
                 .is_err()
         );
+        // 退避窗口内直接跳过，既不报错也不再产生 syscall。
+        assert!(
+            !log.record_at(
+                &camera(),
+                "Camera 0",
+                &barcode,
+                now + Duration::from_secs(1),
+                stamp()
+            )
+            .expect("backoff skips without error")
+        );
         fs::remove_dir(&path).expect("remove conflicting dir");
 
         assert!(
-            log.record_at(&camera(), "Camera 0", &barcode, now, stamp())
-                .expect("retry after fixing the path")
+            log.record_at(
+                &camera(),
+                "Camera 0",
+                &barcode,
+                now + WRITE_RETRY_DELAY,
+                stamp()
+            )
+            .expect("retry after the backoff window")
         );
         assert_eq!(lines(&path).len(), 1);
+    }
+
+    #[test]
+    fn a_persistent_failure_keeps_failing_after_each_backoff() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("scan-events.jsonl");
+        fs::create_dir(&path).expect("create conflicting dir");
+        let mut log = ScanLog::new(path);
+        let barcode = detection(ScanFormat::QrCode, "still-broken");
+        let now = Instant::now();
+
+        assert!(
+            log.record_at(&camera(), "Camera 0", &barcode, now, stamp())
+                .is_err()
+        );
+        assert!(
+            log.record_at(
+                &camera(),
+                "Camera 0",
+                &barcode,
+                now + WRITE_RETRY_DELAY,
+                stamp()
+            )
+            .is_err(),
+            "the error must reappear after the cooldown instead of being suppressed forever"
+        );
+    }
+
+    #[test]
+    fn closing_the_log_reopens_it_on_the_next_sighting() {
+        let (_directory, mut log) = temp_log();
+        let now = Instant::now();
+
+        assert!(
+            log.record_at(
+                &camera(),
+                "Camera 0",
+                &detection(ScanFormat::Ean13, "first"),
+                now,
+                stamp()
+            )
+            .expect("first")
+        );
+        log.close();
+        assert!(
+            log.record_at(
+                &camera(),
+                "Camera 0",
+                &detection(ScanFormat::Ean13, "second"),
+                now,
+                stamp()
+            )
+            .expect("after close")
+        );
+        assert_eq!(lines(log.path()).len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_log_with_loose_permissions_is_tightened() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("scan-events.jsonl");
+        fs::write(&path, "").expect("seed file");
+        fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("loosen");
+
+        let mut log = ScanLog::new(path.clone());
+        log.record_at(
+            &camera(),
+            "Camera 0",
+            &detection(ScanFormat::Ean13, "tighten"),
+            Instant::now(),
+            stamp(),
+        )
+        .expect("write");
+
+        let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_file_is_private_to_the_current_user() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_directory, mut log) = temp_log();
+        log.record_at(
+            &camera(),
+            "Camera 0",
+            &detection(ScanFormat::Ean13, "private"),
+            Instant::now(),
+            stamp(),
+        )
+        .expect("write");
+
+        let mode = fs::metadata(log.path())
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "scan payloads may contain sensitive data");
     }
 
     #[test]

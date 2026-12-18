@@ -23,7 +23,7 @@ use crate::domain::control::{ControlId, ControlValue};
 use crate::domain::detection::ScanFormats;
 
 pub use nokhwa::{initialize, list_cameras};
-pub use session::{CameraSnapshot, CaptureSession, SessionReaper};
+pub use session::{CameraSnapshot, CaptureSession, reap};
 pub use storage::{recording_path, snapshot_path};
 
 /// UI → 采集线程的命令。

@@ -35,13 +35,14 @@ use self::control_sliders::ControlSliders;
 use self::notices::RecordingSavedTotals;
 use self::registry::CameraRegistry;
 use self::scan_log::{ScanLog, scan_log_path};
-use crate::capture::{CameraSnapshot, CaptureSession, SessionReaper, list_cameras};
+use crate::capture::{CameraSnapshot, CaptureSession, list_cameras, reap};
 use crate::domain::camera::{CameraId, CameraInfo, CameraStatus, StreamFormat};
 use crate::domain::control::{ControlId, ControlValue};
 use crate::domain::detection::{ScanFormat, ScanFormats};
-use crate::domain::error::{CaptureResult, Issue, Severity};
+use crate::domain::error::{CaptureError, CaptureResult, Issue, Severity};
+use crate::domain::metrics::{MetricsHistory, MetricsPoint};
 use crate::domain::recording::RecordingSummary;
-use crate::platform::{MetricsHistory, MetricsPoint, app_metrics};
+use crate::platform::app_metrics;
 use crate::ui::metrics::format_gpu;
 use crate::util::{env_flag, format_bytes};
 use rust_i18n::t;
@@ -50,8 +51,7 @@ pub struct Cam4uApp {
     pub(crate) cameras: Vec<CameraTile>,
     /// 会话必须由应用持有；Drop 时会等待采集线程退出并关闭设备。
     pub(crate) sessions: BTreeMap<CameraId, CaptureSession>,
-    pub(crate) reaper: SessionReaper,
-    /// 已交给 reaper、但设备还没真正关闭的相机。
+    /// 已交给后台线程回收、但设备还没真正关闭的相机。
     ///
     /// 回收是异步的；在这段时间内重新打开同一个设备会拿到 "device busy"，
     /// 因此启动路径必须跳过这些 id，等回收完成后再由回调恢复。
@@ -118,7 +118,6 @@ impl Cam4uApp {
         let mut app = Self {
             cameras: Vec::new(),
             sessions: BTreeMap::new(),
-            reaper: SessionReaper::new(),
             reaping: BTreeSet::new(),
             preferred_formats: BTreeMap::new(),
             pending_retries: BTreeSet::new(),
@@ -147,20 +146,10 @@ impl Cam4uApp {
             enumeration_failed: false,
         };
 
-        let infos = match list_cameras() {
-            Ok(infos) => infos,
-            Err(error) => {
-                app.enumeration_failed = true;
-                app.report_issue_at(error.issue(), Severity::Warning);
-                Vec::new()
-            }
-        };
-        app.apply_scan(infos, true, cx);
-
-        // 定时检查热插拔/异常相机；设备集合或元信息变化时才重建。
+        // 设备枚举只保留这一条路径：启动时立即扫描一次，之后每 2 秒检查热插拔。
         //
         // 枚举会打开/查询 V4L2、Media Foundation、AVFoundation 设备，不能放在
-        // GPUI 主线程：设备多或驱动慢时，每 2 秒同步枚举会造成可见卡顿。
+        // GPUI 主线程：设备多或驱动慢时，同步枚举会推迟窗口的首帧渲染。
         // 这里和 app_metrics 一样使用独立线程，结果通过容量 1 的通道交给 UI。
         let (scan_tx, scan_rx) = async_channel::bounded(1);
         match std::thread::Builder::new()
@@ -168,30 +157,32 @@ impl Cam4uApp {
             .spawn(move || {
                 let mut panics = 0u64;
                 loop {
-                    std::thread::sleep(Duration::from_secs(2));
                     // 后端枚举在异常驱动上可能 panic；不能让热插拔检测静默停止。
-                    let result = match std::panic::catch_unwind(list_cameras) {
+                    match std::panic::catch_unwind(list_cameras) {
                         Ok(result) => {
                             panics = 0;
-                            result
+                            match scan_tx.try_send(result) {
+                                Ok(()) => {}
+                                // UI 暂时忙：丢掉这一轮扫描，不阻塞后台线程。
+                                Err(async_channel::TrySendError::Full(_)) => {}
+                                Err(async_channel::TrySendError::Closed(_)) => break,
+                            }
                         }
                         Err(payload) => {
                             panics += 1;
+                            let message = crate::util::panic_message(payload.as_ref());
                             if panics <= 3 {
-                                log::error!(
-                                    "camera scan panicked: {}",
-                                    crate::util::panic_message(payload.as_ref())
-                                );
+                                log::error!("camera scan panicked: {message}");
                             }
-                            continue;
+                            // 让 UI 也知道枚举已经坏掉，而不是只写日志；
+                            // auto_refresh 只在状态变化时提示一次。
+                            match scan_tx.try_send(Err(CaptureError::Enumerate(message))) {
+                                Ok(()) | Err(async_channel::TrySendError::Full(_)) => {}
+                                Err(async_channel::TrySendError::Closed(_)) => break,
+                            }
                         }
-                    };
-                    match scan_tx.try_send(result) {
-                        Ok(()) => {}
-                        // UI 暂时忙：丢掉这一轮扫描，不阻塞后台线程。
-                        Err(async_channel::TrySendError::Full(_)) => {}
-                        Err(async_channel::TrySendError::Closed(_)) => break,
                     }
+                    std::thread::sleep(Duration::from_secs(2));
                 }
             }) {
             Ok(_) => {}
@@ -322,20 +313,27 @@ impl Cam4uApp {
             let camera_name = self.cameras[index].info.short_name().to_string();
             let now = Instant::now();
             for detection in snapshot.detections.iter() {
-                if let Err(error) = self.scan_log.record(id, &camera_name, detection, now) {
-                    if self.scan_log_error_reported {
-                        log::debug!("scan log write failed: {error}");
-                    } else {
-                        log::warn!("scan log write failed: {error}");
-                        self.scan_log_error_reported = true;
-                        let path = self.scan_log.path().display().to_string();
-                        self.report_issue(
-                            Issue::warning(
-                                t!("scan.log_write_failed"),
-                                t!("scan.log_write_failed_detail", path = path, error = error),
-                            )
-                            .with_hint(t!("scan.log_write_failed_hint")),
-                        );
+                match self.scan_log.record(id, &camera_name, detection, now) {
+                    // 每次连续失败只提示一次；一次成功写入说明目录/磁盘已恢复，
+                    // 之后再次失败会重新提示。退避在 ScanLog 内完成，避免每帧
+                    // 重复 syscall / 重复通知。
+                    Ok(true) => self.scan_log_error_reported = false,
+                    Ok(false) => {}
+                    Err(error) => {
+                        if self.scan_log_error_reported {
+                            log::debug!("scan log write failed: {error}");
+                        } else {
+                            log::warn!("scan log write failed: {error}");
+                            self.scan_log_error_reported = true;
+                            let path = self.scan_log.path().display().to_string();
+                            self.report_issue(
+                                Issue::warning(
+                                    t!("scan.log_write_failed"),
+                                    t!("scan.log_write_failed_detail", path = path, error = error),
+                                )
+                                .with_hint(t!("scan.log_write_failed_hint")),
+                            );
+                        }
                     }
                 }
             }
@@ -348,9 +346,10 @@ impl Cam4uApp {
 
         // 用户在相机还在打开（Connecting）时选了格式，但打开最终失败：
         // 现在拿到 Error 状态，按新格式重连一次。若打开成功则丢弃标记，
-        // 排队的 SetFormat 命令会正常切换。
-        if self.pending_retries.remove(id)
-            && self.tile(id).is_some_and(|tile| tile.status().is_error())
+        // 排队的 SetFormat 命令会正常切换；仍在 Connecting 时保留标记，
+        // 因为打开失败会先发布 capabilities、再发布 Error 两次独立的唤醒。
+        if let Some(status) = self.tile(id).map(|tile| tile.status().clone())
+            && actions::consume_pending_retry(&status, &mut self.pending_retries, id)
         {
             self.retry_camera(id, cx);
             return;
@@ -445,11 +444,8 @@ impl Cam4uApp {
         }
 
         // 会话的 join 可能等待驱动返回，交给后台 reaper，避免冻结 UI。
-        if let Some(reaped) = self
-            .sessions
-            .remove(device)
-            .map(|session| self.reaper.reap(session))
-        {
+        if let Some(session) = self.sessions.remove(device) {
+            let reaped = reap(session);
             self.reaping.insert(device.clone());
             let id = device.clone();
             cx.spawn(async move |this, cx| {
@@ -675,6 +671,9 @@ impl Cam4uApp {
             self.scan_log_error_reported = false;
             self.scan_log.reset();
             log::info!("scan log enabled: {}", self.scan_log.path().display());
+        } else {
+            // 关闭时释放句柄：外部轮转/删除文件后不会继续写旧 inode。
+            self.scan_log.close();
         }
         cx.notify();
     }
@@ -784,16 +783,13 @@ impl Cam4uApp {
                 known.len(),
                 infos.len()
             );
-            self.apply_scan(infos, false, cx);
+            self.apply_scan(infos, cx);
         }
     }
 
-    fn apply_scan(
-        &mut self,
-        infos: Vec<CameraInfo>,
-        remove_live_missing: bool,
-        cx: &mut Context<Self>,
-    ) {
+    fn apply_scan(&mut self, infos: Vec<CameraInfo>, cx: &mut Context<Self>) {
+        // 仍在出流的相机不会因为一次枚举抖动被移除；真正掉线后采集线程会进入
+        // Error，下一轮扫描再清理。
         let live: BTreeSet<CameraId> = self
             .cameras
             .iter()
@@ -801,9 +797,7 @@ impl Cam4uApp {
             .map(|tile| tile.info.id.clone())
             .collect();
 
-        let diff = self
-            .registry
-            .apply_scan(infos, |id| !remove_live_missing && live.contains(id));
+        let diff = self.registry.apply_scan(infos, |id| live.contains(id));
         if !(diff.added.is_empty() && diff.updated.is_empty() && diff.removed.is_empty()) {
             log::debug!(
                 "camera scan diff: +{:?} ~{:?} -{:?}",

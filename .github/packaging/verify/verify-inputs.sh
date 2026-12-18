@@ -185,9 +185,17 @@ begin
 #    都能带着全绿门禁进构建，最后被商店拒绝。
 tmp_msix="$(mktemp -d)"
 trap 'rm -rf "$tmp_msix"' EXIT
+# 先拿到目标列表：jq 缺失或 targets.json 不可读时显式报错，不让 while 空跑成“通过”。
+windows_targets="$(jq -r '.[] | select(.platform == "windows") | .target' \
+    "$root/.github/packaging/targets.json" 2>/dev/null)" || windows_targets=""
+if [ -z "$windows_targets" ]; then
+    err "cannot read Windows targets from targets.json (jq is required)"
+fi
 msix_failed=0
+msix_targets=0
 while IFS= read -r target; do
     [ -n "$target" ] || continue
+    msix_targets=$((msix_targets + 1))
     : > "$tmp_msix/cam4u.exe"
     if ! MSSTORE_IDENTITY_NAME=Cam4u \
          MSSTORE_PUBLISHER='CN=00000000-0000-0000-0000-000000000000' \
@@ -267,13 +275,15 @@ PY
         err "MSIX staging for $target did not contain cam4u.exe"
         msix_failed=1
     fi
-done < <(jq -r '.[] | select(.platform == "windows") | .target' \
-    "$root/.github/packaging/targets.json")
+done <<< "$windows_targets"
 
+if [ "$msix_targets" -eq 0 ]; then
+    err "targets.json has no Windows target; the MSIX check would be a no-op"
+fi
 if [ "$msix_failed" -ne 0 ]; then
     err "one or more MSIX manifests are invalid"
 fi
-note "MSIX manifests render and are semantically valid"
+note "MSIX manifests render and are semantically valid ($msix_targets targets)"
 
 begin
 # 9. MSIX 图标母版。winapp 的 update-assets 按 SVG 的 viewBox / width 渲染，

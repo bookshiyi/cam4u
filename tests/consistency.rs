@@ -10,7 +10,7 @@
 //! (`locales/en/control.en.yml`, ...), so the checks merge every file in a
 //! language directory before comparing keys.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -413,76 +413,121 @@ fn split_top_level(group: &str) -> Vec<&str> {
     parts
 }
 
-/// 从架构树里收集 `.rs` 文件名（不含 `mod.rs`）及其出现次数。
+/// Parse the README architecture tree into full `src/...` file paths.
 ///
-/// 树形图只用于总览，`mod.rs` 由所在目录代表，因此不参与比较；
-/// 其他文件用多重集合比较，能同时发现新增、删除、重命名和重复条目。
-fn architecture_source_files(architecture: &str) -> BTreeMap<String, usize> {
-    let mut files = BTreeMap::new();
-    for line in architecture.lines() {
-        let Some((_, entry)) = line.split_once("── ") else {
-            continue;
-        };
-        let token = entry.split_whitespace().next().unwrap_or_default();
-        let Some(stem) = token.strip_suffix(".rs") else {
-            continue;
-        };
-        if stem != "mod" {
-            *files.entry(stem.to_string()).or_default() += 1;
-        }
-    }
-    files
-}
-
-fn source_file_stems(directory: &Path) -> BTreeMap<String, usize> {
+/// The tree uses four columns per nesting level (`├── ` at the top, `│   ├── `
+/// below). `mod.rs` is represented by its directory and is skipped; every other
+/// file is compared by full relative path, so moves and duplicate entries fail.
+fn architecture_source_paths(architecture: &str) -> Vec<String> {
     let mut paths = Vec::new();
-    rust_files(directory, &mut paths);
-
-    let mut files = BTreeMap::new();
-    for path in paths {
-        let stem = path
-            .file_stem()
-            .expect("Rust file has a stem")
-            .to_string_lossy()
-            .to_string();
-        if stem != "mod" {
-            *files.entry(stem).or_default() += 1;
+    let mut stack: Vec<String> = Vec::new();
+    let mut inside = false;
+    for line in architecture.lines() {
+        if !inside {
+            inside = line.trim() == "src/";
+            continue;
+        }
+        if line.trim() == "```" {
+            break;
+        }
+        let Some((prefix, entry)) = line.split_once("── ") else {
+            continue;
+        };
+        let depth = prefix.chars().count() / 4 + 1;
+        let token = entry.split_whitespace().next().unwrap_or_default();
+        let name = token.trim_end_matches('/');
+        if name.is_empty() {
+            continue;
+        }
+        while stack.len() >= depth {
+            stack.pop();
+        }
+        stack.push(name.to_string());
+        if token.ends_with(".rs") && name != "mod.rs" {
+            paths.push(format!("src/{}", stack.join("/")));
         }
     }
-    files
+    paths.sort();
+    paths
 }
 
-fn architecture_entries(architecture: &str) -> BTreeSet<&str> {
+fn source_file_paths(root: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    rust_files(&root.join("src"), &mut files);
+    let mut paths: Vec<String> = files
+        .into_iter()
+        .filter(|path| path.file_name().is_some_and(|name| name != "mod.rs"))
+        .map(|path| {
+            path.strip_prefix(root)
+                .expect("source file under the repo root")
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// Top-level entries of the README tree (modules plus crate roots).
+fn architecture_top_entries(architecture: &str) -> BTreeSet<&str> {
     architecture
         .lines()
         .filter_map(|line| {
-            let (_, entry) = line.split_once("── ")?;
-            let entry = entry.split_whitespace().next()?;
-            Some(entry.trim_end_matches('/').trim_end_matches(".rs"))
+            let entry = line
+                .strip_prefix("├── ")
+                .or_else(|| line.strip_prefix("└── "))?;
+            let token = entry.split_whitespace().next()?;
+            let name = token.trim_end_matches('/').trim_end_matches(".rs");
+            (!matches!(name, "lib" | "main")).then_some(name)
         })
         .collect()
+}
+
+fn readme_architecture(root: &Path) -> String {
+    let readme = fs::read_to_string(root.join("README.md")).expect("read README.md");
+    readme
+        .split("## 架构")
+        .nth(1)
+        .expect("README.md has a 架构 section")
+        .split("\n## ")
+        .next()
+        .expect("architecture section is terminated")
+        .to_string()
 }
 
 #[test]
 fn locale_files_have_matching_key_trees() {
     let root = repo_root();
-    let english = locale_tree(&root.join("locales/en"));
-    let chinese = locale_tree(&root.join("locales/zh-CN"));
+    let mut trees = Language::ALL.iter().map(|language| {
+        (
+            *language,
+            locale_tree(&root.join("locales").join(language.locale())),
+        )
+    });
+    let (reference_language, reference) = trees.next().expect("at least one language");
 
-    assert_eq!(
-        english.all, chinese.all,
-        "locales/en/ and locales/zh-CN/ must keep the same key tree"
-    );
-    assert_eq!(
-        english.leaves, chinese.leaves,
-        "locales/en/ and locales/zh-CN/ must keep the same string keys"
-    );
+    for (language, tree) in trees {
+        assert_eq!(
+            reference.all,
+            tree.all,
+            "locales/{}/ and locales/{}/ must keep the same key tree",
+            reference_language.locale(),
+            language.locale()
+        );
+        assert_eq!(
+            reference.leaves,
+            tree.leaves,
+            "locales/{}/ and locales/{}/ must keep the same string keys",
+            reference_language.locale(),
+            language.locale()
+        );
+    }
 }
 
 #[test]
 fn every_language_has_a_locale_directory() {
     let root = repo_root();
-    for language in [Language::En, Language::ZhCn] {
+    for language in Language::ALL {
         let path = root.join("locales").join(language.locale());
         assert!(
             path.is_dir(),
@@ -500,6 +545,30 @@ fn every_language_has_a_locale_directory() {
             path.display()
         );
     }
+}
+
+#[test]
+fn every_locale_directory_maps_to_a_language() {
+    let root = repo_root();
+    let directory = root.join("locales");
+    let mut found = 0;
+    for entry in fs::read_dir(&directory)
+        .unwrap_or_else(|error| panic!("read {}: {error}", directory.display()))
+    {
+        let path = entry.expect("locale entry").path();
+        if !path.is_dir() {
+            continue;
+        }
+        found += 1;
+        let name = path.file_name().expect("locale dir name").to_string_lossy();
+        assert!(
+            Language::ALL
+                .iter()
+                .any(|language| language.locale() == name),
+            "locales/{name}/ is loaded by rust-i18n but missing from Language::ALL"
+        );
+    }
+    assert!(found > 0, "locales/ has no language directory");
 }
 
 #[test]
@@ -576,35 +645,51 @@ fn dependency_scanner_expands_grouped_imports() {
     );
 }
 
-fn readme_architecture(root: &Path) -> String {
-    let readme = fs::read_to_string(root.join("README.md")).expect("read README.md");
-    readme
-        .split("## 架构")
-        .nth(1)
-        .expect("README.md has a 架构 section")
-        .split("\n## ")
-        .next()
-        .expect("architecture section is terminated")
-        .to_string()
-}
-
 #[test]
-fn readme_architecture_lists_every_top_level_module() {
+fn readme_architecture_lists_exactly_the_real_modules() {
     let root = repo_root();
     let modules = lib_modules(&root);
     assert!(!modules.is_empty(), "src/lib.rs declares no modules");
 
     let architecture = readme_architecture(&root);
-    let entries = architecture_entries(&architecture);
-
-    let missing: Vec<_> = modules
-        .iter()
-        .filter(|module| !entries.contains(module.as_str()))
+    let documented: BTreeSet<String> = architecture_top_entries(&architecture)
+        .into_iter()
+        .map(str::to_string)
         .collect();
 
+    let missing: Vec<_> = modules.difference(&documented).collect();
+    let extra: Vec<_> = documented.difference(&modules).collect();
     assert!(
-        missing.is_empty(),
-        "README.md architecture section is missing top-level modules: {missing:?}"
+        missing.is_empty() && extra.is_empty(),
+        "README.md architecture modules drifted from src/lib.rs: missing={missing:?} extra={extra:?}"
+    );
+}
+
+#[test]
+fn architecture_parsers_ignore_nested_entries() {
+    let tree = "src/
+├── main.rs
+├── update.rs
+├── app/
+│   ├── mod.rs
+│   └── update.rs
+└── util.rs
+";
+    assert_eq!(
+        architecture_top_entries(tree),
+        ["app", "update", "util"].into_iter().collect()
+    );
+    assert_eq!(
+        architecture_source_paths(tree),
+        [
+            "src/app/update.rs",
+            "src/main.rs",
+            "src/update.rs",
+            "src/util.rs"
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>()
     );
 }
 
@@ -614,8 +699,8 @@ fn readme_architecture_lists_every_source_file() {
     let architecture = readme_architecture(&root);
 
     assert_eq!(
-        architecture_source_files(&architecture),
-        source_file_stems(&root.join("src")),
+        architecture_source_paths(&architecture),
+        source_file_paths(&root),
         "README.md architecture tree drifted from src/**/*.rs"
     );
 }
@@ -632,8 +717,8 @@ fn module_dependencies_follow_the_layering() {
             &["capture", "domain", "platform", "util", "vision"],
         ),
         ("vision", &["domain", "util", "vision"]),
-        ("platform", &["platform", "util"]),
-        ("ui", &["platform", "ui", "util"]),
+        ("platform", &["domain", "platform", "util"]),
+        ("ui", &["domain", "ui", "util"]),
         ("update", &["domain", "update", "util"]),
         (
             "app",

@@ -7,7 +7,7 @@ use gpui_kit::{AnyElement, Hsla, SharedString, div, prelude::*, px};
 
 use crate::ui::theme;
 
-use crate::platform::{MetricsHistory, MetricsPoint};
+use crate::domain::metrics::{MetricsHistory, MetricsPoint};
 use crate::util::{BYTES_PER_MIB, format_bytes};
 
 /// 指标卡片的展示属性。

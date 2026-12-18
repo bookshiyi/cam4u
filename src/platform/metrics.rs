@@ -129,7 +129,7 @@ impl CameraMetrics {
     }
 
     /// 最近一次采样得到的 CPU 占用率（百分比）。
-    pub fn cpu_percent(&self) -> f32 {
+    fn cpu_percent(&self) -> f32 {
         f32::from_bits(self.cpu_percent_bits.load(Ordering::Relaxed))
     }
 
