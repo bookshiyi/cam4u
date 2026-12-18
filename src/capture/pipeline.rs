@@ -200,9 +200,7 @@ pub(super) fn run(
     match result {
         Ok(Ok(())) => {}
         Ok(Err(error)) if !stop.load(Ordering::Relaxed) => {
-            // 录像会在函数末尾统一收尾；这里先收敛状态，否则 UI 会一直
-            // 认为该相机仍在录像，全局录像和更新入口都会永久卡住。
-            publisher.set_recording(RecordingState::Idle);
+            // 录像会在函数末尾统一收尾（成功置 Idle，失败置 Error）。
             // 打开相机失败时保留 `CaptureError` 的结构化摘要/建议；
             // 其他采集错误（取帧、解码等）用带相机名的通用文案。
             let issue = match error.downcast_ref::<CaptureError>() {
@@ -232,7 +230,6 @@ pub(super) fn run(
             );
         }
         Err(payload) if !stop.load(Ordering::Relaxed) => {
-            publisher.set_recording(RecordingState::Idle);
             let detail = panic_message(payload.as_ref());
             let issue = Issue::error(
                 t!("capture.thread_exited", camera = info.short_name()),
@@ -763,7 +760,10 @@ fn capture_loop(
                 )
                 .with_hint(t!("capture.recording_interrupted_hint")),
             );
-            finish_leftover_recording(runtime.recorder.take(), publisher, info);
+            // 中断错误已经上报；这里只回收进程并尽量保留已写入的文件，
+            // 不再重复发「空录像」或「未收尾」通知，状态保持 Error。
+            salvage_interrupted_recording(runtime.recorder.take(), publisher, info);
+            publisher.set_recording(RecordingState::Error);
         }
 
         // 分析走独立线程，队列容量为 1；采集线程按 10Hz 提交，工作线程忙时直接
@@ -807,6 +807,27 @@ fn capture_loop(
             vision_elapsed,
             publish_started.elapsed(),
             loop_started.elapsed(),
+        );
+    }
+}
+
+/// 写入过程中已经上报 `recording_interrupted`：静默回收进程，已写入的帧尽量保留。
+fn salvage_interrupted_recording(
+    recorder: Option<FfmpegRecorder>,
+    publisher: &FramePublisher,
+    info: &CameraInfo,
+) {
+    let Some(active) = recorder else {
+        return;
+    };
+    if active.frames() == 0 {
+        active.discard();
+        return;
+    }
+    if let Err(error) = finish_recording(active, publisher, info) {
+        log::debug!(
+            "camera {}: interrupted recording could not be finalized: {error:#}",
+            info.name
         );
     }
 }

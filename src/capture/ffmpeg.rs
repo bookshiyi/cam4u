@@ -110,7 +110,8 @@ fn candidate_dirs(path_var: Option<OsString>) -> Vec<PathBuf> {
 fn search_summary() -> String {
     #[cfg(unix)]
     {
-        let home = dirs::home_dir();
+        // 根目录（容器里的 HOME=/）缩写成 `~/` 会把 /usr/bin 显示成 ~/usr/bin。
+        let home = dirs::home_dir().filter(|home| home.parent().is_some());
         let parts: Vec<String> = candidate_dirs(None)
             .into_iter()
             .map(|dir| {
@@ -178,7 +179,7 @@ mod tests {
         assert!(dirs.contains(&PathBuf::from(LAST_FIXED_DIR)));
 
         let summary = search_summary();
-        let home = dirs::home_dir();
+        let home = dirs::home_dir().filter(|home| home.parent().is_some());
         for dir in candidate_dirs(None) {
             let display = home
                 .as_deref()

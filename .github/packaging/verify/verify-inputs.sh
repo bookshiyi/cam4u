@@ -33,13 +33,6 @@ yaml_parse() {
     fi
 }
 
-# jq 用来从 targets.json 派生 MSIX 目标；缺失时进程替换会静默失败，
-# 让整段检查打印 ok 却什么都没验。必须显式失败。
-if ! command -v jq >/dev/null 2>&1; then
-    echo "::error::jq is required for the release-input checks" >&2
-    exit 1
-fi
-
 if python3 -c 'import yaml' >/dev/null 2>&1; then
     yaml_parser=python
 elif command -v ruby >/dev/null 2>&1; then
@@ -192,6 +185,12 @@ begin
 #    都能带着全绿门禁进构建，最后被商店拒绝。
 tmp_msix="$(mktemp -d)"
 trap 'rm -rf "$tmp_msix"' EXIT
+# 先拿到目标列表：jq 缺失或 targets.json 不可读时显式报错，不让 while 空跑成“通过”。
+windows_targets="$(jq -r '.[] | select(.platform == "windows") | .target' \
+    "$root/.github/packaging/targets.json" 2>/dev/null)" || windows_targets=""
+if [ -z "$windows_targets" ]; then
+    err "cannot read Windows targets from targets.json (jq is required)"
+fi
 msix_failed=0
 msix_targets=0
 while IFS= read -r target; do
@@ -276,8 +275,7 @@ PY
         err "MSIX staging for $target did not contain cam4u.exe"
         msix_failed=1
     fi
-done < <(jq -r '.[] | select(.platform == "windows") | .target' \
-    "$root/.github/packaging/targets.json")
+done <<< "$windows_targets"
 
 if [ "$msix_targets" -eq 0 ]; then
     err "targets.json has no Windows target; the MSIX check would be a no-op"

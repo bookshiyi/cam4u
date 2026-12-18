@@ -580,18 +580,54 @@ fn self_update_is_confined_to_the_update_module() {
 
 /// Read `[package] version` from a Cargo manifest without pulling in a TOML parser.
 fn manifest_version(manifest: &str) -> &str {
-    manifest
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("version = \""))
-        .and_then(|rest| rest.split('"').next())
-        .expect("manifest has a package version")
+    let mut in_package = false;
+    for line in manifest.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+            continue;
+        }
+        if in_package
+            && let Some(rest) = line.strip_prefix("version = \"")
+            && let Some(version) = rest.split('"').next()
+        {
+            return version;
+        }
+    }
+    panic!("manifest [package] has no literal version");
+}
+
+/// True when `[patch.crates-io]` maps `nokhwa` to the vendored copy.
+fn patches_nokhwa_to_vendor(manifest: &str) -> bool {
+    let mut in_patch = false;
+    for line in manifest.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.starts_with('[') {
+            in_patch = line == "[patch.crates-io]";
+            continue;
+        }
+        if in_patch && line.starts_with("nokhwa") && line.contains("vendor/nokhwa") {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn vendor_patch_detection_ignores_comments() {
+    assert!(patches_nokhwa_to_vendor(
+        "[patch.crates-io]\nnokhwa = { path = \"vendor/nokhwa\" }\n"
+    ));
+    assert!(!patches_nokhwa_to_vendor(
+        "# see vendor/nokhwa/README.cam4u.md\n[dependencies]\nnokhwa = \"0.10\"\n"
+    ));
 }
 
 #[test]
 fn vendored_nokhwa_matches_the_locked_version() {
     let manifest = read_repo_file("Cargo.toml");
     assert!(
-        manifest.contains("vendor/nokhwa"),
+        patches_nokhwa_to_vendor(&manifest),
         "the macOS frame-rate fix must stay applied through the vendored patch"
     );
 
