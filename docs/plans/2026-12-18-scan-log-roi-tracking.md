@@ -22,6 +22,8 @@ struct Target {
     identity: ScanKey,      // 已解码身份：相机 + 类型 + 码制 + 内容
     rect: NormalizedRect,   // 上一次看到的归一化外接框（随移动更新）
     last_seen: Instant,
+    last_decoded: Instant,  // 最近一次以已解码状态出现；同分时优先续命
+    touched: bool,          // 本帧是否已被解码结果匹配（同帧一对一）
 }
 
 struct ScanDeduper {
@@ -64,6 +66,13 @@ struct ScanDeduper {
 | `README.md` | 更新扫码日志去重说明 |
 | `docs/plans/2026-12-18-scan-event-log.md` | 添加后续更新指向本文 |
 | `docs/plans/2026-12-18-scan-log-roi-tracking.md` | 本计划 |
+
+## 局限
+
+- 两个内容相同、距离小于空间阈值的码会被视为同一个目标；只有超出阈值才会各自记录。
+- 如果旧目标离开后，同一位置持续存在一个不会解码的无关黄框，系统无法区分它和原目标退化，
+  会继续视为同一目标；一旦该位置解码出另一个身份，旧目标会被替换。这是仅靠 ROI 无法携带
+  身份信息时的固有限制。
 
 ## TDD 测试清单
 
