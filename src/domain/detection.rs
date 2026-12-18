@@ -157,23 +157,8 @@ impl NormalizedQuad {
 
     /// 点是否落在凸四角框内（含边界）。
     pub fn contains(self, point: NormalizedPoint) -> bool {
-        let points = self.points();
-        let mut positive = false;
-        let mut negative = false;
-        for index in 0..4 {
-            let a = points[index];
-            let b = points[(index + 1) % 4];
-            let cross = (b.x - a.x) * (point.y - a.y) - (b.y - a.y) * (point.x - a.x);
-            if cross > 1e-5 {
-                positive = true;
-            } else if cross < -1e-5 {
-                negative = true;
-            }
-            if positive && negative {
-                return false;
-            }
-        }
-        true
+        let points = self.points().map(|point| (point.x, point.y));
+        convex_quad_contains(&points, point.x, point.y)
     }
 
     pub fn bounding_rect(self) -> NormalizedRect {
@@ -202,6 +187,28 @@ impl NormalizedQuad {
         }
         .clamped()
     }
+}
+
+/// 点是否落在同一坐标系下的凸四边形内（含边界）。
+///
+/// 只做叉积符号判断，因此同样适用于把归一化坐标换成屏幕像素后的标签四角。
+pub(crate) fn convex_quad_contains(points: &[(f32, f32); 4], x: f32, y: f32) -> bool {
+    let mut positive = false;
+    let mut negative = false;
+    for index in 0..4 {
+        let (ax, ay) = points[index];
+        let (bx, by) = points[(index + 1) % 4];
+        let cross = (bx - ax) * (y - ay) - (by - ay) * (x - ax);
+        if cross > 1e-5 {
+            positive = true;
+        } else if cross < -1e-5 {
+            negative = true;
+        }
+        if positive && negative {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn sub(to: NormalizedPoint, from: NormalizedPoint) -> (f32, f32) {
