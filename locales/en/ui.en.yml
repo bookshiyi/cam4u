@@ -155,5 +155,26 @@ app:
   recording_stopped_removed_detail: "The active recording was closed because the preview was removed."
   recording_stopped_removed_hint: "Check the cam4u folder in your Pictures directory for the video file."
 
+app_settings:
+  open: "App settings"
+  title: "App settings"
+  webhook_label: "Scan webhook URL"
+  webhook_placeholder: "http://127.0.0.1:8765/hook"
+  webhook_hint: "New scan results are sent by HTTP POST as JSON. Leave empty to turn off."
+  test_service_open: "Open test service"
+  test_service_tooltip: "Start a local test receiver, fill in its URL above, and open the debug page"
+  test_service_hint: "Tries 127.0.0.1:8765 (next free port if busy) and opens a loopback-only debug page."
+  test_service_failed: "Could not start the test service: %{error}"
+  webhook_start_failed: "Could not start the scan webhook worker"
+  webhook_restart_failed: "Could not apply the scan webhook settings: %{error}"
+  webhook_restore_failed: "Could not restore the previous settings: %{error}"
+  include_image: "Include full camera frame"
+  include_image_tooltip: "Attach the full PNG frame as base64 when a scan result is pushed"
+  include_image_hint: "Adds image { mime, width, height, data_base64 } to the JSON body. Encoding runs in the background."
+  cancel: "Cancel"
+  save: "Save"
+  invalid_url: "Enter an http:// or https:// URL, or leave it empty."
+  save_failed: "Could not save settings: %{error}"
+
 util:
   unknown_panic: "unknown error"

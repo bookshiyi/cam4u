@@ -706,6 +706,24 @@ fn readme_architecture_lists_every_source_file() {
 }
 
 #[test]
+fn lib_docs_cover_every_top_level_module() {
+    let root = repo_root();
+    let lib = fs::read_to_string(root.join("src/lib.rs")).expect("read src/lib.rs");
+    let docs: String = lib
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("//!").map(str::trim))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for module in lib_modules(&root) {
+        let marker = format!("[`{module}`]");
+        assert!(
+            docs.contains(&marker),
+            "src/lib.rs layering docs should describe {marker}"
+        );
+    }
+}
+
+#[test]
 fn module_dependencies_follow_the_layering() {
     // Keep this table in sync with the intended layering in src/lib.rs. `capture`
     // composes the vision worker and platform metrics; `app` is the composition
@@ -720,10 +738,26 @@ fn module_dependencies_follow_the_layering() {
         ("platform", &["domain", "platform", "util"]),
         ("ui", &["domain", "ui", "util"]),
         ("update", &["domain", "update", "util"]),
+        ("settings", &["settings", "util"]),
+        ("test_service", &["domain", "test_service"]),
+        ("overlay", &["domain", "overlay"]),
+        ("webhook", &["domain", "overlay", "settings", "webhook"]),
         (
             "app",
             &[
-                "app", "capture", "domain", "i18n", "platform", "ui", "update", "util", "vision",
+                "app",
+                "capture",
+                "domain",
+                "i18n",
+                "overlay",
+                "platform",
+                "settings",
+                "test_service",
+                "ui",
+                "update",
+                "util",
+                "vision",
+                "webhook",
             ],
         ),
         ("i18n", &["i18n"]),

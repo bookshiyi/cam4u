@@ -16,6 +16,7 @@ use super::Cam4uApp;
 use super::camera_tile::CameraTile;
 use crate::capture::{recording_path, snapshot_path};
 use crate::domain::camera::{CameraId, CameraStatus};
+use crate::domain::detection::Detection;
 use crate::domain::error::{Issue, io_hint};
 use crate::domain::frame::swap_red_blue;
 use crate::util::panic_message;
@@ -69,6 +70,7 @@ struct SnapshotJob {
     camera: String,
     path: PathBuf,
     image: Arc<RenderImage>,
+    detections: Arc<Vec<Detection>>,
 }
 
 impl Cam4uApp {
@@ -308,6 +310,7 @@ fn snapshot_job(tile: &CameraTile) -> Option<SnapshotJob> {
         camera: tile.info.short_name().to_string(),
         path: snapshot_path(tile.info.index),
         image: tile.image()?,
+        detections: tile.detections(),
     })
 }
 
@@ -341,6 +344,7 @@ fn write_snapshot_job(job: SnapshotJob) -> Result<PathBuf, Issue> {
         camera,
         path,
         image,
+        detections,
     } = job;
     let size = image.size(0);
     let width = u32::try_from(size.width.0).map_err(|_| {
@@ -359,11 +363,11 @@ fn write_snapshot_job(job: SnapshotJob) -> Result<PathBuf, Issue> {
         return Err(no_frame_issue(&camera));
     };
 
-    // 只保留编码需要的 RGBA 副本，尽早释放上一帧的 Arc。
+    // 只保留编码需要的 BGRA 副本，尽早释放上一帧的 Arc。
     let mut pixels = bytes.to_vec();
     drop(image);
 
-    write_snapshot_png(&camera, width, height, &mut pixels, &path)?;
+    write_snapshot_png(&camera, width, height, &mut pixels, &detections, &path)?;
     Ok(path)
 }
 
@@ -372,6 +376,7 @@ fn write_snapshot_png(
     width: u32,
     height: u32,
     pixels: &mut [u8],
+    detections: &[Detection],
     path: &Path,
 ) -> Result<(), Issue> {
     if let Some(parent) = path.parent()
@@ -385,22 +390,43 @@ fn write_snapshot_png(
         return Err(issue);
     }
 
-    // RenderImage 内部是 BGRA；PNG 需要 RGBA。交换在后台线程完成。
-    swap_red_blue(pixels);
-
     // 先写临时文件再改名：进程在编码中途退出时不会留下截断的最终 PNG。
     let temp_path = path.with_extension("png.tmp");
-    let save_result = image::save_buffer_with_format(
-        &temp_path,
-        pixels,
-        width,
-        height,
-        image::ColorType::Rgba8,
-        image::ImageFormat::Png,
-    );
-    if let Err(error) = save_result {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(image_write_issue(camera, path, error));
+    if detections.is_empty() {
+        // RenderImage 内部是 BGRA；PNG 需要 RGBA。交换在后台线程完成。
+        swap_red_blue(pixels);
+        let save_result = image::save_buffer_with_format(
+            &temp_path,
+            pixels,
+            width,
+            height,
+            image::ColorType::Rgba8,
+            image::ImageFormat::Png,
+        );
+        if let Err(error) = save_result {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(image_write_issue(camera, path, error));
+        }
+    } else {
+        let png = match crate::overlay::annotated_png(width, height, pixels, detections) {
+            Ok(png) => png,
+            Err(error) => {
+                let _ = std::fs::remove_file(&temp_path);
+                let path_text = path.display().to_string();
+                return Err(Issue::error(
+                    t!("actions.write_failed", camera = camera),
+                    t!("actions.write_detail", path = path_text, error = error).to_string(),
+                ));
+            }
+        };
+        if let Err(error) = std::fs::write(&temp_path, png) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(image_write_issue(
+                camera,
+                path,
+                image::ImageError::IoError(error),
+            ));
+        }
     }
 
     if let Err(error) = std::fs::rename(&temp_path, path) {
@@ -490,6 +516,7 @@ mod tests {
             camera: format!("camera-{index}"),
             path,
             image: Arc::new(RenderImage::new(vec![ImageFrame::new(image)])),
+            detections: crate::domain::detection::empty_detections(),
         }
     }
 
@@ -566,6 +593,53 @@ mod tests {
     }
 
     #[test]
+    fn write_snapshot_png_with_detections_renders_overlay() {
+        use crate::domain::detection::{
+            Detection, DetectionKind, NormalizedPoint, NormalizedQuad, NormalizedRect, ScanFormat,
+        };
+
+        let path = std::env::temp_dir().join(format!(
+            "cam4u-snapshot-overlay-test-{}-{:?}.png",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let width = 120;
+        let height = 80;
+        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        for chunk in pixels.as_chunks_mut::<4>().0 {
+            chunk.copy_from_slice(&[128, 128, 128, 255]);
+        }
+        let detection = Detection {
+            rect: NormalizedRect {
+                x: 0.25,
+                y: 0.25,
+                width: 0.5,
+                height: 0.5,
+            },
+            quad: Some(NormalizedQuad {
+                top_left: NormalizedPoint::new(0.25, 0.25),
+                top_right: NormalizedPoint::new(0.75, 0.25),
+                bottom_right: NormalizedPoint::new(0.75, 0.75),
+                bottom_left: NormalizedPoint::new(0.25, 0.75),
+            }),
+            kind: DetectionKind::QrCode,
+            format: Some(ScanFormat::QrCode),
+            payload: Some("overlay".to_string()),
+        };
+
+        write_snapshot_png("test", width, height, &mut pixels, &[detection], &path)
+            .expect("write annotated snapshot");
+        let image = image::open(&path).expect("open snapshot").to_rgba8();
+        assert_eq!(image.dimensions(), (width, height));
+        let has_green = image.pixels().any(|pixel| {
+            let [r, g, b, _] = pixel.0;
+            g > r.saturating_add(20) && g > b.saturating_add(20)
+        });
+        assert!(has_green, "expected green ROI overlay in snapshot");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn writes_bgra_pixels_as_rgba_png() {
         let path = std::env::temp_dir().join(format!(
             "cam4u-snapshot-test-{}-{:?}.png",
@@ -575,7 +649,7 @@ mod tests {
         // BGRA 红色（B=0, G=0, R=255）；R/B 交换后仍是 RGBA 红色。
         let mut pixels = vec![0, 0, 255, 255];
 
-        write_snapshot_png("test", 1, 1, &mut pixels, &path).expect("write snapshot");
+        write_snapshot_png("test", 1, 1, &mut pixels, &[], &path).expect("write snapshot");
         let image = image::open(&path).expect("open snapshot").to_rgba8();
         assert_eq!(image.get_pixel(0, 0).0, [255, 0, 0, 255]);
 
