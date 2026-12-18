@@ -448,7 +448,7 @@ src/
 │   ├── format_select.rs    # 生成格式下拉选项 + 菜单（缓存由 CameraTile 持有）
 │   ├── control_sliders.rs  # 数字控制项滑动条实体与 capabilities 同步
 │   ├── camera_settings.rs  # 相机控制面板（滑动条 / Switch / 重置）
-│   ├── scan_log.rs         # 扫码日志：去重 + JSONL 追加
+│   ├── scan_log.rs         # 扫码日志：物理目标跟踪（含黄框）+ JSONL 追加
 │   ├── notices.rs          # 后台结果/错误 → GPUI Kit 通知（复用上游 toast）
 │   └── update.rs           # 更新状态、左下角入口、详情对话框
 ├── ui/                     # 可复用展示组件，不反向依赖 app
