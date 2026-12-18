@@ -178,7 +178,7 @@ impl FfmpegRecorder {
     ///
     /// ffmpeg 在收不到任何帧时会以 "Output file does not contain any stream"
     /// 失败；与其把这条内部错误展示给用户，不如明确告知「这次录像没有内容」
-    /// 并清掉可能残留的空文件。
+    /// 并清掉可能残留的空文件。ffmpeg 自身的 stderr 仍会出现在进程日志里。
     pub fn discard(mut self) {
         self.finalized = true;
         drop(self.tx.take());

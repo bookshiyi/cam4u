@@ -820,18 +820,21 @@ fn finish_leftover_recording(
     let Some(active) = recorder.take() else {
         return;
     };
-    if let Err(error) = finish_recording(active, publisher, info) {
-        report(
-            publisher,
-            Issue::warning(
-                t!("capture.recording_unfinalized", camera = info.short_name()),
-                error.to_string(),
-            )
-            .with_hint(t!("capture.recording_unfinalized_hint")),
-        );
+    match finish_recording(active, publisher, info) {
+        Ok(()) => publisher.set_recording(RecordingState::Idle),
+        Err(error) => {
+            report(
+                publisher,
+                Issue::warning(
+                    t!("capture.recording_unfinalized", camera = info.short_name()),
+                    error.to_string(),
+                )
+                .with_hint(t!("capture.recording_unfinalized_hint")),
+            );
+            // 收尾失败时保留 Error，避免磁贴看起来像正常结束。
+            publisher.set_recording(RecordingState::Error);
+        }
     }
-    // 采集线程已退出：录像状态必须收敛，否则 UI 会一直认为仍在录像。
-    publisher.set_recording(RecordingState::Idle);
 }
 
 /// 收尾一段录像：成功时记录日志并把结果交给 UI，失败时由调用方按场景提示。

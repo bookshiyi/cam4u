@@ -46,7 +46,9 @@
   「录像写入失败」这条内部错误，而且日志里还有 ffmpeg 的 stderr；应提前丢弃并给出准确提示。
   属于用户数据可见性/语义问题。**确定**。
 - **F12 `preferred_formats` 无界增长**（`src/app/mod.rs:430-483`、`:690-694`）：
-  `remove_camera` 清理了另外两张表，却没有清理它；设备以新 id 重现时旧条目永久保留。**确定**。
+  `remove_camera` 清理了另外两张表，却没有清理它；设备以新 id 重现时旧条目永久保留。**确定**，
+  但**本轮不修**：注册表只在「非出流且本轮枚举缺失」时移除设备，短暂漏扫会连带清掉用户
+  为带宽问题选择的格式，正好复现该偏好要规避的失败。每条只占几十字节，保留比误删更安全。
 - **F10 锁内释放整帧**（`src/capture/session.rs:96-101`）：mailbox 在持有 Mutex 时替换并释放
   上一帧（33MB 级 Vec），UI 的 `take()` 可能被 munmap 阻塞。**确定**。
 - **F5 外部 crate 越层**（`src/app/update.rs:159`）：`self_update` 只应出现在 `src/update.rs`，
@@ -103,14 +105,17 @@
    保留 `reaping` 集合与完成回调（跨相机故障隔离）。
 
 ### 阶段 B：P2 可靠性
-4. **E2/F13**：`ScanLog` 增加 `retry_at` 退避、成功写重置、`close()`；Unix 下 0600。
+4. **E2/F13**：`ScanLog` 增加 `retry_at` 退避、成功写重置、`close()`；Unix 下 0600
+   （已有文件也收紧，chmod 失败只记 debug，避免在不支持的文件系统上把日志写死）。
    TDD：失败后窗口内不再尝试、窗口后恢复写入、成功后错误状态复位。
 5. **E3/E4**：采集循环的可变状态收进 `CaptureRuntime`（扫码码制 + 录像），
    `run()` 在正常/错误/panic 退出时统一 finalize 并上报；0 帧录像在 finalize 前丢弃，
    发 warning 并删除空文件（避免暴露 ffmpeg 内部错误）。真实相机验证见第 6 节。
-6. **F12/F10**：设备从注册表移除时清理格式偏好；mailbox 在锁外释放旧帧。
+6. **F10**：mailbox 在锁外释放旧帧。F12 评估后不清理偏好（理由见发现项）。
 7. **启动枚举**：删除 `Cam4uApp::new` 的同步 `list_cameras` 与 `apply_scan` 的
-   `remove_live_missing` 参数；扫描线程先扫一次再进入 2 秒循环。
+   `remove_live_missing` 参数；扫描线程先扫一次再进入 2 秒循环。枚举线程 panic 时
+   向 UI 发送一条 `Enumerate` 错误，使故障可见。首帧在首扫返回前会短暂显示
+   “未发现相机”（<200ms），接受这个代价以换取不阻塞首帧。
 
 ### 阶段 C：架构与门禁
 8. **F5**：`update::restart()` 封装 `self_update`；在 `tests/dependency_policy.rs` 增加
@@ -131,7 +136,8 @@
 - 录像终态：真实相机集成验证（临时 example，运行后删除），见第 6 节。
 - `tests/dependency_policy.rs`：`self_update` 只出现在 `update` 模块；vendor/lock 版本一致。
 - `src/capture/ffmpeg.rs`：查找目录与错误文案共用同一来源。
-- `tests/consistency.rs`：分层表随 metrics 迁移更新。
+- `tests/consistency.rs`：分层表随 metrics 迁移更新；README 模块检查增加解析器自测，
+  避免再次写成“永远为真”的空洞测试。
 - 删除：`tests/domain_rules.rs`（两条断言分别与 `frame.rs` 单测重复、以及只测试死 API
   `ControlInfo::adjust`）。
 
@@ -141,7 +147,7 @@
 | --- | --- | --- |
 | 回收改独立线程 | 线程数上升（相机数级） | 线程短生命周期；失败时记录并立即完成回调 |
 | 录像统一收尾 | 可能重复 finalize | 复用 `finalized` 幂等标志；仅在 recorder 仍存在时执行 |
-| 启动异步枚举 | 首帧短暂空状态 | 扫描线程立即扫描；失败提示复用 `auto_refresh` |
+| 启动异步枚举 | 首帧短暂显示“未发现相机” | 扫描线程立即扫描；失败/panic 复用 `auto_refresh` 提示 |
 | 扫码日志退避 | 失败时延迟记录 | 仅失败后退避，成功后立即恢复 |
 | metrics 迁移 | 导入遗漏 | 编译器 + consistency 测试 + README 文件清单测试 |
 

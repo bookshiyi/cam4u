@@ -628,13 +628,29 @@ fn architecture_modules(architecture: &str) -> BTreeSet<&str> {
     architecture
         .lines()
         .filter_map(|line| {
-            let (prefix, entry) = line.split_once("── ")?;
-            if !prefix.trim().is_empty() {
-                return None;
-            }
+            // Top-level entries have no leading indentation; nested files use
+            // `│   ├──` and must not be treated as modules.
+            let entry = line
+                .strip_prefix("├── ")
+                .or_else(|| line.strip_prefix("└── "))?;
             entry.split_whitespace().next()?.strip_suffix('/')
         })
         .collect()
+}
+
+#[test]
+fn architecture_module_parser_only_matches_top_level_directories() {
+    let tree = "src/
+├── lib.rs
+├── app/
+│   ├── mod.rs
+├── util.rs
+└── vision/
+";
+    assert_eq!(
+        architecture_modules(tree),
+        ["app", "vision"].into_iter().collect()
+    );
 }
 
 #[test]

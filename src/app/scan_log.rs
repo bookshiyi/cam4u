@@ -248,7 +248,10 @@ fn open_append(path: &Path) -> io::Result<File> {
     {
         use std::os::unix::fs::PermissionsExt as _;
         // `mode` 只对新建文件生效；旧版本创建的文件也要收紧权限。
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        // 某些文件系统（FAT/FUSE）不支持 chmod，此时不应让整个日志写入失败。
+        if let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            log::debug!("scan log: could not tighten file permissions: {error}");
+        }
     }
     Ok(file)
 }
@@ -477,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn a_persistent_failure_is_reported_again_after_each_backoff() {
+    fn a_persistent_failure_keeps_failing_after_each_backoff() {
         let directory = tempfile::tempdir().expect("temp dir");
         let path = directory.path().join("scan-events.jsonl");
         fs::create_dir(&path).expect("create conflicting dir");
@@ -498,7 +501,7 @@ mod tests {
                 stamp()
             )
             .is_err(),
-            "a sustained failure must be visible again after the cooldown"
+            "the error must reappear after the cooldown instead of being suppressed forever"
         );
     }
 

@@ -39,7 +39,7 @@ use crate::capture::{CameraSnapshot, CaptureSession, list_cameras, reap};
 use crate::domain::camera::{CameraId, CameraInfo, CameraStatus, StreamFormat};
 use crate::domain::control::{ControlId, ControlValue};
 use crate::domain::detection::{ScanFormat, ScanFormats};
-use crate::domain::error::{CaptureResult, Issue, Severity};
+use crate::domain::error::{CaptureError, CaptureResult, Issue, Severity};
 use crate::domain::metrics::{MetricsHistory, MetricsPoint};
 use crate::domain::recording::RecordingSummary;
 use crate::platform::app_metrics;
@@ -170,11 +170,15 @@ impl Cam4uApp {
                         }
                         Err(payload) => {
                             panics += 1;
+                            let message = crate::util::panic_message(payload.as_ref());
                             if panics <= 3 {
-                                log::error!(
-                                    "camera scan panicked: {}",
-                                    crate::util::panic_message(payload.as_ref())
-                                );
+                                log::error!("camera scan panicked: {message}");
+                            }
+                            // 让 UI 也知道枚举已经坏掉，而不是只写日志；
+                            // auto_refresh 只在状态变化时提示一次。
+                            match scan_tx.try_send(Err(CaptureError::Enumerate(message))) {
+                                Ok(()) | Err(async_channel::TrySendError::Full(_)) => {}
+                                Err(async_channel::TrySendError::Closed(_)) => break,
                             }
                         }
                     }
@@ -310,7 +314,9 @@ impl Cam4uApp {
             let now = Instant::now();
             for detection in snapshot.detections.iter() {
                 match self.scan_log.record(id, &camera_name, detection, now) {
-                    // 一次成功写入说明目录/磁盘已恢复；之后再次失败要重新提示。
+                    // 每次连续失败只提示一次；一次成功写入说明目录/磁盘已恢复，
+                    // 之后再次失败会重新提示。退避在 ScanLog 内完成，避免每帧
+                    // 重复 syscall / 重复通知。
                     Ok(true) => self.scan_log_error_reported = false,
                     Ok(false) => {}
                     Err(error) => {
@@ -342,16 +348,11 @@ impl Cam4uApp {
         // 现在拿到 Error 状态，按新格式重连一次。若打开成功则丢弃标记，
         // 排队的 SetFormat 命令会正常切换；仍在 Connecting 时保留标记，
         // 因为打开失败会先发布 capabilities、再发布 Error 两次独立的唤醒。
-        let status = self.tile(id).map(|tile| tile.status().clone());
-        match status.as_ref().map(actions::pending_retry) {
-            Some(actions::PendingRetry::Retry) if self.pending_retries.remove(id) => {
-                self.retry_camera(id, cx);
-                return;
-            }
-            Some(actions::PendingRetry::Clear) => {
-                self.pending_retries.remove(id);
-            }
-            _ => {}
+        if let Some(status) = self.tile(id).map(|tile| tile.status().clone())
+            && actions::consume_pending_retry(&status, &mut self.pending_retries, id)
+        {
+            self.retry_camera(id, cx);
+            return;
         }
 
         // 会话真正出流并拿到能力后，用实际打开的格式修正用户偏好，避免下次
@@ -809,8 +810,6 @@ impl Cam4uApp {
 
         for id in &diff.removed {
             self.remove_camera(id, cx);
-            // 设备已从注册表永久移除：格式偏好不应继续占用内存。
-            self.preferred_formats.remove(id);
         }
 
         // 设备名称/位置等元信息变化时同步到已存在的磁贴，避免选择器与画面信息不一致。

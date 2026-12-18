@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver as CommandReceiver, Sender as CommandSender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use async_channel::{Receiver, Sender};
@@ -137,7 +137,10 @@ impl CameraMailbox {
         const MAX_PENDING_ISSUES: usize = 8;
         self.update(wake, |state| {
             if state.issues.len() >= MAX_PENDING_ISSUES {
-                log::warn!("dropping the oldest pending issue; UI is not draining");
+                static WARNED: Once = Once::new();
+                WARNED.call_once(|| {
+                    log::warn!("dropping the oldest pending issue; UI is not draining");
+                });
                 state.issues.pop_front();
             }
             state.issues.push_back(issue);
@@ -206,7 +209,7 @@ impl FramePublisher {
 ///
 /// 每次回收使用独立线程：某个驱动卡在关闭里时，不会阻塞其他相机的回收与重开。
 /// 返回的通道在设备真正关闭后收到通知；线程创建失败时，会话已在调用方线程
-/// 同步关闭，通道立即关闭，等待方可以继续。
+/// 同步关闭（可能阻塞到驱动返回/ffmpeg 收尾），通道立即关闭，等待方可以继续。
 pub fn reap(session: CaptureSession) -> Receiver<()> {
     let (done_tx, done_rx) = async_channel::bounded(1);
     let spawned = thread::Builder::new()
