@@ -307,33 +307,37 @@ impl Cam4uApp {
             return;
         };
 
-        // 扫码日志只观察最终保留下来的已解码结果；ROI 候选不记录。
-        // 去重发生在 ScanLog 内，同一目标持续可见时这里只有第一次会真正写盘。
+        // 扫码日志按整帧观察：已解码结果写日志并登记目标，黄框（ROI）只按空间
+        // 一对一刷新已有目标，避免目标在短暂无法解码时超时被重复记录。
         if self.scan_logging {
             let camera_name = self.cameras[index].info.short_name().to_string();
             let now = Instant::now();
-            for detection in snapshot.detections.iter() {
-                match self.scan_log.record(id, &camera_name, detection, now) {
-                    // 每次连续失败只提示一次；一次成功写入说明目录/磁盘已恢复，
-                    // 之后再次失败会重新提示。退避在 ScanLog 内完成，避免每帧
-                    // 重复 syscall / 重复通知。
-                    Ok(true) => self.scan_log_error_reported = false,
-                    Ok(false) => {}
-                    Err(error) => {
-                        if self.scan_log_error_reported {
-                            log::debug!("scan log write failed: {error}");
-                        } else {
-                            log::warn!("scan log write failed: {error}");
-                            self.scan_log_error_reported = true;
-                            let path = self.scan_log.path().display().to_string();
-                            self.report_issue(
-                                Issue::warning(
-                                    t!("scan.log_write_failed"),
-                                    t!("scan.log_write_failed_detail", path = path, error = error),
-                                )
-                                .with_hint(t!("scan.log_write_failed_hint")),
-                            );
-                        }
+            match self
+                .scan_log
+                .observe(id, &camera_name, &snapshot.detections, now)
+            {
+                // 每次连续失败只提示一次；一次成功写入说明目录/磁盘已恢复，
+                // 之后再次失败会重新提示。退避在 ScanLog 内完成，避免每帧
+                // 重复 syscall / 重复通知。
+                Ok(written) => {
+                    if written > 0 {
+                        self.scan_log_error_reported = false;
+                    }
+                }
+                Err(error) => {
+                    if self.scan_log_error_reported {
+                        log::debug!("scan log write failed: {error}");
+                    } else {
+                        log::warn!("scan log write failed: {error}");
+                        self.scan_log_error_reported = true;
+                        let path = self.scan_log.path().display().to_string();
+                        self.report_issue(
+                            Issue::warning(
+                                t!("scan.log_write_failed"),
+                                t!("scan.log_write_failed_detail", path = path, error = error),
+                            )
+                            .with_hint(t!("scan.log_write_failed_hint")),
+                        );
                     }
                 }
             }

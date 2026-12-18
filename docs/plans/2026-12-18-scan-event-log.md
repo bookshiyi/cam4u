@@ -4,6 +4,7 @@
 分支：`feat/scan-event-log`
 
 > 状态：已完成（`49d0a36` 合入 main）。本文保留为实现时的决策记录。
+> 后续更新：黄框/ROI 跟踪与多目标管理见 `docs/plans/2026-12-18-scan-log-roi-tracking.md`。
 
 ## 目标
 
