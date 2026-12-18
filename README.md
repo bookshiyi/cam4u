@@ -373,25 +373,54 @@ Windows 包管理器（winget）通过
 首次上架需要手动提交一版 manifest，完整步骤见
 [`.github/packaging/templates/winget/README.md`](.github/packaging/templates/winget/README.md)。
 
-### 自动更新
+### Nightly 构建
 
-应用启动后会在后台检查更新，有新版本时在左下角版本号旁出现更新按钮。检查读取的是
-Release 里的 `latest.json`：
+`.github/workflows/nightly.yml` 每天 UTC 02:43 检查一次 `main`：只有出现
+上一次成功 Nightly 之后的新提交才重新编译。`nightly` Release 的 body 里记录
+`<!-- nightly-commit: ... -->`，这个标记只在资产上传并线上回验成功后写入，因此
+构建或回验失败后的下一次调度会自动重试；也可以手动 `workflow_dispatch` 并设置
+`force=true` 强制重跑。
+
+Nightly 复用正式发布的 `build.yml` / `package.yml`，但只生成自更新需要的
+tar.gz / zip，不发 deb / rpm / AppImage，也不推 AUR / WinGet / Store。产物发布到
+固定的预发布 tag `nightly`，资产每天被覆盖，下载地址保持不变：
 
 ```text
-https://github.com/bookshiyi/cam4u/releases/latest/download/latest.json
+https://github.com/bookshiyi/cam4u/releases/download/nightly/latest.json
 ```
+
+Nightly 的版本号形如 `0.2.6-nightly.20261218.42`（`Cargo.toml` 版本 + UTC 日期 +
+run id），由 `build.yml` 在编译期通过 `CAM4U_BUILD_VERSION` 注入二进制。
+
+### 自动更新
+
+应用启动后会在后台检查更新，有新版本时在左下角版本号旁出现更新按钮。更新对话框里
+可以在 **稳定版（stable）** 和 **每日构建（nightly）** 之间切换：
+
+```text
+stable  https://github.com/bookshiyi/cam4u/releases/latest/download/latest.json
+nightly https://github.com/bookshiyi/cam4u/releases/download/nightly/latest.json
+```
+
+渠道选择保存在系统配置目录下的 `cam4u/update-channel`，重启后保留；没有保存过时
+跟随当前二进制的构建渠道（Nightly 安装包默认使用 nightly）。两个渠道的版本号不能直接比较（`0.2.6-nightly...` 在 semver 上低于 `0.2.6`），
+所以切换渠道时会按清单里的版本号精确安装目标渠道的最新版本，允许“降级”回到稳定版；
+同一渠道内仍然只在版本更高时提示更新。自动检查只提示真实升级，跨渠道的切换提示在用户
+主动检查或点击渠道时出现。手动从网页安装 nightly 但配置里已有 stable 时，仍按 stable
+检查并提示切回。
 
 清单由 `.github/packaging/publish/gen-update-manifest.py` 在发布流水线里生成，包含每个平台产物的下载地址和
 SHA-256。`build.yml` 的 artifact 名直接使用 target triple（例如
 `cam4u-x86_64-unknown-linux-gnu`），发布时只按平台打包，不再维护额外的 target 映射表；
 `latest.json` 从最终归档生成。`self_update` 会按架构和系统
 自动选择资产。Release 说明由 GitHub 自动生成（What's Changed / Full Changelog），
-客户端通过清单里的 `notes_url` 打开对应版本页面（`/releases/tag/vX.Y.Z`），
+客户端通过清单里的 `notes_url` 打开对应版本页面（稳定版是 `/releases/tag/vX.Y.Z`，
+Nightly 是 `/releases/tag/nightly`），
 不再维护 `notes.md` 或手写使用说明。
 
 debug 构建默认不检查更新，避免开发时覆盖本地二进制。联调时可以指定自己的清单地址
-（运行时覆盖只在 debug 构建或设置 `CAM4U_UPDATE_DEV=1` 时生效）：
+（运行时覆盖只在 debug 构建或设置 `CAM4U_UPDATE_DEV=1` 时生效；两个渠道都会使用
+这个地址，方便本地用同一份清单验证切换流程）：
 
 ```bash
 CAM4U_UPDATE_DEV=1 \
@@ -435,7 +464,7 @@ src/
 │   ├── metrics.rs          # 每相机 CPU / 堆内存（tracking-allocator）
 │   └── app_metrics.rs      # 应用 FPS / CPU / GPU / RSS（Linux GPU 读 DRM fdinfo）
 ├── util.rs                 # 跨层小工具：环境变量、字节格式化、panic 文案
-├── update.rs               # 更新服务：清单、下载、校验、替换（不依赖 GPUI）
+├── update.rs               # 更新服务：清单、渠道、下载、校验、替换（不依赖 GPUI）
 ├── app/                    # 应用编排 + GPUI 视图
 │   ├── mod.rs              # 应用编排、会话/指标/通知、生命周期
 │   ├── registry.rs         # 设备发现差量 + 用户启用状态

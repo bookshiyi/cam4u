@@ -137,7 +137,7 @@ impl Cam4uApp {
             sidebar_width: None,
             sidebar_scale: None,
             control_sliders: ControlSliders::default(),
-            update: update::UpdateModel::default(),
+            update: update::UpdateModel::new(),
             pending_notices: VecDeque::new(),
             pending_snapshot_reports: VecDeque::new(),
             pending_recording_reports: VecDeque::new(),

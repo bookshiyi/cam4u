@@ -13,11 +13,16 @@ on:
   workflow_call:
     inputs:
       version:
-        description: "版本号，形如 0.2.4（不带 v），由 verify 环节统一给出。"
+        description: "版本号，形如 0.2.4 或 Nightly 的 0.2.6-nightly.20261218.42（不带 v）。"
         required: true
         type: string
       msstore:
         description: "是否额外制作 Microsoft Store 用的 MSIX。"
+        required: false
+        type: boolean
+        default: false
+      archives-only:
+        description: "只产出 tar.gz / zip（Nightly 自更新用），跳过 deb/rpm/AppImage/MSIX。"
         required: false
         type: boolean
         default: false
@@ -67,6 +72,7 @@ jobs:
           merge-multiple: true
 
       - name: Install nfpm
+        if: ${{ !inputs['archives-only'] }}
         shell: bash
         run: bash .github/packaging/package/install-nfpm.sh "$NFPM_VERSION"
 
@@ -75,6 +81,7 @@ jobs:
         run: bash .github/packaging/archive/archive-linux.sh binaries dist
 
       - name: Build deb and rpm
+        if: ${{ !inputs['archives-only'] }}
         shell: bash
         env:
           VERSION: ${{ inputs.version }}
@@ -145,7 +152,7 @@ jobs:
     needs: targets
     # targets.json 里可能一个 appimage 都没有；空矩阵在各版本上的行为不一致，
     # 显式跳过更可预测。
-    if: ${{ needs.targets.outputs.appimage != '[]' }}
+    if: ${{ !inputs['archives-only'] && needs.targets.outputs.appimage != '[]' }}
     strategy:
       fail-fast: false
       matrix:
@@ -187,7 +194,7 @@ jobs:
   # verify 判定 MS Store 渠道可用时才打包，没配置时整条流水线和以前完全一样。
   msstore:
     name: package msix
-    if: ${{ inputs.msstore }}
+    if: ${{ inputs.msstore && !inputs['archives-only'] }}
     runs-on: windows-latest
     timeout-minutes: 20
     steps:

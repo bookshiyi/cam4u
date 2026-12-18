@@ -15,6 +15,11 @@ on:
         required: false
         type: boolean
         default: false
+      version:
+        description: "构建期注入的版本号（Nightly 用）；留空时使用 Cargo.toml 的版本。"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -67,11 +72,15 @@ jobs:
       - name: Build (debug)
         if: inputs.profile == 'debug'
         shell: bash
+        env:
+          CAM4U_BUILD_VERSION: ${{ inputs.version }}
         run: cargo build --all-targets --locked
 
       - name: Build (release)
         if: inputs.profile == 'release'
         shell: bash
+        env:
+          CAM4U_BUILD_VERSION: ${{ inputs.version }}
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       # 发布构建把裸二进制交给 package 环节；debug 不上传。

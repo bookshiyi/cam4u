@@ -26,14 +26,25 @@ def sha256_of(url: str) -> str:
 def main() -> None:
     # --manifest-only 只校验清单本身（版本、notes_url），不下载资产。
     # 等待 CDN 传播时反复调用它很便宜；资产哈希只做一次。
-    manifest_only = "--manifest-only" in sys.argv[1:]
-    arguments = [arg for arg in sys.argv[1:] if arg != "--manifest-only"]
-    if len(arguments) != 2:
+    # --tag 覆盖 notes_url 的期望片段：Nightly 的清单指向固定的 `nightly`
+    # 预发布页，而不是 `/releases/tag/v<version>`。
+    args = sys.argv[1:]
+    manifest_only = "--manifest-only" in args
+    args = [arg for arg in args if arg != "--manifest-only"]
+    tag = None
+    if "--tag" in args:
+        index = args.index("--tag")
+        if index + 1 >= len(args):
+            sys.exit("--tag requires a value")
+        tag = args[index + 1]
+        del args[index : index + 2]
+    if len(args) != 2:
         sys.exit(
-            "usage: verify-manifest.py [--manifest-only] <manifest-url> <expected-version>"
+            "usage: verify-manifest.py [--manifest-only] [--tag TAG] "
+            "<manifest-url> <expected-version>"
         )
 
-    manifest_url, expected_version = arguments[0], arguments[1]
+    manifest_url, expected_version = args[0], args[1]
     try:
         with urllib.request.urlopen(manifest_url, timeout=30) as response:
             manifest = json.load(response)
@@ -47,7 +58,8 @@ def main() -> None:
         )
 
     notes_url = release.get("notes_url", "")
-    expected_notes = f"/releases/tag/v{expected_version}"
+    expected_tag = tag if tag is not None else f"v{expected_version}"
+    expected_notes = f"/releases/tag/{expected_tag}"
     if expected_notes not in notes_url:
         sys.exit(f"notes_url must contain {expected_notes}, got: {notes_url!r}")
 
