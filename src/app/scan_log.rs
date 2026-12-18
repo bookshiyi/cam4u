@@ -1,11 +1,11 @@
-//! 扫码日志：按相机记录识别到的条码/二维码，并对持续可见的同一目标去重。
+//! 扫码日志：按相机记录识别到的条码/二维码，并按物理目标去重。
 //!
 //! 日志为 JSON Lines，每条一行，追加写入系统数据目录下的 `cam4u/scan-events.jsonl`。
-//! 去重键是 `(相机, 码制, 内容)`：同一目标持续出现时只写一条；离开超过窗口后
-//! 再次出现才视为新的一次扫码。规则与取舍见
-//! `docs/plans/2026-12-18-scan-event-log.md`。
+//! 每个已解码目标记住身份、位置和最近观察时间：同一目标持续出现（包括框移动、
+//! 退化成黄框 ROI 或短暂丢框）时只写一条；离开超过窗口后再次出现才写新记录。
+//! 规则与取舍见 `docs/plans/2026-12-18-scan-event-log.md` 与
+//! `docs/plans/2026-12-18-scan-log-roi-tracking.md`。
 
-use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use chrono::{DateTime, Local, SecondsFormat};
 use serde_json::json;
 
 use crate::domain::camera::CameraId;
-use crate::domain::detection::{Detection, DetectionKind, ScanFormat};
+use crate::domain::detection::{Detection, DetectionKind, NormalizedRect, ScanFormat};
 
 /// 同一目标离开画面多久后再次出现才记为新的一条。
 pub const DEDUP_WINDOW: Duration = Duration::from_secs(2);
@@ -71,45 +71,212 @@ impl ScanKey {
     }
 }
 
-/// 按 `(相机, 类型, 码制, 内容)` 去重。
+/// 重叠面积 / 较小框面积达到该值即认为两个框指向同一目标。
 ///
-/// 持续可见时刷新 `last_seen` 但不写新记录；离开窗口后再次出现才写。
-/// 首次记录先检查、写盘成功后才调用 [`ScanDeduper::mark`]，
-/// 这样一次写失败不会把该目标压制到窗口过期之后。
+/// 一维码的 ROI 候选常是一条细扫描线，被完整条码框包含时这个比值接近 1，
+/// 比普通 IoU 更适合“细框套在大框里”的情况。
+const MIN_OVERLAP: f32 = 0.1;
+
+/// 没有重叠时允许的最大中心距离（归一化画面单位）。
+const MAX_CENTER_DISTANCE: f32 = 0.25;
+
+/// 一个持续可见的物理目标。
+///
+/// 已解码后记住身份和最近一次看到的框；黄框（ROI）只刷新位置和时间，
+/// 不改变身份，也不写日志。
+struct Target {
+    identity: ScanKey,
+    rect: NormalizedRect,
+    last_seen: Instant,
+    /// 最近一次以「已解码」状态被看到的时间；用于同分时优先续命刚解码过的目标。
+    last_decoded: Instant,
+    /// 本次快照是否已经匹配过已解码结果，保证同一帧内一对一分配。
+    touched: bool,
+}
+
+fn center(rect: NormalizedRect) -> (f32, f32) {
+    (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5)
+}
+
+fn overlap_coefficient(left: NormalizedRect, right: NormalizedRect) -> f32 {
+    let smaller = left.area().min(right.area());
+    if smaller <= f32::EPSILON {
+        return 0.0;
+    }
+    left.intersection_area(right) / smaller
+}
+
+/// 两个框属于同一目标的空间得分；越相关得分越高，明显不相关返回 `None`。
+fn match_score(left: NormalizedRect, right: NormalizedRect) -> Option<f32> {
+    let overlap = overlap_coefficient(left, right);
+    if overlap >= MIN_OVERLAP {
+        return Some(1.0 + overlap);
+    }
+    let (left_x, left_y) = center(left);
+    let (right_x, right_y) = center(right);
+    let distance = ((left_x - right_x).powi(2) + (left_y - right_y).powi(2)).sqrt();
+    (distance <= MAX_CENTER_DISTANCE).then(|| 1.0 - distance / MAX_CENTER_DISTANCE)
+}
+
+/// 按「相机 + 物理目标」管理扫码状态。
+///
+/// 每个目标记住已解码身份、最近一次框和最近观察时间：
+/// - 已解码结果按 identity + 空间匹配刷新已有目标，不再写重复日志；
+/// - 黄框（ROI）按空间一对一匹配刷新已有目标，让目标在无法解码时保持存活；
+/// - 超过窗口没有检测到的目标自动清理。
 pub struct ScanDeduper {
     window: Duration,
-    last_seen: HashMap<ScanKey, Instant>,
+    targets: Vec<Target>,
 }
 
 impl ScanDeduper {
     pub fn new(window: Duration) -> Self {
         Self {
             window,
-            last_seen: HashMap::new(),
+            targets: Vec::new(),
         }
     }
 
-    fn is_new(&mut self, key: &ScanKey, now: Instant) -> bool {
-        self.last_seen
-            .retain(|_, last_seen| now.saturating_duration_since(*last_seen) < self.window);
-        match self.last_seen.get_mut(key) {
-            Some(last_seen) => {
-                // 仍在持续可见：刷新时间，但不写新记录。
-                *last_seen = now;
-                false
+    fn begin_snapshot(&mut self, now: Instant) {
+        let window = self.window;
+        self.targets
+            .retain(|target| now.saturating_duration_since(target.last_seen) < window);
+        for target in &mut self.targets {
+            target.touched = false;
+        }
+    }
+
+    /// 已解码检测命中已有目标时刷新位置/时间并返回 `true`。
+    ///
+    /// 同一帧内优先匹配还没被本帧解码结果占用过的目标；如果只匹配到本帧已经
+    /// 刷新过的目标，说明是同一目标的重复检测（例如同帧重复结果），直接去重，
+    /// 不再写第二条日志。
+    fn refresh_decoded(&mut self, key: &ScanKey, rect: NormalizedRect, now: Instant) -> bool {
+        let mut best: Option<(usize, f32)> = None;
+        let mut matched_touched = false;
+        for (index, target) in self.targets.iter().enumerate() {
+            if &target.identity != key {
+                continue;
             }
-            None => true,
+            let Some(score) = match_score(target.rect, rect) else {
+                continue;
+            };
+            if target.touched {
+                matched_touched = true;
+                continue;
+            }
+            if best.is_none_or(|(_, best_score)| score > best_score) {
+                best = Some((index, score));
+            }
+        }
+        let Some((index, _)) = best else {
+            return matched_touched;
+        };
+        let target = &mut self.targets[index];
+        target.rect = rect;
+        target.last_seen = now;
+        target.last_decoded = now;
+        target.touched = true;
+        true
+    }
+
+    /// 新解码出一个目标时，清掉与它**实际重叠**、但当前帧里并没有同时出现的旧身份目标。
+    ///
+    /// 例如 A 离开后 B 在同一位置只以黄框存在：黄框能暂时续命 A（无法区分），
+    /// 但 B 一旦解码成功，就必须把 A 替换掉，否则两个重叠目标会一直争抢黄框。
+    /// 只按重叠判断，避免误删旁边仅距离较近、本帧恰好短暂丢框的独立目标。
+    fn retire_conflicting(
+        &mut self,
+        key: &ScanKey,
+        rect: NormalizedRect,
+        detections: &[Detection],
+    ) {
+        self.targets.retain(|target| {
+            if &target.identity == key
+                || target.identity.camera != key.camera
+                || overlap_coefficient(target.rect, rect) < MIN_OVERLAP
+            {
+                return true;
+            }
+            // 该身份也在当前快照里解码出来，或者旧目标位置当前仍有黄框，
+            // 说明它可能仍是独立可见的目标，保留。
+            detections.iter().any(|detection| {
+                if detection.kind == DetectionKind::Roi {
+                    return match_score(target.rect, detection.rect).is_some();
+                }
+                detection.kind == target.identity.kind
+                    && detection.format == target.identity.format
+                    && detection.payload.as_deref() == Some(target.identity.payload.as_str())
+            })
+        });
+    }
+
+    fn add(&mut self, identity: ScanKey, rect: NormalizedRect, now: Instant) {
+        self.targets.push(Target {
+            identity,
+            rect,
+            last_seen: now,
+            last_decoded: now,
+            // 本帧刚被解码结果创建，同帧的 ROI 不应再覆盖它的框。
+            touched: true,
+        });
+    }
+
+    /// 用未解码候选（黄框）续命已有目标；按得分从高到低一对一分配，永不写日志。
+    fn refresh_with_rois(&mut self, camera: &CameraId, detections: &[Detection], now: Instant) {
+        if !self
+            .targets
+            .iter()
+            .any(|target| &target.identity.camera == camera)
+        {
+            return;
+        }
+        let rois: Vec<NormalizedRect> = detections
+            .iter()
+            .filter(|detection| detection.kind == DetectionKind::Roi)
+            .map(|detection| detection.rect)
+            .collect();
+        if rois.is_empty() {
+            return;
+        }
+
+        // 收集所有候选并全局按得分降序分配，避免检测顺序导致 ROI 抢走别的目标。
+        let mut candidates: Vec<(f32, Instant, usize, usize)> = Vec::new();
+        for (roi_index, roi) in rois.iter().enumerate() {
+            for (target_index, target) in self.targets.iter().enumerate() {
+                if &target.identity.camera != camera || target.touched {
+                    continue;
+                }
+                if let Some(score) = match_score(target.rect, *roi) {
+                    candidates.push((score, target.last_decoded, roi_index, target_index));
+                }
+            }
+        }
+        candidates.sort_by(|left, right| {
+            right
+                .0
+                .total_cmp(&left.0)
+                .then_with(|| right.1.cmp(&left.1))
+        });
+
+        let mut used_rois = vec![false; rois.len()];
+        let mut used_targets = vec![false; self.targets.len()];
+        for (_, _, roi_index, target_index) in candidates {
+            if used_rois[roi_index] || used_targets[target_index] {
+                continue;
+            }
+            used_rois[roi_index] = true;
+            used_targets[target_index] = true;
+            let target = &mut self.targets[target_index];
+            target.rect = rois[roi_index];
+            target.last_seen = now;
         }
     }
 
-    fn mark(&mut self, key: ScanKey, now: Instant) {
-        self.last_seen.insert(key, now);
-    }
-
-    /// 当前仍可能持续可见的键数量；用于验证过期清理。
+    /// 当前仍可能持续可见的目标数量；用于验证过期清理。
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.last_seen.len()
+        self.targets.len()
     }
 }
 
@@ -148,18 +315,93 @@ impl ScanLog {
         self.retry_at = None;
     }
 
-    /// 观察一帧中的单个检测；返回是否写入了新记录。
-    pub fn record(
+    /// 观察一帧快照里的全部检测；返回本次写入的记录条数。
+    ///
+    /// 必须先处理已解码结果再处理黄框：已解码结果负责新建/刷新目标并写日志，
+    /// 黄框只续命已有目标。空切片只做过期清理。
+    pub fn observe(
         &mut self,
         camera: &CameraId,
         camera_name: &str,
-        detection: &Detection,
+        detections: &[Detection],
         now: Instant,
-    ) -> io::Result<bool> {
-        self.record_at(camera, camera_name, detection, now, Local::now())
+    ) -> io::Result<usize> {
+        self.observe_at(camera, camera_name, detections, now, Local::now())
     }
 
-    pub fn record_at(
+    pub fn observe_at(
+        &mut self,
+        camera: &CameraId,
+        camera_name: &str,
+        detections: &[Detection],
+        now: Instant,
+        at: DateTime<Local>,
+    ) -> io::Result<usize> {
+        self.deduper.begin_snapshot(now);
+
+        let mut written = 0;
+        let mut first_error: Option<io::Error> = None;
+
+        for detection in detections {
+            let Some(payload) = detection.payload.as_deref() else {
+                continue;
+            };
+            // 只把 trim 用于过滤空内容；原始内容（可能带对业务有意义的空格/换行）
+            // 原样写入并参与去重。
+            if payload.trim().is_empty() || detection.kind == DetectionKind::Roi {
+                continue;
+            }
+            let format = detection.format;
+            let key = ScanKey::new(camera, detection, payload);
+            // 同一物理目标（相同身份 + 空间匹配）持续可见：只刷新位置/时间。
+            if self.deduper.refresh_decoded(&key, detection.rect, now) {
+                continue;
+            }
+            // 上一个写入还在退避期内或本帧已失败：跳过，等窗口结束再试。
+            if first_error.is_some() || self.retry_at.is_some_and(|retry_at| now < retry_at) {
+                continue;
+            }
+
+            let line = json!({
+                "v": 1,
+                "time": at.to_rfc3339_opts(SecondsFormat::Millis, false),
+                "camera_id": camera.as_str(),
+                "camera": camera_name,
+                "format": format.map_or_else(
+                    || if detection.kind == DetectionKind::QrCode { "qr" } else { "barcode" },
+                    ScanFormat::key,
+                ),
+                "payload": payload,
+            })
+            .to_string();
+
+            if let Err(error) = self.write_line(&line) {
+                // 失败后关闭句柄并退避：目录不可写/磁盘满时不再每帧重试。
+                self.file = None;
+                self.retry_at = now.checked_add(WRITE_RETRY_DELAY);
+                first_error = Some(error);
+                continue;
+            }
+            self.retry_at = None;
+            // 写盘成功后才登记目标；同位置的不同身份旧目标会被替换掉。
+            self.deduper
+                .retire_conflicting(&key, detection.rect, detections);
+            self.deduper.add(key, detection.rect, now);
+            written += 1;
+        }
+
+        // 黄框不写日志，只按空间一对一刷新已有目标，避免黄框期间目标超时。
+        self.deduper.refresh_with_rois(camera, detections, now);
+
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(written),
+        }
+    }
+
+    /// 单个检测的测试便捷入口；与逐帧批量观察走同一套目标跟踪逻辑。
+    #[cfg(test)]
+    fn record_at(
         &mut self,
         camera: &CameraId,
         camera_name: &str,
@@ -167,51 +409,14 @@ impl ScanLog {
         now: Instant,
         at: DateTime<Local>,
     ) -> io::Result<bool> {
-        let Some(payload) = detection.payload.as_deref() else {
-            return Ok(false);
-        };
-        // 只把 trim 用于过滤空内容；原始内容（可能带对业务有意义的空格/换行）
-        // 原样写入并参与去重。
-        if payload.trim().is_empty() {
-            return Ok(false);
-        }
-        // 极端情况下上游返回未映射的格式时仍按检测类型落一条，避免日志悄悄丢数据。
-        if detection.kind == DetectionKind::Roi {
-            return Ok(false);
-        }
-        let format = detection.format;
-        let key = ScanKey::new(camera, detection, payload);
-        if !self.deduper.is_new(&key, now) {
-            return Ok(false);
-        }
-        // 上一个写入还在退避期内：跳过，等窗口结束再试。
-        if self.retry_at.is_some_and(|retry_at| now < retry_at) {
-            return Ok(false);
-        }
-
-        let line = json!({
-            "v": 1,
-            "time": at.to_rfc3339_opts(SecondsFormat::Millis, false),
-            "camera_id": camera.as_str(),
-            "camera": camera_name,
-            "format": format.map_or_else(
-                || if detection.kind == DetectionKind::QrCode { "qr" } else { "barcode" },
-                ScanFormat::key,
-            ),
-            "payload": payload,
-        })
-        .to_string();
-
-        if let Err(error) = self.write_line(&line) {
-            // 失败后关闭句柄并退避：目录不可写/磁盘满时不再每帧重试。
-            self.file = None;
-            self.retry_at = now.checked_add(WRITE_RETRY_DELAY);
-            return Err(error);
-        }
-        self.retry_at = None;
-        // 写盘成功后才标记已记录；失败时下一帧会重试同一目标。
-        self.deduper.mark(key, now);
-        Ok(true)
+        self.observe_at(
+            camera,
+            camera_name,
+            std::slice::from_ref(detection),
+            now,
+            at,
+        )
+        .map(|written| written > 0)
     }
 
     fn write_line(&mut self, line: &str) -> io::Result<()> {
@@ -402,16 +607,319 @@ mod tests {
         let now = Instant::now();
         let barcode = detection(ScanFormat::QrCode, "same-frame");
 
-        assert!(
-            log.record_at(&camera(), "Camera 0", &barcode, now, stamp())
-                .expect("first")
-        );
-        assert!(
-            !log.record_at(&camera(), "Camera 0", &barcode, now, stamp())
-                .expect("duplicate")
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                &[barcode.clone(), barcode],
+                now,
+            )
+            .expect("one snapshot with duplicates"),
+            1
         );
 
         assert_eq!(lines(log.path()).len(), 1);
+    }
+
+    #[test]
+    fn stale_identity_is_replaced_when_another_code_decodes_at_the_same_spot() {
+        let (_directory, mut log) = temp_log();
+        let start = Instant::now();
+        let first = rect_detection(ScanFormat::Code128, "A", 0.3, 0.3, 0.2, 0.2);
+        let second = rect_detection(ScanFormat::Code128, "B", 0.3, 0.3, 0.2, 0.2);
+        let yellow = roi_at(0.3, 0.3, 0.2, 0.2);
+
+        assert_eq!(
+            observe_at(&mut log, &camera(), "Camera 0", &[first], start).expect("A"),
+            1
+        );
+        // A 离开后，同位置只剩 B 的黄框（此时无法区分，先续命 A）。
+        for offset in [1_500, 2_500, 3_500] {
+            assert_eq!(
+                observe_at(
+                    &mut log,
+                    &camera(),
+                    "Camera 0",
+                    std::slice::from_ref(&yellow),
+                    start + Duration::from_millis(offset),
+                )
+                .expect("yellow"),
+                0
+            );
+        }
+        // B 解码成功：应写 B 并把同位置的旧身份 A 替换掉。
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                std::slice::from_ref(&second),
+                start + Duration::from_millis(4_000),
+            )
+            .expect("B"),
+            1
+        );
+        assert_eq!(log.deduper.len(), 1, "stale identity A must be retired");
+
+        // 之后 B 一直以黄框存在，再次解码不能重复写。
+        for offset in [5_500, 6_500, 7_500] {
+            assert_eq!(
+                observe_at(
+                    &mut log,
+                    &camera(),
+                    "Camera 0",
+                    std::slice::from_ref(&yellow),
+                    start + Duration::from_millis(offset),
+                )
+                .expect("yellow B"),
+                0
+            );
+        }
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                &[second],
+                start + Duration::from_millis(8_500),
+            )
+            .expect("B decoded again"),
+            0
+        );
+        assert_eq!(lines(log.path()).len(), 2);
+    }
+
+    #[test]
+    fn same_snapshot_duplicate_of_an_existing_target_writes_nothing() {
+        let (_directory, mut log) = temp_log();
+        let start = Instant::now();
+        let barcode = rect_detection(ScanFormat::QrCode, "existing", 0.3, 0.3, 0.2, 0.2);
+
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                std::slice::from_ref(&barcode),
+                start,
+            )
+            .expect("first"),
+            1
+        );
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                &[barcode.clone(), barcode],
+                start + Duration::from_millis(500),
+            )
+            .expect("same snapshot duplicate on existing target"),
+            0
+        );
+        assert_eq!(log.deduper.len(), 1);
+        assert_eq!(lines(log.path()).len(), 1);
+    }
+
+    #[test]
+    fn adjacent_decoded_code_keeps_target_still_visible_as_roi() {
+        let (_directory, mut log) = temp_log();
+        let start = Instant::now();
+        let a = rect_detection(ScanFormat::QrCode, "A", 0.25, 0.3, 0.1, 0.4);
+        let b = rect_detection(ScanFormat::QrCode, "B", 0.40, 0.3, 0.1, 0.4);
+        let a_roi = roi_at(0.25, 0.3, 0.1, 0.4);
+
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                std::slice::from_ref(&a),
+                start,
+            )
+            .expect("A"),
+            1
+        );
+        // B 在 A 旁边 0.15 处首次解码，A 本帧只以黄框出现：不能把 A 退役掉。
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                &[b.clone(), a_roi],
+                start + Duration::from_millis(1_000),
+            )
+            .expect("B plus A's ROI"),
+            1
+        );
+        assert_eq!(log.deduper.len(), 2);
+        let b_target = log
+            .deduper
+            .targets
+            .iter()
+            .find(|target| target.identity.payload == "B")
+            .expect("B target");
+        assert!(
+            (b_target.rect.x - 0.40).abs() < 1e-6,
+            "A's ROI must not overwrite B's rect"
+        );
+
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                &[a, b],
+                start + Duration::from_millis(1_600),
+            )
+            .expect("both still alive"),
+            0
+        );
+        assert_eq!(lines(log.path()).len(), 2);
+    }
+
+    #[test]
+    fn adjacent_neighbor_without_a_detection_is_not_retired() {
+        let (_directory, mut log) = temp_log();
+        let start = Instant::now();
+        let a = rect_detection(ScanFormat::QrCode, "A", 0.25, 0.3, 0.1, 0.4);
+        let b = rect_detection(ScanFormat::QrCode, "B", 0.40, 0.3, 0.1, 0.4);
+
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                std::slice::from_ref(&a),
+                start,
+            )
+            .expect("A"),
+            1
+        );
+        // B 在 A 旁边首次解码；A 本帧恰好完全没框（短暂丢框），不能被误判成旧身份替换。
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                std::slice::from_ref(&b),
+                start + Duration::from_millis(1_000),
+            )
+            .expect("B"),
+            1
+        );
+        assert_eq!(log.deduper.len(), 2);
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                &[a, b],
+                start + Duration::from_millis(1_600),
+            )
+            .expect("A is still within the window"),
+            0
+        );
+        assert_eq!(lines(log.path()).len(), 2);
+    }
+
+    #[test]
+    fn roi_without_overlap_beyond_distance_threshold_does_not_keep_alive() {
+        let (_directory, mut log) = temp_log();
+        let start = Instant::now();
+        let decoded = rect_detection(ScanFormat::QrCode, "center", 0.1, 0.1, 0.1, 0.1);
+
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                std::slice::from_ref(&decoded),
+                start,
+            )
+            .expect("decoded"),
+            1
+        );
+        // 中心距离 0.30：旧阈值 0.35 会续命，收紧到 0.25 后必须视为无关目标。
+        let far_roi = roi_at(0.40, 0.10, 0.10, 0.10);
+        for offset in [1_500, 2_500, 3_500] {
+            assert_eq!(
+                observe_at(
+                    &mut log,
+                    &camera(),
+                    "Camera 0",
+                    std::slice::from_ref(&far_roi),
+                    start + Duration::from_millis(offset),
+                )
+                .expect("far roi"),
+                0
+            );
+        }
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                &[decoded],
+                start + Duration::from_millis(4_000),
+            )
+            .expect("reappeared"),
+            1
+        );
+        assert_eq!(lines(log.path()).len(), 2);
+    }
+
+    #[test]
+    fn roi_assignment_is_independent_of_detection_order() {
+        let (_directory, mut log) = temp_log();
+        let start = Instant::now();
+        let a = rect_detection(ScanFormat::QrCode, "A", 0.00, 0.45, 0.10, 0.10);
+        let b = rect_detection(ScanFormat::QrCode, "B", 0.37, 0.45, 0.10, 0.10);
+        // ROI1 离 B 略近（0.18）但离 A 也不远（0.19）；ROI2 只匹配 B。
+        let roi1 = roi_at(0.19, 0.45, 0.10, 0.10);
+        let roi2 = roi_at(0.37, 0.45, 0.10, 0.10);
+
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                &[a.clone(), b.clone()],
+                start,
+            )
+            .expect("two targets"),
+            2
+        );
+        for (offset, rois) in [
+            (1_500, [roi1.clone(), roi2.clone()]),
+            (2_500, [roi2.clone(), roi1.clone()]),
+            (3_500, [roi1, roi2]),
+        ] {
+            assert_eq!(
+                observe_at(
+                    &mut log,
+                    &camera(),
+                    "Camera 0",
+                    &rois,
+                    start + Duration::from_millis(offset),
+                )
+                .expect("rois"),
+                0
+            );
+        }
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                &[a, b],
+                start + Duration::from_millis(3_600),
+            )
+            .expect("both still alive"),
+            0
+        );
+        assert_eq!(lines(log.path()).len(), 2);
     }
 
     #[test]
@@ -651,7 +1159,7 @@ mod tests {
         log.record_at(
             &camera(),
             "Camera 0",
-            &detection(ScanFormat::QrCode, "a"),
+            &rect_detection(ScanFormat::QrCode, "a", 0.05, 0.05, 0.2, 0.2),
             start,
             stamp(),
         )
@@ -659,7 +1167,7 @@ mod tests {
         log.record_at(
             &camera(),
             "Camera 0",
-            &detection(ScanFormat::QrCode, "b"),
+            &rect_detection(ScanFormat::QrCode, "b", 0.7, 0.05, 0.2, 0.2),
             start,
             stamp(),
         )
@@ -669,7 +1177,7 @@ mod tests {
         log.record_at(
             &camera(),
             "Camera 0",
-            &detection(ScanFormat::QrCode, "c"),
+            &rect_detection(ScanFormat::QrCode, "c", 0.4, 0.4, 0.2, 0.2),
             start + DEDUP_WINDOW + Duration::from_millis(1),
             stamp(),
         )
@@ -797,6 +1305,434 @@ mod tests {
         assert_eq!(lines(log.path())[0]["format"], "code128");
     }
 
+    fn rect_detection(
+        format: ScanFormat,
+        payload: &str,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) -> Detection {
+        Detection {
+            rect: NormalizedRect {
+                x,
+                y,
+                width,
+                height,
+            },
+            quad: None,
+            kind: if format == ScanFormat::QrCode {
+                DetectionKind::QrCode
+            } else {
+                DetectionKind::Barcode
+            },
+            format: Some(format),
+            payload: Some(payload.to_string()),
+        }
+    }
+
+    fn roi_at(x: f32, y: f32, width: f32, height: f32) -> Detection {
+        Detection {
+            rect: NormalizedRect {
+                x,
+                y,
+                width,
+                height,
+            },
+            quad: None,
+            kind: DetectionKind::Roi,
+            format: None,
+            payload: None,
+        }
+    }
+
+    fn observe_at(
+        log: &mut ScanLog,
+        camera: &CameraId,
+        camera_name: &str,
+        detections: &[Detection],
+        now: Instant,
+    ) -> io::Result<usize> {
+        log.observe_at(camera, camera_name, detections, now, stamp())
+    }
+
+    #[test]
+    fn roi_keeps_a_target_alive_between_decodes() {
+        let (_directory, mut log) = temp_log();
+        let start = Instant::now();
+        let decoded = rect_detection(ScanFormat::QrCode, "qr-a", 0.2, 0.2, 0.2, 0.2);
+        let yellow = roi_at(0.21, 0.21, 0.2, 0.2);
+
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                std::slice::from_ref(&decoded),
+                start,
+            )
+            .expect("decoded"),
+            1
+        );
+        for offset in [800, 1_600, 2_400, 3_200, 4_000] {
+            assert_eq!(
+                observe_at(
+                    &mut log,
+                    &camera(),
+                    "Camera 0",
+                    std::slice::from_ref(&yellow),
+                    start + Duration::from_millis(offset),
+                )
+                .expect("yellow"),
+                0,
+                "ROI must not write a log line"
+            );
+        }
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                &[decoded],
+                start + Duration::from_millis(4_400),
+            )
+            .expect("decoded again"),
+            0,
+            "decoding again after a yellow phase is the same sighting"
+        );
+        assert_eq!(lines(log.path()).len(), 1);
+    }
+
+    #[test]
+    fn roi_follows_a_moving_target() {
+        let (_directory, mut log) = temp_log();
+        let start = Instant::now();
+        let decoded = rect_detection(ScanFormat::QrCode, "moving", 0.10, 0.30, 0.10, 0.10);
+
+        assert_eq!(
+            observe_at(&mut log, &camera(), "Camera 0", &[decoded], start).expect("decoded"),
+            1
+        );
+        for (offset, x) in [800, 1_600, 2_400, 3_200]
+            .into_iter()
+            .zip([0.25, 0.40, 0.55, 0.70])
+        {
+            assert_eq!(
+                observe_at(
+                    &mut log,
+                    &camera(),
+                    "Camera 0",
+                    &[roi_at(x, 0.30, 0.10, 0.10)],
+                    start + Duration::from_millis(offset),
+                )
+                .expect("moving roi"),
+                0
+            );
+        }
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                &[rect_detection(
+                    ScanFormat::QrCode,
+                    "moving",
+                    0.70,
+                    0.30,
+                    0.10,
+                    0.10
+                )],
+                start + Duration::from_millis(3_600),
+            )
+            .expect("decoded at new position"),
+            0
+        );
+        assert_eq!(lines(log.path()).len(), 1);
+    }
+
+    #[test]
+    fn roi_far_from_the_target_does_not_keep_it_alive() {
+        let (_directory, mut log) = temp_log();
+        let start = Instant::now();
+        let decoded = rect_detection(ScanFormat::Code128, "left", 0.05, 0.05, 0.2, 0.2);
+
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                std::slice::from_ref(&decoded),
+                start,
+            )
+            .expect("decoded"),
+            1
+        );
+        for offset in [1_500, 2_500, 3_500] {
+            assert_eq!(
+                observe_at(
+                    &mut log,
+                    &camera(),
+                    "Camera 0",
+                    &[roi_at(0.7, 0.7, 0.2, 0.2)],
+                    start + Duration::from_millis(offset),
+                )
+                .expect("far roi"),
+                0
+            );
+        }
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                &[decoded],
+                start + Duration::from_millis(4_000),
+            )
+            .expect("reappeared"),
+            1
+        );
+        assert_eq!(lines(log.path()).len(), 2);
+    }
+
+    #[test]
+    fn a_short_gap_without_any_box_still_dedupes() {
+        let (_directory, mut log) = temp_log();
+        let start = Instant::now();
+        let decoded = rect_detection(ScanFormat::QrCode, "gap", 0.2, 0.2, 0.2, 0.2);
+
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                std::slice::from_ref(&decoded),
+                start,
+            )
+            .expect("decoded"),
+            1
+        );
+        for offset in [500, 1_000, 1_500] {
+            assert_eq!(
+                observe_at(
+                    &mut log,
+                    &camera(),
+                    "Camera 0",
+                    &[],
+                    start + Duration::from_millis(offset),
+                )
+                .expect("no detections"),
+                0
+            );
+        }
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                &[decoded],
+                start + Duration::from_millis(1_900),
+            )
+            .expect("within window"),
+            0
+        );
+        assert_eq!(lines(log.path()).len(), 1);
+    }
+
+    #[test]
+    fn two_targets_in_one_camera_are_tracked_independently() {
+        let (_directory, mut log) = temp_log();
+        let start = Instant::now();
+        let left = rect_detection(ScanFormat::QrCode, "left-code", 0.05, 0.3, 0.2, 0.4);
+        let right = rect_detection(ScanFormat::QrCode, "right-code", 0.7, 0.3, 0.2, 0.4);
+
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                &[left.clone(), right.clone()],
+                start,
+            )
+            .expect("two codes"),
+            2
+        );
+        for offset in [1_500, 2_500, 3_500] {
+            assert_eq!(
+                observe_at(
+                    &mut log,
+                    &camera(),
+                    "Camera 0",
+                    &[roi_at(0.06, 0.3, 0.2, 0.4)],
+                    start + Duration::from_millis(offset),
+                )
+                .expect("roi on left only"),
+                0
+            );
+        }
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                &[left, right],
+                start + Duration::from_millis(4_000),
+            )
+            .expect("left kept alive, right reappeared"),
+            1
+        );
+        let lines = lines(log.path());
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[2]["payload"], "right-code");
+    }
+
+    #[test]
+    fn one_roi_refreshes_only_one_of_two_identical_targets() {
+        let (_directory, mut log) = temp_log();
+        let start = Instant::now();
+        let left = rect_detection(ScanFormat::QrCode, "duplicate", 0.05, 0.3, 0.2, 0.4);
+        let right = rect_detection(ScanFormat::QrCode, "duplicate", 0.7, 0.3, 0.2, 0.4);
+
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                &[left.clone(), right.clone()],
+                start,
+            )
+            .expect("two identical codes at different positions"),
+            2
+        );
+        for offset in [1_500, 2_500, 3_500] {
+            assert_eq!(
+                observe_at(
+                    &mut log,
+                    &camera(),
+                    "Camera 0",
+                    &[roi_at(0.06, 0.3, 0.2, 0.4)],
+                    start + Duration::from_millis(offset),
+                )
+                .expect("roi on left only"),
+                0
+            );
+        }
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                &[left, right],
+                start + Duration::from_millis(4_000),
+            )
+            .expect("only the right target reappeared"),
+            1
+        );
+        let lines = lines(log.path());
+        assert_eq!(lines.len(), 3);
+        assert!(lines.iter().all(|line| line["payload"] == "duplicate"));
+    }
+
+    #[test]
+    fn decoded_boxes_that_move_are_still_deduped() {
+        let (_directory, mut log) = temp_log();
+        let start = Instant::now();
+
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                &[rect_detection(
+                    ScanFormat::QrCode,
+                    "moving-decoded",
+                    0.1,
+                    0.3,
+                    0.1,
+                    0.1
+                )],
+                start,
+            )
+            .expect("first"),
+            1
+        );
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                &[rect_detection(
+                    ScanFormat::QrCode,
+                    "moving-decoded",
+                    0.2,
+                    0.3,
+                    0.1,
+                    0.1
+                )],
+                start + Duration::from_millis(1_000),
+            )
+            .expect("moved"),
+            0
+        );
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                &[rect_detection(
+                    ScanFormat::QrCode,
+                    "moving-decoded",
+                    0.3,
+                    0.3,
+                    0.1,
+                    0.1
+                )],
+                start + Duration::from_millis(2_000),
+            )
+            .expect("moved again"),
+            0
+        );
+        assert_eq!(lines(log.path()).len(), 1);
+    }
+
+    #[test]
+    fn overlapping_different_payloads_each_get_a_target() {
+        let (_directory, mut log) = temp_log();
+        let start = Instant::now();
+        let first = rect_detection(ScanFormat::Ean13, "0012345678905", 0.2, 0.2, 0.3, 0.3);
+        let second = rect_detection(
+            ScanFormat::QrCode,
+            "https://example.com",
+            0.2,
+            0.2,
+            0.3,
+            0.3,
+        );
+
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                &[first.clone(), second.clone()],
+                start,
+            )
+            .expect("two payloads"),
+            2
+        );
+        assert_eq!(
+            observe_at(
+                &mut log,
+                &camera(),
+                "Camera 0",
+                &[first, second],
+                start + Duration::from_millis(500),
+            )
+            .expect("still deduped"),
+            0
+        );
+        assert_eq!(lines(log.path()).len(), 2);
+    }
+
     /// 真实相机冒烟：多台相机同时观察视野里的码，验证去重与按相机隔离。
     ///
     /// 默认忽略；需要硬件时运行：
@@ -826,18 +1762,19 @@ mod tests {
         while Instant::now() < deadline {
             for (info, session) in &sessions {
                 let snapshot = session.mailbox().take();
-                for detection in snapshot.detections.iter() {
-                    if detection.payload.is_some() {
+                let written = log
+                    .observe(&info.id, &info.name, &snapshot.detections, Instant::now())
+                    .expect("observe");
+                if written > 0 {
+                    for detection in snapshot
+                        .detections
+                        .iter()
+                        .filter(|detection| detection.payload.is_some())
+                    {
                         seen.insert((info.id.clone(), detection.payload.clone()));
-                        let written = log
-                            .record(&info.id, &info.name, detection, Instant::now())
-                            .expect("record");
                         println!(
-                            "camera {} format {:?} payload {:?}: {}",
-                            info.name,
-                            detection.format,
-                            detection.payload,
-                            if written { "logged" } else { "deduped" }
+                            "camera {} format {:?} payload {:?}: logged",
+                            info.name, detection.format, detection.payload
                         );
                     }
                 }
