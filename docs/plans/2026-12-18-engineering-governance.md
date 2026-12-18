@@ -58,15 +58,17 @@
   `remove_live_missing` 分支。**确定**。
 
 ### P3（复杂度/一致性）
-- **F8**：`MetricsPoint`/`MetricsHistory` 是纯数据，却放在 `platform`，导致 `ui -> platform`、
-  `capture -> platform` 的多余依赖边。**确定**。
+- **F8**：`MetricsPoint`/`MetricsHistory` 是纯数据，却放在 `platform`，导致 `ui -> platform`
+  的多余依赖边（`capture -> platform` 是采样器 `CameraMetrics` 的正常依赖，不在本项内）。
+  **确定**。
 - **D1**：ffmpeg 固定查找目录在 `candidate_dirs` 与 `search_summary` 各写一遍。**确定**。
 - **vendor/nokhwa 版本漂移**：`vendor/` 与 `Cargo.lock` 的版本一致性无人校验。**确定**。
 - **F14**：`src/capture/decode.rs` 三处未检查乘法，与 `frame_size.rs`/`frame.rs` 的 checked 风格不一致。**确定**。
 - **T3/E6/E7**：诊断丢弃不一致：issue 溢出静默、`join` panic 被丢弃、stop 分支错误完全静默。**确定**。
-- **X1 死 API/纯转发**：`CameraRegistry::enabled`（仅集成测试）、`AppMetrics::default`、
-  `resolve_log_path`、`domain/mod.rs` 的无人使用重导出、`ControlInfo::adjust`（生产 0 调用，
-  仅测试）。**确定**。
+- **X1 死 API**：`CameraRegistry::enabled`（仅集成测试）、`AppMetrics::default`、
+  `domain/mod.rs` 的无人使用重导出、`ControlInfo::adjust`（生产 0 调用，仅测试）。
+  `resolve_log_path` 虽然只做转发，但它是 `CAM4U_SCAN_LOG` 覆盖规则的测试缝
+  （避免测试修改进程环境变量），评估后保留。**确定**。
 
 ### 明确不采纳 / 已验证不成立
 - **F6「缩略图模式仍每帧上传整帧纹理」：不成立**。`RenderImage::new` 只是包装
@@ -107,7 +109,9 @@
 ### 阶段 B：P2 可靠性
 4. **E2/F13**：`ScanLog` 增加 `retry_at` 退避、成功写重置、`close()`；Unix 下 0600
    （已有文件也收紧，chmod 失败只记 debug，避免在不支持的文件系统上把日志写死）。
-   TDD：失败后窗口内不再尝试、窗口后恢复写入、成功后错误状态复位。
+   TDD：失败后窗口内不再尝试、窗口后恢复写入、关闭后重开、权限收紧。
+   app 层的「一次连续失败只提示一次」是简单布尔复位，未单独单测（`ScanLog` 层已覆盖
+   退避与恢复）。
 5. **E3/E4**：采集循环的可变状态收进 `CaptureRuntime`（扫码码制 + 录像），
    `run()` 在正常/错误/panic 退出时统一 finalize 并上报；0 帧录像在 finalize 前丢弃，
    发 warning 并删除空文件（避免暴露 ffmpeg 内部错误）。真实相机验证见第 6 节。
@@ -121,12 +125,18 @@
 8. **F5**：`update::restart()` 封装 `self_update`；在 `tests/dependency_policy.rs` 增加
    「`self_update` 只能出现在 `src/update.rs`」的静态检查。
 9. **F8**：`domain/metrics.rs`；更新导入与 `tests/consistency.rs` 的 ALLOWED 表、README 架构树。
-10. **P3 清理**：死 API、`resolve_log_path`、ffmpeg 目录单一来源、decode checked_mul、
-    诊断日志一致性；补充 vendor 版本守卫测试。
+10. **P3 清理**：死 API、ffmpeg 目录单一来源、decode checked_mul、诊断日志一致性；
+    补充 vendor 版本守卫测试。
+11. **CI 门禁**：在 `ci.yml` 增加顶层 `ci-gate`，聚合 verify/check/build；被调用
+    workflow 的 summary 在上游失败时不会运行，放在 caller 才能保证失败可见。
+    已核对 GitHub API：仓库当前 **未配置 branch protection**，因此不需要迁移
+    required check；该 job 可供后续开启保护时直接使用。
 
 ### 阶段 D：文档与交付
-11. 更新 README（架构树、分层说明、录像/扫码日志/启动行为、测试列表）。
-12. 全量门禁 + 真实相机运行验证 + 两轮独立子代理审查 + PR/CI/合并。
+12. 更新 README 的既有漂移（架构树与路径、测试列表、发布资产、AUR 架构限制、
+    action 版本、docs/index 入口、本地命令依赖）；本轮没有需要新增说明的用户可见
+    行为变化（空录像/识别异常的提示走既有错误通道）。
+13. 全量门禁 + 真实相机运行验证 + 两轮独立子代理审查 + PR/CI/合并。
 
 ## 4. 测试清单（新增/修改）
 
@@ -136,8 +146,9 @@
 - 录像终态：真实相机集成验证（临时 example，运行后删除），见第 6 节。
 - `tests/dependency_policy.rs`：`self_update` 只出现在 `update` 模块；vendor/lock 版本一致。
 - `src/capture/ffmpeg.rs`：查找目录与错误文案共用同一来源。
-- `tests/consistency.rs`：分层表随 metrics 迁移更新；README 模块检查增加解析器自测，
-  避免再次写成“永远为真”的空洞测试。
+- `tests/consistency.rs`：分层表随 metrics 迁移更新；README 文件检查改为**完整相对路径**
+  （能发现移动/重复），模块检查改为双向集合比较并增加解析器自测；locale 目录必须
+  反向映射到 `Language::ALL`。
 - 删除：`tests/domain_rules.rs`（两条断言分别与 `frame.rs` 单测重复、以及只测试死 API
   `ControlInfo::adjust`）。
 

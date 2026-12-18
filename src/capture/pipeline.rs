@@ -197,8 +197,6 @@ pub(super) fn run(
         )
     }));
 
-    finish_leftover_recording(&mut runtime.recorder, &publisher, &info);
-
     match result {
         Ok(Ok(())) => {}
         Ok(Err(error)) if !stop.load(Ordering::Relaxed) => {
@@ -254,6 +252,10 @@ pub(super) fn run(
             );
         }
     }
+
+    // 放在状态收敛之后：收尾失败时保留 `RecordingState::Error`，不被上面的
+    // `Idle` 覆盖。
+    finish_leftover_recording(&mut runtime.recorder, &publisher, &info);
 }
 
 /// 记录一条非致命错误，同时同步给 UI。

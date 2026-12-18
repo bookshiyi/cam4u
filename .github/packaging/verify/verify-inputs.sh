@@ -33,6 +33,13 @@ yaml_parse() {
     fi
 }
 
+# jq 用来从 targets.json 派生 MSIX 目标；缺失时进程替换会静默失败，
+# 让整段检查打印 ok 却什么都没验。必须显式失败。
+if ! command -v jq >/dev/null 2>&1; then
+    echo "::error::jq is required for the release-input checks" >&2
+    exit 1
+fi
+
 if python3 -c 'import yaml' >/dev/null 2>&1; then
     yaml_parser=python
 elif command -v ruby >/dev/null 2>&1; then
@@ -186,8 +193,10 @@ begin
 tmp_msix="$(mktemp -d)"
 trap 'rm -rf "$tmp_msix"' EXIT
 msix_failed=0
+msix_targets=0
 while IFS= read -r target; do
     [ -n "$target" ] || continue
+    msix_targets=$((msix_targets + 1))
     : > "$tmp_msix/cam4u.exe"
     if ! MSSTORE_IDENTITY_NAME=Cam4u \
          MSSTORE_PUBLISHER='CN=00000000-0000-0000-0000-000000000000' \
@@ -270,10 +279,13 @@ PY
 done < <(jq -r '.[] | select(.platform == "windows") | .target' \
     "$root/.github/packaging/targets.json")
 
+if [ "$msix_targets" -eq 0 ]; then
+    err "targets.json has no Windows target; the MSIX check would be a no-op"
+fi
 if [ "$msix_failed" -ne 0 ]; then
     err "one or more MSIX manifests are invalid"
 fi
-note "MSIX manifests render and are semantically valid"
+note "MSIX manifests render and are semantically valid ($msix_targets targets)"
 
 begin
 # 9. MSIX 图标母版。winapp 的 update-assets 按 SVG 的 viewBox / width 渲染，

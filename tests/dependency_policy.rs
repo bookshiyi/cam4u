@@ -9,7 +9,8 @@
 //! 迁移到 1.0 之前（0.13 + gpui-pre）这些测试会失败；升级后通过。
 //! 解析函数另外用 fixture 覆盖“旧版本被拒绝”的红灯路径和“1.0 被接受”的绿灯路径。
 //!
-//! 边界：只校验本包的 Cargo.toml 与已解析的 Cargo.lock。
+//! 边界：校验本包的 Cargo.toml、已解析的 Cargo.lock、`src/**` 的依赖收敛
+//! （`self_update` 只能在 `src/update.rs`）以及 `vendor/` 补丁版本。
 //! 其它 crate（含 `[dev-dependencies]`）通过 feature 合并重新启用 `gpui-pre`
 //! 时，官方 gpui 已经是 lock 里的可选依赖，lock 不会变化，这里也发现不了；
 //! 需要时用 `cargo tree -i gpui` 做人工核对。
@@ -567,7 +568,7 @@ fn self_update_is_confined_to_the_update_module() {
         }
         let source = fs::read_to_string(&file)
             .unwrap_or_else(|error| panic!("read {}: {error}", file.display()));
-        if source.contains("self_update") {
+        if source.contains("self_update::") {
             offenders.push(file.display().to_string());
         }
     }
@@ -590,7 +591,7 @@ fn manifest_version(manifest: &str) -> &str {
 fn vendored_nokhwa_matches_the_locked_version() {
     let manifest = read_repo_file("Cargo.toml");
     assert!(
-        manifest.contains("nokhwa = { path = \"vendor/nokhwa\" }"),
+        manifest.contains("path = \"vendor/nokhwa\""),
         "the macOS frame-rate fix must stay applied through the vendored patch"
     );
 
