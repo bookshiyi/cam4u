@@ -106,15 +106,23 @@ fn candidate_dirs(path_var: Option<OsString>) -> Vec<PathBuf> {
     dirs
 }
 
-/// 供错误文案使用的查找范围描述，复用 [`candidate_dirs`] 的同一组目录。
+/// 供错误文案使用的查找范围描述，直接从 [`candidate_dirs`] 派生。
 fn search_summary() -> String {
     #[cfg(unix)]
     {
-        let mut parts: Vec<String> = FIXED_DIRS.map(str::to_string).to_vec();
-        if dirs::home_dir().is_some() {
-            parts.push("~/.local/bin".to_string());
-        }
-        parts.push(LAST_FIXED_DIR.to_string());
+        let home = dirs::home_dir();
+        let parts: Vec<String> = candidate_dirs(None)
+            .into_iter()
+            .map(|dir| {
+                home.as_deref()
+                    .and_then(|home| dir.strip_prefix(home).ok())
+                    .filter(|relative| !relative.as_os_str().is_empty())
+                    .map_or_else(
+                        || dir.display().to_string(),
+                        |relative| format!("~/{}", relative.display()),
+                    )
+            })
+            .collect();
         format!("{} 与 PATH", parts.join("、"))
     }
     #[cfg(not(unix))]
@@ -170,10 +178,21 @@ mod tests {
         assert!(dirs.contains(&PathBuf::from(LAST_FIXED_DIR)));
 
         let summary = search_summary();
-        for dir in FIXED_DIRS {
-            assert!(summary.contains(dir), "{dir} missing from {summary}");
+        let home = dirs::home_dir();
+        for dir in candidate_dirs(None) {
+            let display = home
+                .as_deref()
+                .and_then(|home| dir.strip_prefix(home).ok())
+                .filter(|relative| !relative.as_os_str().is_empty())
+                .map_or_else(
+                    || dir.display().to_string(),
+                    |relative| format!("~/{}", relative.display()),
+                );
+            assert!(
+                summary.contains(&display),
+                "{display} missing from {summary}"
+            );
         }
-        assert!(summary.contains(LAST_FIXED_DIR));
         assert!(summary.contains("PATH"));
     }
 

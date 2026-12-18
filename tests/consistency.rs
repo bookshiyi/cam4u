@@ -418,8 +418,8 @@ fn split_top_level(group: &str) -> Vec<&str> {
 /// The tree uses four columns per nesting level (`├── ` at the top, `│   ├── `
 /// below). `mod.rs` is represented by its directory and is skipped; every other
 /// file is compared by full relative path, so moves and duplicate entries fail.
-fn architecture_source_paths(architecture: &str) -> BTreeSet<String> {
-    let mut paths = BTreeSet::new();
+fn architecture_source_paths(architecture: &str) -> Vec<String> {
+    let mut paths = Vec::new();
     let mut stack: Vec<String> = Vec::new();
     let mut inside = false;
     for line in architecture.lines() {
@@ -444,16 +444,17 @@ fn architecture_source_paths(architecture: &str) -> BTreeSet<String> {
         }
         stack.push(name.to_string());
         if token.ends_with(".rs") && name != "mod.rs" {
-            paths.insert(format!("src/{}", stack.join("/")));
+            paths.push(format!("src/{}", stack.join("/")));
         }
     }
+    paths.sort();
     paths
 }
 
-fn source_file_paths(root: &Path) -> BTreeSet<String> {
+fn source_file_paths(root: &Path) -> Vec<String> {
     let mut files = Vec::new();
     rust_files(&root.join("src"), &mut files);
-    files
+    let mut paths: Vec<String> = files
         .into_iter()
         .filter(|path| path.file_name().is_some_and(|name| name != "mod.rs"))
         .map(|path| {
@@ -462,7 +463,9 @@ fn source_file_paths(root: &Path) -> BTreeSet<String> {
                 .to_string_lossy()
                 .replace('\\', "/")
         })
-        .collect()
+        .collect();
+    paths.sort();
+    paths
 }
 
 /// Top-level entries of the README tree (modules plus crate roots).
@@ -679,14 +682,14 @@ fn architecture_parsers_ignore_nested_entries() {
     assert_eq!(
         architecture_source_paths(tree),
         [
+            "src/app/update.rs",
             "src/main.rs",
             "src/update.rs",
-            "src/app/update.rs",
             "src/util.rs"
         ]
         .into_iter()
         .map(str::to_string)
-        .collect()
+        .collect::<Vec<_>>()
     );
 }
 

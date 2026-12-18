@@ -134,8 +134,8 @@
 
 ### 阶段 D：文档与交付
 12. 更新 README 的既有漂移（架构树与路径、测试列表、发布资产、AUR 架构限制、
-    action 版本、docs/index 入口、本地命令依赖）；本轮没有需要新增说明的用户可见
-    行为变化（空录像/识别异常的提示走既有错误通道）。
+    action 版本、docs/index 入口、本地命令依赖），并补充本轮新增的用户可见提示
+    （0 帧录像、识别线程 panic、扫码日志失败退避与文件权限）。
 13. 全量门禁 + 真实相机运行验证 + 两轮独立子代理审查 + PR/CI/合并。
 
 ## 4. 测试清单（新增/修改）
@@ -166,11 +166,14 @@
 
 ## 6. 已执行的运行时验证
 
+> 本节是人工/硬件验证记录：多相机、录像和扫码日志结果依赖真实相机与临时脚本，
+> 无法从仓库直接复现；扫码可用下方 ignored 测试复现。
+
 - `cargo run --example probe`：枚举到 2 台真实相机；`cargo run --example detect`：
   从真实画面识别出二维码并输出四角坐标。
 - 运行应用（`RUST_LOG=cam4u=info`）：4 台相机（Integrated / 2K USB / HIK / USB Video）
   同时出流，说明启动异步枚举与多相机会话正常。
-- 扫码：`cargo test --ignored app::scan_log::tests::real_cameras_log_visible_codes_once`：
+- 扫码：`cargo test --locked --lib app::scan_log::tests::real_cameras_log_visible_codes_once -- --ignored --nocapture`：
   3 台相机识别同一二维码，去重后写入 3 条 JSONL。
 - 录像：临时 example 启动会话、录制 2 秒后直接丢弃会话；录像被上报并落盘
   （7.3 MB，ffprobe 可读）。立即开始/停止的 0 帧录像被删除并产生

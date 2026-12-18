@@ -200,9 +200,8 @@ pub(super) fn run(
     match result {
         Ok(Ok(())) => {}
         Ok(Err(error)) if !stop.load(Ordering::Relaxed) => {
-            // 录像已经在上面的 `finish_leftover_recording` 里收尾并上报；
-            // 这里把状态收敛，否则 UI 会一直认为该相机仍在录像，全局录像和
-            // 更新入口都会永久卡住。
+            // 录像会在函数末尾统一收尾；这里先收敛状态，否则 UI 会一直
+            // 认为该相机仍在录像，全局录像和更新入口都会永久卡住。
             publisher.set_recording(RecordingState::Idle);
             // 打开相机失败时保留 `CaptureError` 的结构化摘要/建议；
             // 其他采集错误（取帧、解码等）用带相机名的通用文案。
@@ -255,7 +254,7 @@ pub(super) fn run(
 
     // 放在状态收敛之后：收尾失败时保留 `RecordingState::Error`，不被上面的
     // `Idle` 覆盖。
-    finish_leftover_recording(&mut runtime.recorder, &publisher, &info);
+    finish_leftover_recording(runtime.recorder.take(), &publisher, &info);
 }
 
 /// 记录一条非致命错误，同时同步给 UI。
@@ -764,8 +763,7 @@ fn capture_loop(
                 )
                 .with_hint(t!("capture.recording_interrupted_hint")),
             );
-            publisher.set_recording(RecordingState::Error);
-            runtime.recorder = None;
+            finish_leftover_recording(runtime.recorder.take(), publisher, info);
         }
 
         // 分析走独立线程，队列容量为 1；采集线程按 10Hz 提交，工作线程忙时直接
@@ -815,11 +813,11 @@ fn capture_loop(
 
 /// 采集线程退出时仍有录像在写：统一收尾并上报，避免用户数据静默结束。
 fn finish_leftover_recording(
-    recorder: &mut Option<FfmpegRecorder>,
+    recorder: Option<FfmpegRecorder>,
     publisher: &FramePublisher,
     info: &CameraInfo,
 ) {
-    let Some(active) = recorder.take() else {
+    let Some(active) = recorder else {
         return;
     };
     match finish_recording(active, publisher, info) {

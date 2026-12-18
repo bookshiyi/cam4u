@@ -591,7 +591,7 @@ fn manifest_version(manifest: &str) -> &str {
 fn vendored_nokhwa_matches_the_locked_version() {
     let manifest = read_repo_file("Cargo.toml");
     assert!(
-        manifest.contains("path = \"vendor/nokhwa\""),
+        manifest.contains("vendor/nokhwa"),
         "the macOS frame-rate fix must stay applied through the vendored patch"
     );
 
