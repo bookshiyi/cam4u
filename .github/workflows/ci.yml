@@ -46,3 +46,29 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       profile: debug
+
+  # 总门禁：branch protection 可以把 required check 指向这一个 job。
+  # 放在调用方而不是被调用的 build.yml 里：上游失败时 caller job 会被跳过，
+  # 被调用 workflow 的 summary 根本不会运行，required check 可能一直 pending。
+  gate:
+    name: ci-gate
+    needs: [verify, check, build]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every stage to succeed
+        shell: bash
+        env:
+          VERIFY: ${{ needs.verify.result }}
+          CHECK: ${{ needs.check.result }}
+          BUILD: ${{ needs.build.result }}
+        run: |
+          set -euo pipefail
+          for stage in VERIFY CHECK BUILD; do
+              result="${!stage}"
+              if [ "$result" != "success" ]; then
+                  echo "::error::$stage result: $result"
+                  exit 1
+              fi
+          done
