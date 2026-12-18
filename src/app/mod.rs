@@ -4,10 +4,11 @@
 //! 具体的发现差量逻辑在 [`registry`]，录制/截图等动作在 `actions`，
 //! 布局计算和主次切换动画在 `camera_layout`，画面与检测框绘制在
 //! `camera_overlay`，识别标签的旋转/底色绘制在 `detection_label`，
-//! 数字控制项的滑动条状态在 `control_sliders`。这样根视图不会继续膨胀成
-//! 上帝对象。
+//! 数字控制项的滑动条状态在 `control_sliders`，扫码事件 fanout / 重放 / 消费者
+//! 生命周期在 `scan_pipeline`。这样根视图不会继续膨胀成上帝对象。
 
 mod actions;
+mod app_settings;
 mod camera_layout;
 mod camera_overlay;
 mod camera_settings;
@@ -17,7 +18,9 @@ mod detection_label;
 mod format_select;
 mod notices;
 pub mod registry;
+pub mod scan_events;
 mod scan_log;
+mod scan_pipeline;
 mod update;
 mod view;
 
@@ -26,6 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
+use chrono::Local;
 use gpui_fps::FpsMonitor;
 use gpui_kit::{Context, Entity};
 
@@ -34,7 +38,8 @@ use self::camera_tile::CameraTile;
 use self::control_sliders::ControlSliders;
 use self::notices::RecordingSavedTotals;
 use self::registry::CameraRegistry;
-use self::scan_log::{ScanLog, scan_log_path};
+use self::scan_log::scan_log_path;
+use self::scan_pipeline::ScanPipeline;
 use crate::capture::{CameraSnapshot, CaptureSession, list_cameras, reap};
 use crate::domain::camera::{CameraId, CameraInfo, CameraStatus, StreamFormat};
 use crate::domain::control::{ControlId, ControlValue};
@@ -43,6 +48,8 @@ use crate::domain::error::{CaptureError, CaptureResult, Issue, Severity};
 use crate::domain::metrics::{MetricsHistory, MetricsPoint};
 use crate::domain::recording::RecordingSummary;
 use crate::platform::app_metrics;
+use crate::settings::{load_settings, settings_path};
+use crate::test_service::TestService;
 use crate::ui::metrics::format_gpu;
 use crate::util::{env_flag, format_bytes};
 use rust_i18n::t;
@@ -79,12 +86,12 @@ pub struct Cam4uApp {
     pub(crate) settings: Option<CameraId>,
     /// 全局扫码检测码制；新建的相机会沿用当前选择。
     pub(crate) scan_formats: ScanFormats,
-    /// 扫码日志开关；关闭时不写入任何日志。
-    pub(crate) scan_logging: bool,
-    /// 扫码日志：按相机 + 码制 + 内容去重后追加 JSONL。
-    scan_log: ScanLog,
+    /// 扫码事件管线：单生产者 + 本地日志 / Webhook 两个消费者。
+    scan: ScanPipeline,
     /// 日志写入失败只提示一次，避免持续刷通知。
     scan_log_error_reported: bool,
+    /// 设置页「打开测试服务」启动的本机接收器；App 存活期间复用。
+    test_service: Option<TestService>,
     /// UI 渲染帧计数；后台采样线程据此计算应用 FPS。
     pub(crate) frames: Arc<AtomicU64>,
     /// 整个应用的历史汇总曲线；最后一个点即当前值。
@@ -115,6 +122,12 @@ pub struct Cam4uApp {
 
 impl Cam4uApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        let settings = load_settings(&settings_path());
+        let (scan, webhook_start_error) = ScanPipeline::new(
+            scan_log_path(),
+            &settings.webhook_url,
+            settings.include_scan_image,
+        );
         let mut app = Self {
             cameras: Vec::new(),
             sessions: BTreeMap::new(),
@@ -128,9 +141,9 @@ impl Cam4uApp {
             layout_animation: 0,
             settings: None,
             scan_formats: ScanFormats::default(),
-            scan_logging: false,
-            scan_log: ScanLog::new(scan_log_path()),
+            scan,
             scan_log_error_reported: false,
+            test_service: None,
             frames: Arc::new(AtomicU64::new(0)),
             summary_history: MetricsHistory::new(),
             fps_monitor: None,
@@ -145,6 +158,12 @@ impl Cam4uApp {
             snapshot_in_flight: false,
             enumeration_failed: false,
         };
+        if let Some(error) = webhook_start_error {
+            app.pending_notices.push_back(Issue::warning(
+                t!("app_settings.webhook_start_failed"),
+                error,
+            ));
+        }
 
         // 设备枚举只保留这一条路径：启动时立即扫描一次，之后每 2 秒检查热插拔。
         //
@@ -307,37 +326,43 @@ impl Cam4uApp {
             return;
         };
 
-        // 扫码日志按整帧观察：已解码结果写日志并登记目标，黄框（ROI）只按空间
-        // 一对一刷新已有目标，避免目标在短暂无法解码时超时被重复记录。
-        if self.scan_logging {
+        // 预览采集的识别结果由 ScanPipeline 内单一生产者跟踪（含黄框 ROI），
+        // 再把本帧新事件分发给本地日志与 Webhook 两个消费者。
+        if self.scan.observing() {
             let camera_name = self.cameras[index].info.short_name().to_string();
-            let now = Instant::now();
-            match self
-                .scan_log
-                .observe(id, &camera_name, &snapshot.detections, now)
-            {
-                // 每次连续失败只提示一次；一次成功写入说明目录/磁盘已恢复，
-                // 之后再次失败会重新提示。退避在 ScanLog 内完成，避免每帧
-                // 重复 syscall / 重复通知。
-                Ok(written) => {
-                    if written > 0 {
-                        self.scan_log_error_reported = false;
+            let outcome = self.scan.observe_snapshot(
+                id,
+                &camera_name,
+                &snapshot.detections,
+                snapshot.frame.as_ref(),
+                Instant::now(),
+                Local::now(),
+            );
+            if let Some(result) = outcome.log {
+                match result {
+                    // 每次连续失败只提示一次；一次成功写入说明目录/磁盘已恢复，
+                    // 之后再次失败会重新提示。退避在 ScanLog 内完成，避免每帧
+                    // 重复 syscall / 重复通知。
+                    Ok(written) => {
+                        if written > 0 {
+                            self.scan_log_error_reported = false;
+                        }
                     }
-                }
-                Err(error) => {
-                    if self.scan_log_error_reported {
-                        log::debug!("scan log write failed: {error}");
-                    } else {
-                        log::warn!("scan log write failed: {error}");
-                        self.scan_log_error_reported = true;
-                        let path = self.scan_log.path().display().to_string();
-                        self.report_issue(
-                            Issue::warning(
-                                t!("scan.log_write_failed"),
-                                t!("scan.log_write_failed_detail", path = path, error = error),
-                            )
-                            .with_hint(t!("scan.log_write_failed_hint")),
-                        );
+                    Err(error) => {
+                        if self.scan_log_error_reported {
+                            log::debug!("scan log write failed: {error}");
+                        } else {
+                            log::warn!("scan log write failed: {error}");
+                            self.scan_log_error_reported = true;
+                            let path = self.scan.log_path().display().to_string();
+                            self.report_issue(
+                                Issue::warning(
+                                    t!("scan.log_write_failed"),
+                                    t!("scan.log_write_failed_detail", path = path, error = error),
+                                )
+                                .with_hint(t!("scan.log_write_failed_hint")),
+                            );
+                        }
                     }
                 }
             }
@@ -468,6 +493,7 @@ impl Cam4uApp {
         self.control_sliders.remove_camera(device);
         self.pending_retries.remove(device);
         self.preference_fix_pending.remove(device);
+        self.scan.remove_camera(device);
 
         if let Some(index) = self.tile_index(device) {
             let mut tile = self.cameras.remove(index);
@@ -664,20 +690,20 @@ impl Cam4uApp {
 
     /// 开关扫码日志。
     ///
-    /// 打开时清空去重状态，让当前画面里已经出现的码立即记录一条；
-    /// 关闭时不写入，但保留已经写入的文件内容。
+    /// 打开时只登记日志消费者的重放集合，让当前画面仍可见的已解码目标在下次
+    /// 快照写入日志；关闭时释放句柄并丢弃日志 pending，不影响 Webhook；两个
+    /// 消费者都关闭时才清空共享生产者状态。
     pub(crate) fn set_scan_logging(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.scan_logging == enabled {
+        if self.scan.logging() == enabled {
             return;
         }
-        self.scan_logging = enabled;
+        let cameras = self.active_camera_ids();
         if enabled {
             self.scan_log_error_reported = false;
-            self.scan_log.reset();
-            log::info!("scan log enabled: {}", self.scan_log.path().display());
-        } else {
-            // 关闭时释放句柄：外部轮转/删除文件后不会继续写旧 inode。
-            self.scan_log.close();
+        }
+        self.scan.set_logging(enabled, &cameras, Local::now());
+        if enabled {
+            log::info!("scan log enabled: {}", self.scan.log_path().display());
         }
         cx.notify();
     }
@@ -834,6 +860,13 @@ impl Cam4uApp {
 
     fn sort_cameras(&mut self) {
         self.cameras.sort_by_key(|tile| tile.info.index);
+    }
+
+    fn active_camera_ids(&self) -> BTreeSet<CameraId> {
+        self.cameras
+            .iter()
+            .map(|tile| tile.info.id.clone())
+            .collect()
     }
 
     pub(crate) fn live_count(&self) -> usize {

@@ -3,7 +3,9 @@
 //! 这里只放纯函数，避免 `capture` / `vision` / `app` 为了复用而互相依赖。
 
 use std::any::Any;
-use std::sync::LazyLock;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::{LazyLock, Once};
 
 pub(crate) const BYTES_PER_MIB: f64 = 1_048_576.0;
 
@@ -57,6 +59,29 @@ fn parse_flag(value: &str) -> bool {
     )
 }
 
+/// 本地数据文件的完整路径：`env_name` 指向的非空路径优先，否则使用
+/// `<系统本地数据目录>/cam4u/<file_name>`（不可用时退回 `./cam4u/<file_name>`）。
+pub(crate) fn data_file_path(env_name: &str, file_name: &str) -> PathBuf {
+    let override_path = std::env::var_os(env_name).filter(|value| !value.is_empty());
+    data_file_path_with(override_path, file_name)
+}
+
+pub(crate) fn data_file_path_with(override_path: Option<OsString>, file_name: &str) -> PathBuf {
+    if let Some(path) = override_path {
+        return PathBuf::from(path);
+    }
+    match dirs::data_local_dir().or_else(dirs::data_dir) {
+        Some(directory) => directory.join("cam4u").join(file_name),
+        None => {
+            static WARNED: Once = Once::new();
+            WARNED.call_once(|| {
+                log::warn!("system data directory is unavailable; using ./cam4u");
+            });
+            PathBuf::from(".").join("cam4u").join(file_name)
+        }
+    }
+}
+
 /// 从 panic payload 中取出可读信息，避免异常时只剩一句 “panicked”。
 pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {
@@ -77,6 +102,29 @@ mod tests {
         assert_eq!(fit_within(1920, 1080, 1280), (1280, 720));
         assert_eq!(fit_within(640, 480, 1280), (640, 480));
         assert_eq!(fit_within(1, 4000, 1000), (1, 1000));
+    }
+
+    #[test]
+    fn data_file_path_prefers_explicit_override() {
+        assert_eq!(
+            data_file_path_with(
+                Some(OsString::from("/tmp/custom/data.json")),
+                "settings.json"
+            ),
+            PathBuf::from("/tmp/custom/data.json")
+        );
+        let default = data_file_path_with(None, "settings.json");
+        assert_eq!(
+            default.file_name().and_then(|name| name.to_str()),
+            Some("settings.json")
+        );
+        assert_eq!(
+            default
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|name| name.to_str()),
+            Some("cam4u")
+        );
     }
 
     #[test]

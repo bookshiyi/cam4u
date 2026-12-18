@@ -11,3 +11,4 @@ pub mod error;
 pub mod frame;
 pub mod metrics;
 pub mod recording;
+pub mod scan;

@@ -179,6 +179,10 @@ impl CameraTile {
         self.image.clone()
     }
 
+    pub fn detections(&self) -> Arc<Vec<Detection>> {
+        Arc::clone(&self.detections)
+    }
+
     pub fn has_image(&self) -> bool {
         self.image.is_some()
     }

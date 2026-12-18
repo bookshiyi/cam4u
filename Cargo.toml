@@ -10,7 +10,7 @@ license = "Apache-2.0"
 [dependencies]
 anyhow = "1"
 async-channel = "2"
-# 扫码日志的时间戳：本地时区 RFC 3339（带毫秒和偏移）。
+# 扫码事件时间戳：本地时区 RFC 3339（带毫秒和偏移，日志/Webhook 共用）。
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 dirs = "7"
 env_logger = "0.11"
@@ -28,8 +28,28 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
 # 界面文案国际化：编译期加载 locales/，运行时按系统语言切换。
 rust-i18n = "4"
-# 扫码日志按 JSON Lines 追加；只用到 json! 构造，不需要 derive。
+# 扫码事件（日志 / Webhook / 测试服务共用）的序列化与反序列化。
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 扫码 Webhook 出站推送：同步 HTTP 客户端（rustls），不引入 async runtime。
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+# 可选扫码画面的 PNG 以标准 base64 放进 JSON 请求体，测试服务校验时解码。
+base64 = { version = "0.23" }
+# 应用设置里的 Webhook URL 解析/校验/脱敏。
+url = { version = "2" }
+# 本机测试服务：带 body limit / grace timeout / graceful shutdown 的 HTTP 服务。
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { version = "1", default-features = false, features = [
+    "rt",
+    "net",
+    "time",
+    "sync",
+] }
+# 推送/截图前把 ROI 框和扫码标签叠到完整画面上（SVG 矢量 + 系统字体）。
+resvg = { version = "0.49", default-features = false, features = [
+    "text",
+    "system-fonts",
+] }
 # 读取系统语言（Linux/macOS/Windows），只在启动时调用一次。
 sys-locale = "0.3"
 # 应用内更新：只读 GitHub Release 上的 latest.json，不经过 GitHub API。

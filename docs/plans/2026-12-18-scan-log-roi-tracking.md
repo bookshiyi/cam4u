@@ -3,6 +3,12 @@
 日期：2026-12-18
 分支：`feat/scan-log-roi-tracking`
 
+> 后续更新：跟踪核心已抽取到 `src/domain/scan.rs::ScanTracker`，日志与 Webhook
+> 改为共享生产者的两个消费者，见 `2026-12-18-scan-event-pipeline.md`。
+>
+> 注意：下文“设计 / 日志格式 / 改动文件 / TDD 测试清单”保留的是当时 `ScanDeduper`
+> 嵌在 `ScanLog::observe` 中的历史方案；当前实现已不再是该接口与写盘耦合语义。
+
 ## 背景
 
 现有去重按 `(相机, 类型, 码制, 内容)` 记忆最近一次已解码检测，只有再次看到

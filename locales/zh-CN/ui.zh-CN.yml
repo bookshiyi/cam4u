@@ -155,5 +155,26 @@ app:
   recording_stopped_removed_detail: "预览被移除时，正在进行的录像已关闭。"
   recording_stopped_removed_hint: "可在系统图片目录下的 cam4u 文件夹中查看视频文件。"
 
+app_settings:
+  open: "应用设置"
+  title: "应用设置"
+  webhook_label: "扫码 Webhook 地址"
+  webhook_placeholder: "http://127.0.0.1:8765/hook"
+  webhook_hint: "新的扫码结果会以 JSON 通过 HTTP POST 发送到这里；留空表示关闭。"
+  test_service_open: "打开测试服务"
+  test_service_tooltip: "启动本机测试接收器，填入上方地址并打开调试页面"
+  test_service_hint: "优先监听 127.0.0.1:8765（占用时顺延），并在浏览器打开仅限本机的调试页面。"
+  test_service_failed: "无法启动测试服务：%{error}"
+  webhook_start_failed: "无法启动扫码 Webhook 发送线程"
+  webhook_restart_failed: "无法应用扫码 Webhook 设置：%{error}"
+  webhook_restore_failed: "无法恢复之前的设置：%{error}"
+  include_image: "同时推送完整画面"
+  include_image_tooltip: "推送扫码结果时附带当前相机完整画面的 PNG（base64）"
+  include_image_hint: "会在 JSON 中附加 image { mime, width, height, data_base64 }；图片编码在后台线程完成。"
+  cancel: "取消"
+  save: "保存"
+  invalid_url: "请输入 http:// 或 https:// 地址，或留空关闭。"
+  save_failed: "保存设置失败：%{error}"
+
 util:
   unknown_panic: "未知异常"
