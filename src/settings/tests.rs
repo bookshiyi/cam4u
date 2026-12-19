@@ -1,6 +1,7 @@
 use super::*;
 use serde_json::{Value, json};
 use std::fs;
+use std::io;
 
 #[test]
 fn missing_file_loads_defaults() {
@@ -14,6 +15,7 @@ fn saved_settings_round_trip() {
     let directory = tempfile::tempdir().expect("temp dir");
     let path = directory.path().join("nested").join("settings.json");
     let settings = AppSettings {
+        webhook_enabled: true,
         webhook_url: "https://example.com/hooks/cam4u".to_string(),
         include_scan_image: true,
         update_channel: Some(UpdateChannel::Nightly),
@@ -22,7 +24,8 @@ fn saved_settings_round_trip() {
     assert_eq!(load_settings(&path), settings);
     let value: Value =
         serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("json");
-    assert_eq!(value["v"], json!(1));
+    assert_eq!(value["v"], json!(2));
+    assert_eq!(value["webhook_enabled"], json!(true));
     assert_eq!(
         value["webhook_url"],
         json!("https://example.com/hooks/cam4u")
@@ -72,7 +75,7 @@ fn unsupported_settings_version_falls_back_to_defaults() {
     let path = directory.path().join("settings.json");
     fs::write(
         &path,
-        r#"{"v":2,"webhook_url":"http://127.0.0.1:8765/hook","include_scan_image":true}"#,
+        r#"{"v":3,"webhook_url":"http://127.0.0.1:8765/hook","include_scan_image":true}"#,
     )
     .expect("write");
     assert_eq!(load_settings(&path), AppSettings::default());
@@ -101,6 +104,7 @@ fn saved_file_is_private_on_unix() {
     save_settings(
         &path,
         &AppSettings {
+            webhook_enabled: false,
             webhook_url: "http://127.0.0.1:8765/hook".to_string(),
             include_scan_image: false,
             update_channel: None,
@@ -121,14 +125,27 @@ fn save_app_settings_updates_only_after_success() {
     let path = directory.path().join("settings.json");
     let mut current = AppSettings::default();
 
-    let saved = save_app_settings(&path, &mut current, " HTTP://127.0.0.1:8765/hook ", false)
-        .expect("save");
+    let saved = save_app_settings(
+        &path,
+        &mut current,
+        true,
+        " HTTP://127.0.0.1:8765/hook ",
+        false,
+    )
+    .expect("save");
     assert_eq!(saved.webhook_url, "http://127.0.0.1:8765/hook");
+    assert!(saved.webhook_enabled);
     assert!(!saved.include_scan_image);
     assert_eq!(current, saved);
 
-    let saved = save_app_settings(&path, &mut current, "http://127.0.0.1:8765/hook", true)
-        .expect("toggle image");
+    let saved = save_app_settings(
+        &path,
+        &mut current,
+        true,
+        "http://127.0.0.1:8765/hook",
+        true,
+    )
+    .expect("toggle image");
     assert!(saved.include_scan_image);
     assert_eq!(current, saved);
 }
@@ -138,13 +155,14 @@ fn save_app_settings_keeps_runtime_state_on_validation_or_io_failure() {
     let directory = tempfile::tempdir().expect("temp dir");
     let path = directory.path().join("settings.json");
     let initial = AppSettings {
+        webhook_enabled: true,
         webhook_url: "https://example.com/hook".to_string(),
         include_scan_image: true,
         update_channel: Some(UpdateChannel::Nightly),
     };
     let mut current = initial.clone();
 
-    let error = save_app_settings(&path, &mut current, "ftp://example.com", false)
+    let error = save_app_settings(&path, &mut current, true, "ftp://example.com", false)
         .expect_err("invalid scheme");
     assert!(matches!(
         error,
@@ -155,7 +173,7 @@ fn save_app_settings_keeps_runtime_state_on_validation_or_io_failure() {
 
     // 已有合法文件时，校验失败不能破坏旧文件。
     save_settings(&path, &initial).expect("seed settings");
-    let error = save_app_settings(&path, &mut current, "ftp://example.com", false)
+    let error = save_app_settings(&path, &mut current, true, "ftp://example.com", false)
         .expect_err("invalid scheme");
     assert!(matches!(
         error,
@@ -168,8 +186,14 @@ fn save_app_settings_keeps_runtime_state_on_validation_or_io_failure() {
     fs::create_dir(&blocking_parent).expect("blocking parent");
     let blocking = blocking_parent.join("blocking");
     fs::create_dir(&blocking).expect("blocking directory");
-    let error = save_app_settings(&blocking, &mut current, "https://example.com/next", false)
-        .expect_err("save failure");
+    let error = save_app_settings(
+        &blocking,
+        &mut current,
+        true,
+        "https://example.com/next",
+        false,
+    )
+    .expect_err("save failure");
     assert!(matches!(error, SaveSettingsError::Io(_)));
     assert_eq!(current, initial);
     assert_eq!(
@@ -191,6 +215,7 @@ fn legacy_file_without_update_channel_loads_webhook_settings() {
     assert_eq!(
         load_settings(&path),
         AppSettings {
+            webhook_enabled: true,
             webhook_url: "http://127.0.0.1:8765/hook".to_string(),
             include_scan_image: true,
             update_channel: None,
@@ -212,6 +237,7 @@ fn invalid_update_channel_falls_back_to_defaults() {
 }
 
 #[test]
+
 fn save_app_settings_preserves_update_channel_preference() {
     let directory = tempfile::tempdir().expect("temp dir");
     let path = directory.path().join("settings.json");
@@ -219,8 +245,8 @@ fn save_app_settings_preserves_update_channel_preference() {
         update_channel: Some(UpdateChannel::Nightly),
         ..AppSettings::default()
     };
-    let saved =
-        save_app_settings(&path, &mut current, "https://example.com/hook", true).expect("save");
+    let saved = save_app_settings(&path, &mut current, true, "https://example.com/hook", true)
+        .expect("save");
     assert_eq!(saved.update_channel, Some(UpdateChannel::Nightly));
     assert_eq!(current, saved);
     assert_eq!(
@@ -314,4 +340,130 @@ fn redaction_removes_credentials_path_and_query() {
     );
     assert_eq!(redact_webhook_url("not a url"), "<invalid url>");
     assert_eq!(redact_webhook_url(""), "<empty>");
+}
+
+#[test]
+fn legacy_file_without_webhook_enabled_infers_switch_from_url() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("settings.json");
+    fs::write(
+        &path,
+        r#"{"v":1,"webhook_url":"http://127.0.0.1:8765/hook","include_scan_image":false}"#,
+    )
+    .expect("write");
+    assert!(load_settings(&path).webhook_enabled);
+
+    fs::write(
+        &path,
+        r#"{"v":1,"webhook_url":"","include_scan_image":true}"#,
+    )
+    .expect("write");
+    assert!(!load_settings(&path).webhook_enabled);
+}
+
+#[test]
+fn disabled_webhook_keeps_url_and_requires_url_when_enabled() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("settings.json");
+    let mut current = AppSettings::default();
+
+    let error = save_app_settings(&path, &mut current, true, "   ", false)
+        .expect_err("enabled webhook needs a URL");
+    assert!(matches!(
+        error,
+        SaveSettingsError::InvalidUrl(WebhookUrlError::Empty)
+    ));
+    assert_eq!(current, AppSettings::default());
+    assert!(!path.exists());
+
+    let saved = save_app_settings(&path, &mut current, false, "https://example.com/hook", true)
+        .expect("disabled webhook keeps saved URL");
+    assert!(!saved.webhook_enabled);
+    assert_eq!(saved.webhook_url, "https://example.com/hook");
+    assert_eq!(load_settings(&path), saved);
+
+    let saved = save_app_settings(&path, &mut current, false, "", true)
+        .expect("disabled webhook may have empty URL");
+    assert!(!saved.webhook_enabled);
+    assert_eq!(saved.webhook_url, "");
+    assert_eq!(load_settings(&path), saved);
+}
+
+#[test]
+fn invalid_webhook_enabled_type_falls_back_to_defaults() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("settings.json");
+    fs::write(
+        &path,
+        r#"{"v":1,"webhook_enabled":"yes","webhook_url":"http://127.0.0.1:8765/hook","include_scan_image":true}"#,
+    )
+    .expect("write");
+    assert_eq!(load_settings(&path), AppSettings::default());
+}
+
+#[test]
+fn v2_file_with_enabled_true_and_empty_url_falls_back_to_defaults() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("settings.json");
+    fs::write(
+        &path,
+        r#"{"v":2,"webhook_enabled":true,"webhook_url":"","include_scan_image":true}"#,
+    )
+    .expect("write");
+    assert_eq!(load_settings(&path), AppSettings::default());
+}
+
+#[test]
+fn v2_file_round_trips_explicit_disabled_webhook_with_saved_url() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("settings.json");
+    fs::write(
+        &path,
+        r#"{"v":2,"webhook_enabled":false,"webhook_url":"https://example.com/hook","include_scan_image":true,"update_channel":"nightly"}"#,
+    )
+    .expect("write");
+    assert_eq!(
+        load_settings(&path),
+        AppSettings {
+            webhook_enabled: false,
+            webhook_url: "https://example.com/hook".to_string(),
+            include_scan_image: true,
+            update_channel: Some(UpdateChannel::Nightly),
+        }
+    );
+}
+
+#[test]
+fn v2_file_missing_webhook_enabled_falls_back_to_defaults() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("settings.json");
+    fs::write(
+        &path,
+        r#"{"v":2,"webhook_url":"http://127.0.0.1:8765/hook","include_scan_image":true}"#,
+    )
+    .expect("write");
+    assert_eq!(load_settings(&path), AppSettings::default());
+}
+
+#[test]
+fn save_settings_rejects_invalid_webhook_state() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("settings.json");
+    let enabled_without_url = AppSettings {
+        webhook_enabled: true,
+        webhook_url: String::new(),
+        include_scan_image: false,
+        update_channel: None,
+    };
+    let error = save_settings(&path, &enabled_without_url).expect_err("empty URL must fail");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(!path.exists());
+
+    let invalid_url = AppSettings {
+        webhook_url: "ftp://invalid.test/hook".to_string(),
+        ..enabled_without_url
+    };
+    let error = save_settings(&path, &invalid_url).expect_err("invalid URL must fail");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(!path.exists());
 }

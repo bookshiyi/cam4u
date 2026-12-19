@@ -22,6 +22,7 @@ use crate::webhook::Webhook;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WebhookConfigChange {
     pub url_changed: bool,
+    pub enabled_changed: bool,
     pub image_changed: bool,
     /// 从 disabled / 未运行状态恢复为可发送状态。
     pub activated: bool,
@@ -39,6 +40,7 @@ pub struct ScanPipeline {
     log_replay: BTreeSet<CameraId>,
     log_replay_at: Option<DateTime<Local>>,
     webhook: Webhook,
+    webhook_enabled: bool,
     webhook_url: String,
     include_scan_image: bool,
     webhook_replay: BTreeSet<CameraId>,
@@ -50,14 +52,37 @@ impl ScanPipeline {
     pub fn new(
         log_path: PathBuf,
         webhook_url: &str,
+        webhook_enabled: bool,
         include_scan_image: bool,
     ) -> (Self, Option<String>) {
-        let (webhook, webhook_start_error) = match Webhook::new(webhook_url) {
+        let validated = validate_webhook_url(webhook_url);
+        let missing_url = webhook_enabled && webhook_url.trim().is_empty();
+        let invalid_url = webhook_enabled && !missing_url && validated.is_err();
+        let webhook_enabled = webhook_enabled && !missing_url && !invalid_url;
+        let stored_url = validated
+            .as_deref()
+            .map(str::to_string)
+            .unwrap_or_else(|_| webhook_url.to_string());
+        let active_url = if webhook_enabled {
+            stored_url.as_str()
+        } else {
+            ""
+        };
+        let (webhook, worker_error) = match Webhook::new(active_url) {
             Ok(webhook) => (webhook, None),
             Err(error) => {
                 log::error!("webhook: failed to start worker thread: {error}");
                 (Webhook::disabled(), Some(error.to_string()))
             }
+        };
+        let webhook_start_error = if missing_url {
+            log::error!("webhook: enabled but URL is empty");
+            Some("webhook is enabled but URL is empty".to_string())
+        } else if invalid_url {
+            log::error!("webhook: enabled with invalid URL");
+            Some("invalid webhook URL".to_string())
+        } else {
+            worker_error
         };
         (
             Self {
@@ -67,7 +92,8 @@ impl ScanPipeline {
                 log_replay: BTreeSet::new(),
                 log_replay_at: None,
                 webhook,
-                webhook_url: webhook_url.to_string(),
+                webhook_enabled,
+                webhook_url: stored_url,
                 include_scan_image,
                 webhook_replay: BTreeSet::new(),
                 webhook_replay_at: None,
@@ -84,6 +110,10 @@ impl ScanPipeline {
         self.log.path()
     }
 
+    pub fn webhook_enabled(&self) -> bool {
+        self.webhook_enabled
+    }
+
     pub fn webhook_url(&self) -> &str {
         &self.webhook_url
     }
@@ -92,8 +122,23 @@ impl ScanPipeline {
         self.include_scan_image
     }
 
+    /// 配置上启用了 Webhook（总开关开启且 URL 非空），不代表发送线程一定存活。
+    pub(crate) fn webhook_configured(&self) -> bool {
+        self.webhook_enabled && !self.webhook_url.is_empty()
+    }
+
+    /// 配置启用且发送线程实际可发送；启动失败或 worker 退出时为 false。
+    pub(crate) fn webhook_running(&self) -> bool {
+        self.webhook_configured() && self.webhook.is_active()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_webhook_worker_failure(&mut self) {
+        self.webhook = Webhook::disabled();
+    }
+
     pub fn observing(&self) -> bool {
-        self.logging || !self.webhook_url.is_empty()
+        self.logging || self.webhook_configured()
     }
 
     /// 打开日志时只登记日志消费者的重放集合与重放时刻，不影响 Webhook 状态。
@@ -126,22 +171,32 @@ impl ScanPipeline {
     pub fn configure_webhook(
         &mut self,
         url: &str,
+        enabled: bool,
         include_scan_image: bool,
         cameras: &BTreeSet<CameraId>,
         at: DateTime<Local>,
     ) -> io::Result<WebhookConfigChange> {
         let normalized = validate_webhook_url(url)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid webhook URL"))?;
+        if enabled && normalized.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "webhook enabled requires URL",
+            ));
+        }
         let url_changed = self.webhook_url != normalized;
+        let enabled_changed = self.webhook_enabled != enabled;
         let image_changed = self.include_scan_image != include_scan_image;
         let was_active = self.webhook.is_active();
-        self.webhook.set_url(&normalized)?;
+        let active_url = if enabled { normalized.as_str() } else { "" };
+        self.webhook.set_url(active_url)?;
         let now_active = self.webhook.is_active();
         let activated = !was_active && now_active;
 
         self.webhook_url = normalized;
+        self.webhook_enabled = enabled;
         self.include_scan_image = include_scan_image;
-        if self.webhook_url.is_empty() {
+        if !self.webhook_configured() {
             self.webhook_replay.clear();
             self.webhook_replay_at = None;
             self.clear_producer_if_idle();
@@ -151,6 +206,7 @@ impl ScanPipeline {
         }
         Ok(WebhookConfigChange {
             url_changed,
+            enabled_changed,
             image_changed,
             activated,
         })
@@ -203,7 +259,7 @@ impl ScanPipeline {
             None
         };
 
-        if !self.webhook_url.is_empty() {
+        if self.webhook_configured() {
             let webhook_events = if self.webhook_replay.remove(camera) {
                 let replay_at = self.webhook_replay_at.unwrap_or(at);
                 if self.webhook_replay.is_empty() {
@@ -223,7 +279,7 @@ impl ScanPipeline {
     }
 
     fn clear_producer_if_idle(&mut self) {
-        if !self.logging && self.webhook_url.is_empty() {
+        if !self.logging && !self.webhook_configured() {
             self.producer.clear();
             self.log_replay.clear();
             self.webhook_replay.clear();

@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 use gpui_fps::FpsMonitor;
-use gpui_kit::{Context, Entity};
+use gpui_kit::{AnyWindowHandle, Context, Entity};
 
 use self::actions::SnapshotReport;
 use self::camera_tile::CameraTile;
@@ -91,8 +91,14 @@ pub struct Cam4uApp {
     scan: ScanPipeline,
     /// 日志写入失败只提示一次，避免持续刷通知。
     scan_log_error_reported: bool,
-    /// 设置页「打开测试服务」启动的本机接收器；App 存活期间复用。
+    /// 设置页「测试」启动的本机接收器；App 存活期间复用。
     test_service: Option<TestService>,
+    /// 独立的应用设置窗口；关闭后句柄失效，下次打开会重新创建。
+    app_settings_window: Option<AnyWindowHandle>,
+    /// 设置窗口正在异步创建，避免连续点击并发打开多个窗口。
+    app_settings_opening: bool,
+    /// 主窗口句柄：用于设置窗口切换更新渠道后把主窗口带到前台。
+    main_window_handle: Option<AnyWindowHandle>,
     /// UI 渲染帧计数；后台采样线程据此计算应用 FPS。
     pub(crate) frames: Arc<AtomicU64>,
     /// 整个应用的历史汇总曲线；最后一个点即当前值。
@@ -127,6 +133,7 @@ impl Cam4uApp {
         let (scan, webhook_start_error) = ScanPipeline::new(
             scan_log_path(),
             &settings.webhook_url,
+            settings.webhook_enabled,
             settings.include_scan_image,
         );
         let mut app = Self {
@@ -145,6 +152,9 @@ impl Cam4uApp {
             scan,
             scan_log_error_reported: false,
             test_service: None,
+            app_settings_window: None,
+            app_settings_opening: false,
+            main_window_handle: None,
             frames: Arc::new(AtomicU64::new(0)),
             summary_history: MetricsHistory::new(),
             fps_monitor: None,

@@ -1,4 +1,4 @@
-//! 应用级设置：持久化到本地数据目录，供启动时加载和设置对话框保存。
+//! 应用级设置：持久化到本地数据目录，供启动时加载和应用设置窗口保存。
 
 use std::fs;
 use std::io::{self, Write};
@@ -35,7 +35,9 @@ impl UpdateChannel {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AppSettings {
-    /// 扫码 Webhook 目标 URL；空字符串表示关闭推送。
+    /// Webhook 总开关；关闭时保留 URL，但不再推送扫码事件。
+    pub webhook_enabled: bool,
+    /// 扫码 Webhook 目标 URL；启用总开关时必须非空。
     pub webhook_url: String,
     /// 推送扫码事件时是否附带当时相机的完整画面（PNG + base64）。
     pub include_scan_image: bool,
@@ -45,6 +47,7 @@ pub struct AppSettings {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WebhookUrlError {
+    Empty,
     Scheme,
     MissingHost,
     Invalid,
@@ -58,11 +61,15 @@ pub enum SaveSettingsError {
     Io(io::Error),
 }
 
-/// 设置文件里的 JSON 结构；`update_channel` 可选，兼容只含 Webhook
-/// 字段的旧版 v1 文件。
+/// 设置文件里的 JSON 结构；v2 新增 `webhook_enabled`。读取兼容旧版 v1
+/// （缺 `webhook_enabled` 时按 URL 是否非空推断），写入统一使用 v2，
+/// 避免旧版本程序把已关闭的 Webhook 按非空 URL 重新启用。
 #[derive(Debug, Serialize, Deserialize)]
 struct StoredSettings {
     v: u32,
+    /// 旧版 v1 文件没有这个字段，读取时按 URL 是否非空推断。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    webhook_enabled: Option<bool>,
     webhook_url: String,
     include_scan_image: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,11 +102,18 @@ pub fn load_settings(path: &Path) -> AppSettings {
 
 fn parse_settings(text: &str) -> Result<AppSettings, String> {
     let stored: StoredSettings = serde_json::from_str(text).map_err(|error| error.to_string())?;
-    if stored.v != 1 {
-        return Err("unsupported or missing settings version".to_string());
-    }
     let webhook_url =
         validate_webhook_url(&stored.webhook_url).map_err(|_| "invalid webhook_url".to_string())?;
+    let webhook_enabled = match stored.v {
+        1 => stored.webhook_enabled.unwrap_or(!webhook_url.is_empty()),
+        2 => stored
+            .webhook_enabled
+            .ok_or_else(|| "missing webhook_enabled".to_string())?,
+        _ => return Err("unsupported or missing settings version".to_string()),
+    };
+    if webhook_enabled && webhook_url.is_empty() {
+        return Err("webhook_enabled requires webhook_url".to_string());
+    }
     let update_channel = match stored.update_channel {
         Some(raw) => Some(
             UpdateChannel::from_key(&raw).ok_or_else(|| "invalid update_channel".to_string())?,
@@ -107,6 +121,7 @@ fn parse_settings(text: &str) -> Result<AppSettings, String> {
         None => None,
     };
     Ok(AppSettings {
+        webhook_enabled,
         webhook_url,
         include_scan_image: stored.include_scan_image,
         update_channel,
@@ -117,11 +132,16 @@ fn parse_settings(text: &str) -> Result<AppSettings, String> {
 pub fn save_app_settings(
     path: &Path,
     current: &mut AppSettings,
+    webhook_enabled: bool,
     webhook_input: &str,
     include_scan_image: bool,
 ) -> Result<AppSettings, SaveSettingsError> {
     let webhook_url = validate_webhook_url(webhook_input).map_err(SaveSettingsError::InvalidUrl)?;
+    if webhook_enabled && webhook_url.is_empty() {
+        return Err(SaveSettingsError::InvalidUrl(WebhookUrlError::Empty));
+    }
     let next = AppSettings {
+        webhook_enabled,
         webhook_url,
         include_scan_image,
         update_channel: current.update_channel,
@@ -132,6 +152,14 @@ pub fn save_app_settings(
 }
 
 pub fn save_settings(path: &Path, settings: &AppSettings) -> io::Result<()> {
+    let validated = validate_webhook_url(&settings.webhook_url)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid webhook URL"))?;
+    if settings.webhook_enabled && validated.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "webhook enabled requires non-empty URL",
+        ));
+    }
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -139,7 +167,8 @@ pub fn save_settings(path: &Path, settings: &AppSettings) -> io::Result<()> {
     fs::create_dir_all(parent)?;
 
     let stored = StoredSettings {
-        v: 1,
+        v: 2,
+        webhook_enabled: Some(settings.webhook_enabled),
         webhook_url: settings.webhook_url.clone(),
         include_scan_image: settings.include_scan_image,
         update_channel: settings

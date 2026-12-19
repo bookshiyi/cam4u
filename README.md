@@ -83,11 +83,11 @@ macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app
   - 4K 相机最多降到 2560 长边分析，保留小条码细节；EAN/UPC 附加码也会尝试读取
   - 左侧栏相机列表下方的扫码设置面板可以逐个勾选码制，并提供全部 / 一维码 / 二维码 / 关闭快捷项；选择会实时同步到所有相机的分析线程，取消全部勾选时只停止识别与绿框绘制
   - 扫码结果由单一生产者按「相机 + 物理目标」跟踪去重：同一目标持续可见（包括框移动、短暂无法解码退化成黄框 ROI 或短暂丢框）时只记一条，离开至少 2 秒后再次出现才记新的一条；本机日志与 Webhook 共享同一份事件与时间戳。扫码日志以 JSON Lines 追加到系统本地数据目录的 `cam4u/scan-events.jsonl`，可用 `CAM4U_SCAN_LOG` 覆盖路径。打开/重新打开扫码日志时，会在该相机下一次快照观察时把仍活跃的已解码目标重放写入一次（时间戳记录为打开时刻；若相机无新快照或目标已离开窗口则不重放），且不影响 Webhook 的去重状态
-  - 侧栏底部的「应用设置」按钮打开独立设置对话框，可填写一个扫码 Webhook URL（留空关闭）；地址持久化到系统本地数据目录的 `cam4u/settings.json`（可用 `CAM4U_SETTINGS` 覆盖路径）。出现新的已解码扫码结果时，后台线程向该 URL 发送 `POST`，未开启完整画面时请求体与扫码日志 JSON 相同并带 `X-Cam4u-Event: scan`；不重试、不保证事件不丢，网络失败只记日志且不阻塞预览。保存/切换 URL 成功或发送线程从失败状态恢复时，会在该相机下一次快照观察时把仍活跃的已解码目标重放给 Webhook（时间戳记录为切换/恢复时刻；若相机无新快照或目标已离开窗口则不重放），不重复写入日志
-  - 设置对话框里的「打开测试服务」会在本机启动仅限回环地址的测试接收器（优先 `127.0.0.1:8765`，占用时顺延 8766~8775）、把 `/hook` 地址填入输入框并在浏览器打开调试页；调试页展示简单解析后的扫码字段与缩略图（限制最大显示尺寸，点击可打开大图 lightbox），`GET /events` 返回事件摘要 JSON，图片按需从 `/events/<id>/image` 加载
-  - 设置对话框里的「同时推送完整画面」开关（默认关闭）开启后，新扫码事件的 JSON 会额外附带 `image: { mime: "image/png", width, height, data_base64 }`，内容为当时该相机完整画面叠加 ROI 框（已解码绿框、候选黄框）和扫码结果标签；同一快照的多个检测共享一份画面（同批只复制/渲染/编码一次），其原始像素只计一次，并计入整个待发送队列共享的 128MB 图片预算（预算不足时该批降级为无图事件），像素复制仅在开启且有新事件时在 UI 线程执行一次，叠加渲染/PNG 编码/base64 与截图保存都在后台线程完成
+  - 侧栏底部的「应用设置」按钮打开独立的原生设置窗口；Webhook 区域提供总开关、URL 输入框与「测试」按钮，应用后写入系统本地数据目录的 `cam4u/settings.json`（可用 `CAM4U_SETTINGS` 覆盖路径）；关闭总开关时保留 URL 但不再推送。出现新的已解码扫码结果时，后台线程向该 URL 发送 `POST`，未开启完整画面时请求体与扫码日志 JSON 相同并带 `X-Cam4u-Event: scan`；不重试、不保证事件不丢，网络失败只记日志且不阻塞预览。开启开关/切换 URL 成功或发送线程从失败状态恢复时，会在该相机下一次快照观察时把仍活跃的已解码目标重放给 Webhook（时间戳记录为切换/恢复时刻；若相机无新快照或目标已离开窗口则不重放），不重复写入日志
+  - 设置窗口里的「测试」按钮会在本机启动仅限回环地址的测试接收器（优先 `127.0.0.1:8765`，占用时顺延 8766~8775）、把 `/hook` 地址填入输入框并在浏览器打开调试页；调试页展示简单解析后的扫码字段与缩略图（限制最大显示尺寸，点击可打开大图 lightbox），`GET /events` 返回事件摘要 JSON，图片按需从 `/events/<id>/image` 加载
+  - 设置窗口里的「推送完整画面」开关（默认关闭）开启后，新扫码事件的 JSON 会额外附带 `image: { mime: "image/png", width, height, data_base64 }`，内容为当时该相机完整画面叠加 ROI 框（已解码绿框、候选黄框）和扫码结果标签；同一快照的多个检测共享一份画面（同批只复制/渲染/编码一次），其原始像素只计一次，并计入整个待发送队列共享的 128MB 图片预算（预算不足时该批降级为无图事件），像素复制仅在开启且有新事件时在 UI 线程执行一次，叠加渲染/PNG 编码/base64 与截图保存都在后台线程完成
   - 截图（拍照）与 Webhook 图片共用同一套叠加渲染，保存的画面包含与预览一致的 ROI 框和识别结果标签，便于定位
-- UI 使用 [gpui-kit](https://github.com/longbridge/gpui-kit) 的 `Button` / `Tag` / `Empty` / `Checkbox` / `Popover` / `Slider` / `Switch` 组件
+- UI 使用 [gpui-kit](https://github.com/longbridge/gpui-kit) 的 `Button` / `Tag` / `Empty` / `Checkbox` / `Popover` / `Slider` / `Switch` / `RadioGroup` 组件
 - 界面文案跟随系统语言自动切换：中文系统用简体中文，其他语言回退英文；文案按语言/领域拆分在 `locales/<locale>/*.yml`，启动时用 `sys-locale` 检测一次，`gpui-kit` / `gpui-component` 自带的组件文案也会一起切换；驱动报告的相机控制项名称会映射到 `control.*`，macOS/Linux 的专有名称同样有中文文案；码制名称、`ffmpeg` / `PATH` / `Release` 等专有名词保持原样，不强行翻译
 
 ## 快速开始
@@ -203,7 +203,7 @@ CAM4U_CAMERA=USB2.0 CAM4U_DEBUG_DETECTIONS=1 RUST_LOG=cam4u=info \
 
 ```bash
 cargo run --example webhook-receiver
-# 在 cam4u 的「应用设置」里点「打开测试服务」，或手动填入 http://127.0.0.1:8765/hook，然后扫码
+# 在 cam4u 的「应用设置」窗口里点「测试」，或手动填入 http://127.0.0.1:8765/hook，然后扫码
 # 浏览器打开 http://127.0.0.1:8765/ 查看解析后的字段和缩略图（点击图片可查看大图），GET /events 返回事件摘要 JSON
 ```
 
@@ -409,7 +409,7 @@ run id），由 `build.yml` 在编译期通过 `CAM4U_BUILD_VERSION` 注入二�
 ### 自动更新
 
 应用启动后会在后台检查更新，有新版本时在左下角版本号旁出现更新按钮。在「应用设置」
-对话框里可以在 **稳定版（stable）** 和 **每日构建（nightly）** 之间切换：
+窗口里可以在 **稳定版（stable）** 和 **每日构建（nightly）** 之间切换：
 
 ```text
 stable  https://github.com/bookshiyi/cam4u/releases/latest/download/latest.json
@@ -417,10 +417,10 @@ nightly https://github.com/bookshiyi/cam4u/releases/download/nightly/latest.json
 ```
 
 渠道选择与 Webhook 设置共用 `cam4u/settings.json`（`CAM4U_SETTINGS` 同样可覆盖路径），
-在「应用设置」里保存，重启后保留；没有保存过时跟随当前二进制的构建渠道（Nightly 安装包默认使用 nightly）。两个渠道的版本号不能直接比较（`0.2.6-nightly...` 在 semver 上低于 `0.2.6`），
+在「应用设置」窗口里点击「应用」后保存，重启后保留；没有保存过时跟随当前二进制的构建渠道（Nightly 安装包默认使用 nightly）。两个渠道的版本号不能直接比较（`0.2.6-nightly...` 在 semver 上低于 `0.2.6`），
 所以切换渠道时会按清单里的版本号精确安装目标渠道的最新版本，允许“降级”回到稳定版；
 同一渠道内仍然只在版本更高时提示更新。自动检查只提示真实升级，跨渠道的切换提示在用户
-主动检查或保存渠道切换时出现。手动从网页安装 nightly 但配置里已有 stable 时，仍按 stable
+主动检查或应用渠道切换时出现。手动从网页安装 nightly 但配置里已有 stable 时，仍按 stable
 检查并提示切回。
 
 清单由 `.github/packaging/publish/gen-update-manifest.py` 在发布流水线里生成，包含每个平台产物的下载地址和
@@ -482,7 +482,7 @@ src/
 │   └── app_metrics.rs      # 应用 FPS / CPU / GPU / RSS（Linux GPU 读 DRM fdinfo）
 ├── util.rs                 # 跨层小工具：环境变量、数据路径、字节格式化、panic 文案
 ├── update.rs               # 更新服务：清单、渠道、下载、校验、替换（不依赖 GPUI）
-├── settings.rs             # 应用设置持久化（webhook_url / include_scan_image / update_channel）+ URL 校验/脱敏
+├── settings.rs             # 应用设置持久化（webhook_enabled / webhook_url / include_scan_image / update_channel）+ URL 校验/脱敏
 ├── settings/
 │   └── tests.rs            # 设置持久化/严格解析/URL 校验/脱敏测试
 ├── overlay.rs              # ROI 框 + 扫码标签叠加渲染（Webhook 图片 / 截图共用，resvg）
@@ -492,7 +492,7 @@ src/
 ├── test_service.rs         # 仅回环的本机测试服务：axum + /hook /events /events/<id>/image
 ├── app/                    # 应用编排 + GPUI 视图
 │   ├── mod.rs              # 应用编排、会话/指标/通知、生命周期
-│   ├── app_settings.rs     # 应用设置对话框（Webhook / 测试服务 / 完整画面开关 / 更新渠道）与保存
+│   ├── app_settings.rs     # 应用设置窗口（Webhook / 测试服务 / 完整画面开关 / 更新渠道）与「应用」保存
 │   ├── app_settings/
 │   │   └── tests.rs        # 设置保存/规范化/校验失败/配置失败回滚测试
 │   ├── registry.rs         # 设备发现差量 + 用户启用状态
