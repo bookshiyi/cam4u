@@ -67,7 +67,27 @@ pub(crate) fn app_version() -> &'static str {
 /// debug 构建默认跳过，避免开发时覆盖本地二进制；设置 `CAM4U_UPDATE_DEV=1`
 /// 联调时使用。release 构建始终允许。
 pub(crate) fn updates_enabled() -> bool {
-    !cfg!(debug_assertions) || crate::util::env_flag("CAM4U_UPDATE_DEV")
+    updates_enabled_for(
+        cfg!(debug_assertions),
+        crate::util::env_flag("CAM4U_UPDATE_DEV"),
+    )
+}
+
+fn updates_enabled_for(debug_build: bool, dev_flag: bool) -> bool {
+    !debug_build || dev_flag
+}
+
+/// 运行时清单覆盖是联调入口，只能在 debug 构建或显式 `CAM4U_UPDATE_DEV=1`
+/// 时生效；release 用户不能仅靠启动环境变量改变更新源。
+fn runtime_override_allowed() -> bool {
+    runtime_override_allowed_for(
+        cfg!(debug_assertions),
+        crate::util::env_flag("CAM4U_UPDATE_DEV"),
+    )
+}
+
+fn runtime_override_allowed_for(debug_build: bool, dev_flag: bool) -> bool {
+    debug_build || dev_flag
 }
 
 /// 当前二进制是从哪个渠道构建的。
@@ -104,7 +124,7 @@ fn should_prompt_update(
 }
 
 fn runtime_manifest_override() -> Option<String> {
-    if !updates_enabled() {
+    if !runtime_override_allowed() {
         return None;
     }
     std::env::var("CAM4U_UPDATE_MANIFEST")
@@ -398,6 +418,16 @@ mod tests {
         }
       ]
     }"#;
+
+    #[test]
+    fn release_builds_ignore_runtime_manifest_override() {
+        assert!(!runtime_override_allowed_for(false, false));
+        assert!(updates_enabled_for(false, false));
+        // release 只有显式 `CAM4U_UPDATE_DEV=1` 才允许联调覆盖。
+        assert!(runtime_override_allowed_for(false, true));
+        assert!(runtime_override_allowed_for(true, false));
+        assert!(runtime_override_allowed_for(true, true));
+    }
 
     #[test]
     fn update_channel_keys_round_trip() {

@@ -193,7 +193,7 @@ fn build_overlay_svg(width: u32, height: u32, detections: &[Detection]) -> Strin
             .filter(|(other_index, _)| *other_index != index)
             .map(|(_, other)| *other)
             .collect();
-        let (center, angle) = label_placement(
+        let Some((center, angle)) = label_placement(
             polygon,
             frame_width,
             frame_height,
@@ -202,7 +202,10 @@ fn build_overlay_svg(width: u32, height: u32, detections: &[Detection]) -> Strin
             gap,
             margin,
             &other_polygons,
-        );
+        ) else {
+            // 上下两侧都会与检测框碰撞时跳过标签，与预览一致（只保留 ROI 框）。
+            continue;
+        };
 
         svg.push_str(&format!(
             r#"<g transform="translate({:.2} {:.2}) rotate({:.2})">"#,
@@ -314,7 +317,7 @@ fn label_placement(
     gap: f32,
     margin: f32,
     all_polygons: &[[(f32, f32); 4]],
-) -> ((f32, f32), f32) {
+) -> Option<((f32, f32), f32)> {
     let center = (
         polygon.iter().map(|point| point.0).sum::<f32>() / 4.0,
         polygon.iter().map(|point| point.1).sum::<f32>() / 4.0,
@@ -353,9 +356,9 @@ fn label_placement(
     } else if !below.collides {
         below
     } else {
-        above
+        return None;
     };
-    (chosen.center, chosen.angle)
+    Some((chosen.center, chosen.angle))
 }
 
 #[derive(Clone, Copy)]
@@ -510,6 +513,31 @@ mod tests {
         assert!(svg.contains("<rect"));
         assert!(svg.contains("<text"));
         assert!(svg.matches("<polygon").count() == 2);
+    }
+
+    #[test]
+    fn skips_label_when_both_sides_collide_with_other_detections() {
+        let polygon = [
+            (100.0, 100.0),
+            (200.0, 100.0),
+            (200.0, 150.0),
+            (100.0, 150.0),
+        ];
+        let blocker = [(0.0, 0.0), (640.0, 0.0), (640.0, 480.0), (0.0, 480.0)];
+        let placement = label_placement(
+            &polygon,
+            640.0,
+            480.0,
+            100.0,
+            30.0,
+            5.0,
+            10.0,
+            std::slice::from_ref(&blocker),
+        );
+        assert!(
+            placement.is_none(),
+            "overlay labels must skip rather than cover other detection boxes"
+        );
     }
 
     #[test]

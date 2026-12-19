@@ -43,7 +43,7 @@ macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app
 - 通过 nokhwa 枚举设备真实支持的格式，再逐个 `Exact` 尝试，优先 `MJPEG`；不依赖 `Closest`，解决只支持 640×480 YUYV 的 UVC 相机打不开的问题
 - 容忍采集卡异常帧：空 MJPEG 帧（例如 MS2109 在 1080p@60 下隔帧发送 `FF D8 FF D9`）按“无画面”跳过且永不因此停流，单帧解码失败只丢帧，持续解码失败才停止采集
 - 相机打不开时仍会读取并显示真实的分辨率 / 帧率 / 格式下拉框；选择后按所选格式自动重连，带宽不足时可以先降分辨率再恢复，不需要反复点击重试
-- 每相机独立采集线程，MJPEG / YUYV / NV12 等格式解码为 RGBA，并在采集线程转换为 BGRA（GPUI `RenderImage` 的内部字节序）
+- 每相机独立采集线程，MJPEG / YUYV / NV12 等格式解码为 RGBA 或直接输出 BGRA（YUYV SIMD 路径），并在采集线程统一为 BGRA（GPUI `RenderImage` 的内部字节序）
 - 「只保留最新一帧」的邮箱机制，UI 卡顿时自动丢帧，不累积延迟
 - 响应式网格布局（1 / 2 / 3 列）
 - 单击画面把该相机放大为主画面、其余相机缩到底部边缘作为次要画面；再次点击主画面回到等分网格；点击预览区空白处会先关闭右侧设置面板，没有打开设置面板时回到等分网格
@@ -151,8 +151,10 @@ just detect                    # 识别坐标诊断 + 叠加图
 just release                   # release 构建
 ```
 
-`just ci` / `just verify-inputs` 需要 `jq`、Python 3，以及 PyYAML 或 Ruby；缺少时
-`verify-inputs` 会直接报错而不是静默跳过。`just ci` 只构建宿主平台。
+`just ci` / `just verify-inputs` 需要 `jq`、Python 3，以及 YAML 解析器（PyYAML 优先，
+Ruby 作为后备）。两者都不存在时 `verify-inputs` 会直接报错；只有 Ruby 而缺 PyYAML 时，
+重复 YAML key 与 PowerShell 语法检查会明确打印 `SKIPPED`，不会伪装成已通过（CI 会安装
+PyYAML）。`just ci` 只构建宿主平台。
 
 ### 元素检查器
 
@@ -593,9 +595,9 @@ Canvas 绘制图像 + 绿色旋转框 + 随框旋转的识别文字
 - 极小/模糊条码不产生覆盖大半画面的假 ROI；
 - `domain/camera.rs` 的单元测试覆盖格式组合规则，`domain/frame.rs` 覆盖帧布局校验，
   `domain/metrics.rs` 覆盖历史窗口；`tests/camera_registry.rs` 覆盖设备发现差量，不依赖硬件或 UI。
-- `tests/consistency.rs` 校验中英文文案 key 树、代码里的字面量 `t!` key、动态控件 key、
-  README 架构树中的源文件列表、语言枚举与 locale 文件、模块依赖方向是否一致，
-  防止文档、文案与分层漂移。
+- `tests/consistency.rs` 校验中英文文案 key 树、代码里的字面量 `t!` key、
+  README 架构树中的源文件列表、语言枚举与 locale 文件、模块依赖方向是否一致；
+  `domain/control.rs` 的单测校验动态控制项 key，防止文档、文案与分层漂移。
 
 ## 已知限制
 

@@ -40,7 +40,7 @@ use self::notices::RecordingSavedTotals;
 use self::registry::CameraRegistry;
 use self::scan_log::scan_log_path;
 use self::scan_pipeline::ScanPipeline;
-use crate::capture::{CameraSnapshot, CaptureSession, list_cameras, reap};
+use crate::capture::{CameraMailbox, CameraSnapshot, CaptureSession, list_cameras, reap};
 use crate::domain::camera::{CameraId, CameraInfo, CameraStatus, StreamFormat};
 use crate::domain::control::{ControlId, ControlValue};
 use crate::domain::detection::{ScanFormat, ScanFormats};
@@ -53,6 +53,9 @@ use crate::test_service::TestService;
 use crate::ui::metrics::format_gpu;
 use crate::util::{env_flag, format_bytes};
 use rust_i18n::t;
+
+/// 等待采集会话真正关闭的上限；超时后解除 `reaping` 锁定并提示用户。
+const REAP_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Cam4uApp {
     pub(crate) cameras: Vec<CameraTile>,
@@ -171,7 +174,8 @@ impl Cam4uApp {
         // GPUI 主线程：设备多或驱动慢时，同步枚举会推迟窗口的首帧渲染。
         // 这里和 app_metrics 一样使用独立线程，结果通过容量 1 的通道交给 UI。
         let (scan_tx, scan_rx) = async_channel::bounded(1);
-        match std::thread::Builder::new()
+        let thread_tx = scan_tx.clone();
+        let scan_thread = std::thread::Builder::new()
             .name("cam4u-scan".to_string())
             .spawn(move || {
                 let mut panics = 0u64;
@@ -180,7 +184,7 @@ impl Cam4uApp {
                     match std::panic::catch_unwind(list_cameras) {
                         Ok(result) => {
                             panics = 0;
-                            match scan_tx.try_send(result) {
+                            match thread_tx.try_send(result) {
                                 Ok(()) => {}
                                 // UI 暂时忙：丢掉这一轮扫描，不阻塞后台线程。
                                 Err(async_channel::TrySendError::Full(_)) => {}
@@ -195,7 +199,7 @@ impl Cam4uApp {
                             }
                             // 让 UI 也知道枚举已经坏掉，而不是只写日志；
                             // auto_refresh 只在状态变化时提示一次。
-                            match scan_tx.try_send(Err(CaptureError::Enumerate(message))) {
+                            match thread_tx.try_send(Err(CaptureError::Enumerate(message))) {
                                 Ok(()) | Err(async_channel::TrySendError::Full(_)) => {}
                                 Err(async_channel::TrySendError::Closed(_)) => break,
                             }
@@ -203,40 +207,57 @@ impl Cam4uApp {
                     }
                     std::thread::sleep(Duration::from_secs(2));
                 }
-            }) {
-            Ok(_) => {}
+            });
+        match scan_thread {
+            Ok(_) => {
+                drop(scan_tx);
+                cx.spawn(async move |this, cx| {
+                    while let Ok(result) = scan_rx.recv().await {
+                        if this
+                            .update(cx, |app, cx| app.auto_refresh(result, cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    log::debug!("camera scan task stopped");
+                })
+                .detach();
+            }
             Err(error) => {
-                log::warn!("camera scan: failed to spawn background thread: {error}");
+                log::error!("camera scan: failed to spawn background thread: {error}");
+                app.pending_notices.push_back(
+                    Issue::warning(t!("app.scan_start_failed"), error.to_string())
+                        .with_hint(t!("app.scan_start_hint")),
+                );
             }
         }
-        cx.spawn(async move |this, cx| {
-            while let Ok(result) = scan_rx.recv().await {
-                if this
-                    .update(cx, |app, cx| app.auto_refresh(result, cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            log::debug!("camera scan task stopped");
-        })
-        .detach();
 
         // 后台线程每秒采样一次 CPU / 内存；UI 只负责应用结果，避免在
         // GPUI 主线程读取 /proc、遍历进程树或刷新 sysinfo。
         let (metrics_tx, metrics_rx) = async_channel::bounded(1);
-        app_metrics::spawn(metrics_tx, Arc::clone(&app.frames));
-        cx.spawn(async move |this, cx| {
-            while let Ok(sample) = metrics_rx.recv().await {
-                if this
-                    .update(cx, |app, cx| app.apply_metrics(sample, cx))
-                    .is_err()
-                {
-                    break;
-                }
+        match app_metrics::spawn(metrics_tx, Arc::clone(&app.frames)) {
+            Ok(()) => {
+                cx.spawn(async move |this, cx| {
+                    while let Ok(sample) = metrics_rx.recv().await {
+                        if this
+                            .update(cx, |app, cx| app.apply_metrics(sample, cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .detach();
             }
-        })
-        .detach();
+            Err(error) => {
+                log::error!("app metrics: failed to spawn background sampler: {error}");
+                app.pending_notices.push_back(
+                    Issue::warning(t!("app.metrics_start_failed"), error.to_string())
+                        .with_hint(t!("app.metrics_start_hint")),
+                );
+            }
+        }
 
         // 启动后延迟检查更新；debug 构建默认跳过，避免开发时覆盖本地二进制。
         app.start_update_check(false, cx);
@@ -285,7 +306,9 @@ impl Cam4uApp {
                     while wake_rx.recv().await.is_ok() {
                         let snapshot = mailbox.take();
                         if this
-                            .update(cx, |app, cx| app.apply_snapshot(&id, snapshot, cx))
+                            .update(cx, |app, cx| {
+                                app.apply_snapshot(&id, &mailbox, snapshot, cx)
+                            })
                             .is_err()
                         {
                             break;
@@ -308,9 +331,16 @@ impl Cam4uApp {
     fn apply_snapshot(
         &mut self,
         id: &CameraId,
+        mailbox: &Arc<CameraMailbox>,
         mut snapshot: CameraSnapshot,
         cx: &mut Context<Self>,
     ) {
+        // 旧会话的快照任务可能在新会话启动后才被调度；只接受当前会话邮箱的快照。
+        if !is_current_mailbox(self.sessions.get(id).map(CaptureSession::mailbox), mailbox) {
+            log::debug!("camera {}: ignored snapshot from a stale session", id);
+            return;
+        }
+
         // 采集线程已经记录过这些日志，这里只负责交给 UI。
         for issue in std::mem::take(&mut snapshot.issues) {
             self.show_issue(issue);
@@ -328,7 +358,9 @@ impl Cam4uApp {
 
         // 预览采集的识别结果由 ScanPipeline 内单一生产者跟踪（含黄框 ROI），
         // 再把本帧新事件分发给本地日志与 Webhook 两个消费者。
-        if self.scan.observing() {
+        // 只有携带新帧的快照才代表一次新的画面观察：错误/提示唤醒时 `frame` 为
+        // `None`，但邮箱仍保留上一次 `detections`，重放会让已过期目标重复上报。
+        if observes_snapshot(&snapshot, self.scan.observing()) {
             let camera_name = self.cameras[index].info.short_name().to_string();
             let outcome = self.scan.observe_snapshot(
                 id,
@@ -454,6 +486,18 @@ impl Cam4uApp {
         cx.notify();
     }
 
+    /// 完成一次后台会话回收；重复回调（正常完成与超时）只处理第一次。
+    fn finish_reap(&mut self, device: &CameraId, cx: &mut Context<Self>) -> bool {
+        if !self.reaping.remove(device) {
+            return false;
+        }
+        // 回收期间可能错过了 enable / 热插拔变化；完成后再对齐一次。
+        self.sync_sessions(cx);
+        self.sort_cameras();
+        cx.notify();
+        true
+    }
+
     /// 移除相机，并把会话交给后台回收。
     fn remove_camera(&mut self, device: &CameraId, cx: &mut Context<Self>) {
         // 录像由采集线程持有，移除会话会触发 ffmpeg 收尾；这里明确告知用户，
@@ -480,11 +524,26 @@ impl Cam4uApp {
             cx.spawn(async move |this, cx| {
                 let _ = reaped.recv().await;
                 let _ = this.update(cx, |app, cx| {
-                    app.reaping.remove(&id);
-                    // 回收期间可能错过了 enable / 热插拔变化；完成后再对齐一次。
-                    app.sync_sessions(cx);
-                    app.sort_cameras();
-                    cx.notify();
+                    app.finish_reap(&id, cx);
+                });
+            })
+            .detach();
+            // 驱动/设备关闭卡住时，不能让 `reaping` 永久锁死重试入口：
+            // 超时解除锁定并明确提示，稍后的 reaper 完成回调会自动成为 no-op。
+            let timeout_id = device.clone();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(REAP_TIMEOUT).await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.finish_reap(&timeout_id, cx) {
+                        log::warn!("camera {timeout_id}: session reaper timed out");
+                        app.report_issue(
+                            Issue::warning(
+                                t!("app.reap_timeout", camera = timeout_id.to_string()),
+                                t!("app.reap_timeout_detail", seconds = REAP_TIMEOUT.as_secs()),
+                            )
+                            .with_hint(t!("app.reap_timeout_hint")),
+                        );
+                    }
                 });
             })
             .detach();
@@ -885,5 +944,53 @@ impl Cam4uApp {
 
     pub(crate) fn has_frames(&self) -> bool {
         self.cameras.iter().any(|tile| tile.has_image())
+    }
+}
+
+/// 只有扫码链路开启且快照真的带来了新帧时才观测检测结果。
+fn observes_snapshot(snapshot: &CameraSnapshot, observing: bool) -> bool {
+    observing && snapshot.frame.is_some()
+}
+
+/// 快照是否来自当前仍在应用的采集会话。
+fn is_current_mailbox(current: Option<&Arc<CameraMailbox>>, expected: &Arc<CameraMailbox>) -> bool {
+    current.is_some_and(|current| Arc::ptr_eq(current, expected))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::frame::Frame;
+
+    fn snapshot(frame: Option<Frame>) -> CameraSnapshot {
+        CameraSnapshot {
+            status: CameraStatus::Streaming,
+            frame,
+            detections: crate::domain::detection::empty_detections(),
+            recording: crate::domain::recording::RecordingState::Idle,
+            capabilities: None,
+            issues: Vec::new(),
+            recording_reports: Vec::new(),
+        }
+    }
+
+    fn frame() -> Frame {
+        Frame::from_bgra(1, 1, vec![0; 4], 30.0)
+    }
+
+    #[test]
+    fn stale_detections_without_a_new_frame_are_not_observed() {
+        assert!(!observes_snapshot(&snapshot(None), true));
+        assert!(observes_snapshot(&snapshot(Some(frame())), true));
+        assert!(!observes_snapshot(&snapshot(Some(frame())), false));
+    }
+
+    #[test]
+    fn only_the_current_session_mailbox_is_accepted() {
+        let first = Arc::new(CameraMailbox::new());
+        let second = Arc::new(CameraMailbox::new());
+        assert!(is_current_mailbox(Some(&first), &first));
+        assert!(!is_current_mailbox(Some(&first), &second));
+        assert!(!is_current_mailbox(None, &first));
     }
 }

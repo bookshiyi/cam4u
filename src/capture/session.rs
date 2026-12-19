@@ -55,7 +55,7 @@ struct MailboxState {
 }
 
 impl CameraMailbox {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new(MailboxState {
                 status: CameraStatus::Connecting,

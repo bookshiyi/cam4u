@@ -131,14 +131,6 @@ pub fn save_app_settings(
     Ok(next)
 }
 
-/// 只更新更新渠道，保留同一设置文件里的 Webhook 配置。
-pub fn save_update_channel(path: &Path, channel: UpdateChannel) -> io::Result<AppSettings> {
-    let mut settings = load_settings(path);
-    settings.update_channel = Some(channel);
-    save_settings(path, &settings)?;
-    Ok(settings)
-}
-
 pub fn save_settings(path: &Path, settings: &AppSettings) -> io::Result<()> {
     let parent = path
         .parent()

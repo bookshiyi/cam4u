@@ -9,9 +9,26 @@ is compared with the one recorded in the manifest.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import sys
 import urllib.request
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+
+
+def expected_archives(version: str) -> set[str]:
+    """用 targets.json 的单一真源推导本次发布应包含的全部归档。"""
+    spec = importlib.util.spec_from_file_location(
+        "expected_assets", HERE / "expected-assets.py"
+    )
+    if spec is None or spec.loader is None:
+        sys.exit("cannot load expected-assets.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return set(module.expected(version, archives_only=True))
 
 
 def sha256_of(url: str) -> str:
@@ -60,20 +77,49 @@ def main() -> None:
     notes_url = release.get("notes_url", "")
     expected_tag = tag if tag is not None else f"v{expected_version}"
     expected_notes = f"/releases/tag/{expected_tag}"
-    if expected_notes not in notes_url:
-        sys.exit(f"notes_url must contain {expected_notes}, got: {notes_url!r}")
+    if not notes_url.endswith(expected_notes):
+        sys.exit(f"notes_url must end with {expected_notes}, got: {notes_url!r}")
+
+    assets = release.get("assets")
+    if not isinstance(assets, list) or not assets:
+        sys.exit("manifest has no assets")
+
+    names: set[str] = set()
+    for asset in assets:
+        name = asset.get("name")
+        digest = asset.get("digest", "")
+        url = asset.get("url", "")
+        if not isinstance(name, str) or not name or name in names:
+            sys.exit(f"invalid or duplicate asset name in manifest: {name!r}")
+        names.add(name)
+        if not digest.startswith("sha256:") or len(digest) != len("sha256:") + 64:
+            sys.exit(f"asset {name} must carry a sha256 digest, got {digest!r}")
+        expected_url_suffix = f"/releases/download/{expected_tag}/{name}"
+        if not url.startswith("https://github.com/") or not url.endswith(
+            expected_url_suffix
+        ):
+            sys.exit(f"asset {name} has unexpected download URL: {url!r}")
+
+    expected_names = expected_archives(expected_version)
+    missing = sorted(expected_names - names)
+    extra = sorted(names - expected_names)
+    if missing or extra:
+        sys.exit(
+            f"manifest asset set drifted from targets.json: "
+            f"missing={missing} extra={extra}"
+        )
 
     if manifest_only:
         print(f"manifest ok (not hashing assets): {release['version']}")
         return
 
-    for asset in release["assets"]:
-        expected = asset["digest"].split(":", 1)[-1]
+    for asset in assets:
+        expected = asset["digest"].split(":", 1)[1]
         actual = sha256_of(asset["url"])
         if actual != expected:
             sys.exit(f"digest mismatch for {asset['url']}: {actual} != {expected}")
 
-    print(f"manifest ok: {release['version']} ({len(release['assets'])} assets)")
+    print(f"manifest ok: {release['version']} ({len(assets)} assets)")
 
 
 if __name__ == "__main__":

@@ -68,15 +68,74 @@ pub fn is_empty_mjpeg(data: &[u8]) -> bool {
 }
 
 /// nokhwa 的 Linux MJPEG buffer 可能按设备 buffer 容量返回（例如固定 1 MiB），
-/// 这里截断到 JPEG 的第一个 EOI 标记，避免录像文件被尾部填充撑大。
+/// 这里截断到当前 JPEG 主图的 EOI 标记，避免录像文件被尾部填充撑大。
 ///
-/// 不能从尾部找最后一个 EOI：V4L2 的 mmap buffer 会复用，`bytesused` 之后
-/// 可能残留上一帧的数据（其中也含 `FF D9`），反向查找会越过当前帧的真正结尾。
-/// 代价是带 EXIF 缩略图的 MJPEG 会在缩略图 EOI 处截断；UVC 帧通常不带缩略图。
+/// 不能简单找第一个 `FF D9`：EXIF 缩略图等 APP 段内部也包含 EOI；也不能从尾部
+/// 反向找，因为 V4L2 的 mmap buffer 会复用，`bytesused` 之后可能残留上一帧的
+/// EOI。这里按 JPEG marker 结构跳过段载荷，扫描主图熵编码数据直到真正的 EOI。
 pub fn mjpeg_payload(data: &[u8]) -> &[u8] {
-    data.windows(2)
-        .position(|window| window == [0xFF, 0xD9])
-        .map_or(data, |end| &data[..end + 2])
+    if data.len() < 2 || data[0] != 0xFF || data[1] != 0xD8 {
+        return data;
+    }
+    let mut index = 2;
+    loop {
+        while index < data.len() && data[index] != 0xFF {
+            index += 1;
+        }
+        while index + 1 < data.len() && data[index + 1] == 0xFF {
+            index += 1;
+        }
+        if index + 1 >= data.len() {
+            return data;
+        }
+        let marker = data[index + 1];
+        index += 2;
+        match marker {
+            // EOI 才是当前帧的结尾。
+            0xD9 => return &data[..index],
+            // SOI、TEM、RSTn 没有长度字段。
+            0xD8 | 0x01 | 0xD0..=0xD7 => {}
+            0xDA => {
+                let Some(segment_end) = jpeg_segment_end(data, index) else {
+                    return data;
+                };
+                index = segment_end;
+                loop {
+                    if index + 1 >= data.len() {
+                        return data;
+                    }
+                    if data[index] != 0xFF {
+                        index += 1;
+                        continue;
+                    }
+                    match data[index + 1] {
+                        // 字节填充与重启标记属于熵编码数据，不是图像结束。
+                        0x00 | 0xD0..=0xD7 => index += 2,
+                        0xFF => index += 1,
+                        0xD9 => return &data[..index + 2],
+                        // 下一个 marker（如渐进式 JPEG 的后续 SOS）：交回外层解析。
+                        _ => break,
+                    }
+                }
+            }
+            _ => {
+                let Some(segment_end) = jpeg_segment_end(data, index) else {
+                    return data;
+                };
+                index = segment_end;
+            }
+        }
+    }
+}
+
+fn jpeg_segment_end(data: &[u8], after_marker: usize) -> Option<usize> {
+    let length =
+        u16::from_be_bytes([*data.get(after_marker)?, *data.get(after_marker + 1)?]) as usize;
+    if length < 2 {
+        return None;
+    }
+    let end = after_marker.checked_add(length)?;
+    (end <= data.len()).then_some(end)
 }
 
 /// YUYV 4:2:2 → BGRA8，使用 yuvutils-rs 的 SIMD 实现。
@@ -165,6 +224,20 @@ mod tests {
         // 尾部可能残留上一帧的数据；必须停在当前帧的第一个 EOI。
         let data = [0xFF, 0xD8, 0xFF, 0xD9, 1, 2, 0xFF, 0xD9, 0, 0];
         assert_eq!(mjpeg_payload(&data), &data[..4]);
+    }
+
+    #[test]
+    fn keeps_the_main_image_when_an_app_segment_contains_an_eoi() {
+        // SOI + APP1（载荷里含缩略图结尾 FF D9）+ SOS + 熵数据 + 主图 EOI + 尾部填充。
+        let data = [
+            0xFF, 0xD8, // SOI
+            0xFF, 0xE1, 0x00, 0x08, 0xFF, 0xD9, 0x00, 0x00, 0x00, 0x00, // APP1 len=8
+            0xFF, 0xDA, 0x00, 0x04, 0x01, 0x02, // SOS len=4
+            0x11, 0xFF, 0x00, 0x22, // 熵数据（含字节填充 FF 00）
+            0xFF, 0xD9, // 主图 EOI
+            0xAA, 0xBB, // 尾部填充
+        ];
+        assert_eq!(mjpeg_payload(&data), &data[..data.len() - 2]);
     }
 
     #[test]

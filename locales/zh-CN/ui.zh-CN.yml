@@ -151,6 +151,13 @@ actions:
 app:
   scan_sync_failed: "扫码设置未能同步到 %{count} 台相机"
   scan_sync_hint: "这些相机可能已停止；请点击画面上的“重试”重新连接。"
+  scan_start_failed: "无法启动相机扫描线程"
+  scan_start_hint: "后台设备检测未能启动。请重启 cam4u；若仍失败，请检查系统线程上限。"
+  metrics_start_failed: "无法启动资源指标采样"
+  metrics_start_hint: "本次运行将无法显示 CPU/GPU/内存采样。"
+  reap_timeout: "相机 %{camera} 未能及时关闭"
+  reap_timeout_detail: "上一次采集会话在 %{seconds} 秒后仍在回收设备。"
+  reap_timeout_hint: "可点击“重试”重新连接；若设备持续被占用，请重新插拔。"
   recording_stopped_removed: "相机 %{camera} 已移除，录像已停止"
   recording_stopped_removed_detail: "预览被移除时，正在进行的录像已关闭。"
   recording_stopped_removed_hint: "可在系统图片目录下的 cam4u 文件夹中查看视频文件。"
