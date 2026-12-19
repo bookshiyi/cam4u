@@ -77,17 +77,13 @@ fn updates_enabled_for(debug_build: bool, dev_flag: bool) -> bool {
     !debug_build || dev_flag
 }
 
-/// 运行时清单覆盖是联调入口，只能在 debug 构建或显式 `CAM4U_UPDATE_DEV=1`
-/// 时生效；release 用户不能仅靠启动环境变量改变更新源。
+/// 运行时清单覆盖只属于 debug 联调；release 构建完全忽略启动环境变量。
 fn runtime_override_allowed() -> bool {
-    runtime_override_allowed_for(
-        cfg!(debug_assertions),
-        crate::util::env_flag("CAM4U_UPDATE_DEV"),
-    )
+    runtime_override_allowed_for(cfg!(debug_assertions))
 }
 
-fn runtime_override_allowed_for(debug_build: bool, dev_flag: bool) -> bool {
-    debug_build || dev_flag
+fn runtime_override_allowed_for(debug_build: bool) -> bool {
+    debug_build
 }
 
 /// 当前二进制是从哪个渠道构建的。
@@ -152,8 +148,16 @@ fn resolve_manifest(channel: UpdateChannel, runtime_override: Option<&str>) -> R
         };
     }
     let url = match channel {
-        UpdateChannel::Stable => pick(option_env!("CAM4U_UPDATE_MANIFEST"))
-            .unwrap_or_else(|| DEFAULT_STABLE_MANIFEST.to_string()),
+        UpdateChannel::Stable => {
+            // 构建期覆盖同样只允许 debug 联调，避免 release 构建环境继承变量后
+            // 把 stable 更新源悄悄改到非官方地址。
+            let built_override = if cfg!(debug_assertions) {
+                pick(option_env!("CAM4U_UPDATE_MANIFEST"))
+            } else {
+                None
+            };
+            built_override.unwrap_or_else(|| DEFAULT_STABLE_MANIFEST.to_string())
+        }
         UpdateChannel::Nightly => DEFAULT_NIGHTLY_MANIFEST.to_string(),
     };
     ResolvedManifest {
@@ -164,9 +168,8 @@ fn resolve_manifest(channel: UpdateChannel, runtime_override: Option<&str>) -> R
 
 /// 解析某个渠道的更新清单地址和来源。
 ///
-/// 运行时 `CAM4U_UPDATE_MANIFEST` 只在 debug 构建或显式设置 `CAM4U_UPDATE_DEV`
-/// 时生效，避免 release 用户被启动环境悄悄改到任意更新源。否则使用构建期常量，
-/// 最后回退到官方地址。
+/// `CAM4U_UPDATE_MANIFEST` 的运行时与构建期覆盖都只在 debug 构建生效；release
+/// 完全忽略它们，始终使用内置官方地址，避免被启动/构建环境改到任意更新源。
 pub(crate) fn manifest_for_channel(channel: UpdateChannel) -> ResolvedManifest {
     resolve_manifest(channel, runtime_manifest_override().as_deref())
 }
@@ -420,13 +423,14 @@ mod tests {
     }"#;
 
     #[test]
-    fn release_builds_ignore_runtime_manifest_override() {
-        assert!(!runtime_override_allowed_for(false, false));
+    fn release_builds_never_allow_runtime_manifest_override() {
+        assert!(!runtime_override_allowed_for(false));
+        assert!(runtime_override_allowed_for(true));
+        // release 默认允许检查更新，但不受运行时覆盖影响；debug 需要显式联调开关。
         assert!(updates_enabled_for(false, false));
-        // release 只有显式 `CAM4U_UPDATE_DEV=1` 才允许联调覆盖。
-        assert!(runtime_override_allowed_for(false, true));
-        assert!(runtime_override_allowed_for(true, false));
-        assert!(runtime_override_allowed_for(true, true));
+        assert!(updates_enabled_for(false, true));
+        assert!(!updates_enabled_for(true, false));
+        assert!(updates_enabled_for(true, true));
     }
 
     #[test]

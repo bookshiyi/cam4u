@@ -13,7 +13,8 @@
 //! 的依赖收敛（`self_update` 只能在 `src/update.rs`，`ureq` 只能在 `src/webhook.rs`，
 //! `axum`/`tokio` 只能在 `src/test_service.rs`，`resvg` 只能在 `src/overlay.rs`，
 //! `url` 只能在 `src/settings.rs`，`base64` 只能在 webhook/test_service，
-//! `serde` 只能在 `src/domain/scan.rs` 与 `src/settings.rs`）以及 `vendor/` 补丁版本。
+//! `serde` 只能在 `src/domain/scan.rs` 与 `src/settings.rs`；`nokhwa` 只能留在
+//! `src/capture/`，`domain` 不得依赖 `nokhwa`/`gpui_kit`/`gpui_fps`）以及 `vendor/` 补丁版本。
 //! 其它 crate（含 `[dev-dependencies]`）通过 feature 合并重新启用 `gpui-pre`
 //! 时，官方 gpui 已经是 lock 里的可选依赖，lock 不会变化，这里也发现不了；
 //! 需要时用 `cargo tree -i gpui` 做人工核对。

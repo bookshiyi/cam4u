@@ -29,7 +29,7 @@ verify() {
     # 等待阶段只拉清单（几 KB），不要把整包下载重试十遍。
     for attempt in $(seq 1 40); do
         if python3 "$root/.github/packaging/verify/verify-manifest.py" \
-            --manifest-only --tag "$tag" "$url" "$version"; then
+            --manifest-only --tag "$tag" --repo "$repo" "$url" "$version"; then
             break
         fi
         echo "$label not ready (attempt ${attempt}/40), retrying…" >&2
@@ -44,7 +44,7 @@ verify() {
     local digest_attempt
     for digest_attempt in 1 2 3; do
         if python3 "$root/.github/packaging/verify/verify-manifest.py" \
-            --tag "$tag" "$url" "$version"; then
+            --tag "$tag" --repo "$repo" "$url" "$version"; then
             return 0
         fi
         echo "asset digests not ready (attempt ${digest_attempt}/3), retrying…" >&2

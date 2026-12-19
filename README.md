@@ -433,8 +433,8 @@ Nightly 是 `/releases/tag/nightly`），
 不再维护 `notes.md` 或手写使用说明。
 
 debug 构建默认不检查更新，避免开发时覆盖本地二进制。联调时可以指定自己的清单地址
-（运行时覆盖只在 debug 构建或设置 `CAM4U_UPDATE_DEV=1` 时生效；两个渠道都会使用
-这个地址，方便本地用同一份清单验证切换流程）：
+（运行时覆盖只在 debug 构建生效，需配合 `CAM4U_UPDATE_DEV=1` 启用更新检查；release
+构建完全忽略该环境变量。两个渠道都会使用这个地址，方便本地用同一份清单验证切换流程）：
 
 ```bash
 CAM4U_UPDATE_DEV=1 \
@@ -533,7 +533,7 @@ src/
 nokhwa 相机
    │  Camera::frame()
    ▼
-采集线程 ── 解码 RGBA → BGRA → 灰度化/缩放 ── 提交到容量 1 的 vision 队列
+采集线程 ── 解码/转换 BGRA（YUYV 直出；其他路径 RGBA 后交换）→ 灰度化/缩放 ── 提交到容量 1 的 vision 队列
    │                                             │
    │                                             ▼
    │                                        zxing-cpp 检测/识别

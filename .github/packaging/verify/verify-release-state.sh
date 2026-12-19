@@ -89,6 +89,7 @@ manifest_rc=0
 python3 - "$work/latest.json" "$assets_json" "$work/expected-archives.txt" \
     "$version" "$tag" "$repo" <<'PY' || manifest_rc=$?
 import json
+import re
 import sys
 
 manifest_path, assets_path, expected_path, version, tag, repo = sys.argv[1:7]
@@ -98,9 +99,10 @@ if release["version"] != version:
     print(f"manifest version {release['version']} != {version}", file=sys.stderr)
     sys.exit(1)
 
-notes = str(release.get("notes_url", ""))
-if not notes.endswith(f"/releases/tag/{tag}"):
-    print(f"notes_url does not point at {tag}: {notes!r}", file=sys.stderr)
+notes = release.get("notes_url")
+expected_notes = f"https://github.com/{repo}/releases/tag/{tag}"
+if not isinstance(notes, str) or notes != expected_notes:
+    print(f"notes_url must equal {expected_notes}: {notes!r}", file=sys.stderr)
     sys.exit(1)
 
 expected = {
@@ -109,21 +111,33 @@ expected = {
     if line
 }
 entries = release.get("assets") or []
+if not isinstance(entries, list) or not entries:
+    print("manifest has no asset entries", file=sys.stderr)
+    sys.exit(1)
 manifest_names = set()
 for entry in entries:
-    name = entry.get("name", "")
-    digest = entry.get("digest", "")
-    url = entry.get("url", "")
-    if not name or name in manifest_names:
+    if not isinstance(entry, dict):
+        print(f"invalid manifest asset entry: {entry!r}", file=sys.stderr)
+        sys.exit(1)
+    name = entry.get("name")
+    digest = entry.get("digest")
+    url = entry.get("url")
+    if not isinstance(name, str) or not name or name in manifest_names:
         print(f"invalid or duplicate manifest asset: {name!r}", file=sys.stderr)
         sys.exit(1)
-    manifest_names.add(name)
-    if not digest.startswith("sha256:") or len(digest) != 7 + 64:
-        print(f"asset {name} lacks a sha256 digest: {digest!r}", file=sys.stderr)
+    if "/" in name or "\\" in name:
+        print(f"asset name must be a file name: {name!r}", file=sys.stderr)
         sys.exit(1)
-    prefix = f"https://github.com/{repo}/releases/download/{tag}/"
-    if not url.startswith(prefix) or not url.endswith(f"/{name}"):
-        print(f"asset {name} has unexpected URL: {url!r}", file=sys.stderr)
+    manifest_names.add(name)
+    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        print(f"asset {name} lacks a sha256 hex digest: {digest!r}", file=sys.stderr)
+        sys.exit(1)
+    expected_url = f"https://github.com/{repo}/releases/download/{tag}/{name}"
+    if url != expected_url:
+        print(
+            f"asset {name} URL must equal {expected_url}: {url!r}",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
 missing_in_manifest = sorted(expected - manifest_names)

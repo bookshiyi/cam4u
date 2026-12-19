@@ -35,9 +35,10 @@ impl ChildProcess {
     }
 
     fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
-        let Some(child) = self.0.as_mut() else {
-            return Ok(None);
-        };
+        let child = self
+            .0
+            .as_mut()
+            .ok_or_else(|| io::Error::other("ffmpeg process is unavailable"))?;
         let status = child.try_wait()?;
         if status.is_some() {
             self.0 = None;
@@ -129,6 +130,7 @@ impl FfmpegRecorder {
         let stdin = match child.stdin() {
             Ok(stdin) => stdin,
             Err(error) => {
+                child.kill_and_wait();
                 let _ = fs::remove_file(path);
                 return Err(error);
             }
@@ -145,6 +147,7 @@ impl FfmpegRecorder {
         {
             Ok(writer) => writer,
             Err(error) => {
+                child.kill_and_wait();
                 let _ = fs::remove_file(path);
                 return Err(error);
             }
@@ -274,10 +277,12 @@ impl FfmpegRecorder {
     }
 
     fn stop_process(&mut self) -> io::Result<()> {
-        let Some(child) = self.child.as_mut() else {
-            return Ok(());
+        let result = match self.child.as_mut() {
+            Some(child) => child.wait_with_timeout(FINALIZE_TIMEOUT),
+            None => return Ok(()),
         };
-        let status = child.wait_with_timeout(FINALIZE_TIMEOUT)?;
+        self.child = None;
+        let status = result?;
         if !status.success() {
             return Err(io::Error::other(format!("ffmpeg exited with {status}")));
         }
@@ -464,5 +469,22 @@ mod tests {
             child.0.is_none(),
             "timed-out child must be killed and reaped"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn waiting_for_an_already_reaped_process_is_an_error_not_a_timeout() {
+        let child = Command::new("true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn true");
+        let mut child = ChildProcess::new(child);
+        assert!(child.wait_with_timeout(Duration::from_secs(2)).is_ok());
+        let error = child
+            .wait_with_timeout(Duration::from_millis(50))
+            .expect_err("a reaped process is unavailable");
+        assert_ne!(error.kind(), io::ErrorKind::TimedOut);
     }
 }

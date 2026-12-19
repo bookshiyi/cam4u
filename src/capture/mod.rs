@@ -1,8 +1,9 @@
 //! 相机采集层。
 //!
 //! `nokhwa` / `ffmpeg` 只出现在本模块内部；平台层观测（CPU/GPU/内存）在
-//! [`crate::platform`]。对外暴露的是 [`crate::domain`] 中的领域类型，UI 只通过
-//! [`CaptureSession`] 发送命令、从 [`CameraSnapshot`] 读取状态和画面。
+//! [`crate::platform`]。对外暴露的是 [`crate::domain`] 中的领域类型与采集会话
+//! 接口，UI 只通过 [`CaptureSession`] 发送命令、从 [`CameraSnapshot`] /
+//! [`CameraMailbox`] 读取状态和画面。
 
 mod capabilities;
 mod decode;

@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import re
 import sys
 import urllib.request
 from pathlib import Path
@@ -48,18 +49,26 @@ def main() -> None:
     args = sys.argv[1:]
     manifest_only = "--manifest-only" in args
     args = [arg for arg in args if arg != "--manifest-only"]
-    tag = None
-    if "--tag" in args:
-        index = args.index("--tag")
+
+    def take_option(flag: str) -> str | None:
+        if flag not in args:
+            return None
+        index = args.index(flag)
         if index + 1 >= len(args):
-            sys.exit("--tag requires a value")
-        tag = args[index + 1]
+            sys.exit(f"{flag} requires a value")
+        value = args[index + 1]
         del args[index : index + 2]
-    if len(args) != 2:
+        return value
+
+    tag = take_option("--tag")
+    repo = take_option("--repo")
+    if len(args) != 2 or repo is None:
         sys.exit(
             "usage: verify-manifest.py [--manifest-only] [--tag TAG] "
-            "<manifest-url> <expected-version>"
+            "--repo OWNER/REPO <manifest-url> <expected-version>"
         )
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        sys.exit(f"invalid --repo value: {repo!r}")
 
     manifest_url, expected_version = args[0], args[1]
     try:
@@ -74,11 +83,11 @@ def main() -> None:
             f"manifest version {release['version']} != expected {expected_version}"
         )
 
-    notes_url = release.get("notes_url", "")
+    notes_url = release.get("notes_url")
     expected_tag = tag if tag is not None else f"v{expected_version}"
-    expected_notes = f"/releases/tag/{expected_tag}"
-    if not notes_url.endswith(expected_notes):
-        sys.exit(f"notes_url must end with {expected_notes}, got: {notes_url!r}")
+    expected_notes = f"https://github.com/{repo}/releases/tag/{expected_tag}"
+    if not isinstance(notes_url, str) or notes_url != expected_notes:
+        sys.exit(f"notes_url must equal {expected_notes}, got: {notes_url!r}")
 
     assets = release.get("assets")
     if not isinstance(assets, list) or not assets:
@@ -86,19 +95,23 @@ def main() -> None:
 
     names: set[str] = set()
     for asset in assets:
+        if not isinstance(asset, dict):
+            sys.exit(f"invalid asset entry in manifest: {asset!r}")
         name = asset.get("name")
-        digest = asset.get("digest", "")
-        url = asset.get("url", "")
+        digest = asset.get("digest")
+        url = asset.get("url")
         if not isinstance(name, str) or not name or name in names:
             sys.exit(f"invalid or duplicate asset name in manifest: {name!r}")
+        if "/" in name or "\\" in name:
+            sys.exit(f"asset name must be a file name, got {name!r}")
         names.add(name)
-        if not digest.startswith("sha256:") or len(digest) != len("sha256:") + 64:
-            sys.exit(f"asset {name} must carry a sha256 digest, got {digest!r}")
-        expected_url_suffix = f"/releases/download/{expected_tag}/{name}"
-        if not url.startswith("https://github.com/") or not url.endswith(
-            expected_url_suffix
-        ):
-            sys.exit(f"asset {name} has unexpected download URL: {url!r}")
+        if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            sys.exit(f"asset {name} must carry a sha256 hex digest, got {digest!r}")
+        expected_url = f"https://github.com/{repo}/releases/download/{expected_tag}/{name}"
+        if url != expected_url:
+            sys.exit(
+                f"asset {name} URL must equal {expected_url}, got: {url!r}"
+            )
 
     expected_names = expected_archives(expected_version)
     missing = sorted(expected_names - names)

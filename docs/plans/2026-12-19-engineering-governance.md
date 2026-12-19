@@ -35,8 +35,8 @@ P0 未发现。以下只列出本轮确认并处理的项，以及明确暂缓�
      统一超时强制 kill，再 join 写线程。
    - 相机 reaper 保留独立线程，但 UI 侧增加超时回调：超时后解除 `reaping` 锁定并提示，
      不把设备状态永久锁死在“回收中”。
-4. **安全边界按文档执行**：`CAM4U_UPDATE_MANIFEST` 运行时覆盖只在 debug 构建或显式
-   `CAM4U_UPDATE_DEV=1` 时生效；release 不允许被环境变量劫持更新源。
+4. **安全边界按文档执行**：`CAM4U_UPDATE_MANIFEST` 运行时/构建期覆盖只在 debug 构建
+   生效；release 完全忽略这些环境变量，只使用内置官方更新源。
 5. **格式/导出行为与预览一致**：overlay 在上下两侧都碰撞时跳过标签（不再压住检测框）。
 6. **发布清单必须覆盖期望归档集合**：`verify-release-state.sh` 与 `verify-manifest.py`
    都以 `targets.json` 为唯一真源校验资产集合、`sha256:` 前缀与精确 `notes_url`。
@@ -51,9 +51,9 @@ P0 未发现。以下只列出本轮确认并处理的项，以及明确暂缓�
   `observe_snapshot`；超过 2s 去重窗口后会把旧结果当成新事件写入日志/Webhook。
   先写失败测试，再在应用层以“有新帧”为观测条件。
 - **B. release 更新源可被环境变量覆盖**（安全）：
-  `runtime_manifest_override()` 复用了 `updates_enabled()`（release 下恒真），与 README
-  声明的“仅 debug 或 `CAM4U_UPDATE_DEV=1`”相反，并可绕过渠道校验。
-  拆出纯函数门控并补单测。
+  `runtime_manifest_override()` 复用了 `updates_enabled()`（release 下恒真），并可绕过
+  渠道校验；第二轮审查进一步指出 `CAM4U_UPDATE_DEV=1` 仍是 release 入口，构建期
+  `option_env!` 覆盖也未门控。现在 debug 之外完全忽略运行时与构建期覆盖，补单测。
 - **C. 录像收尾无超时可永久阻塞**（可靠性）：
   `FfmpegRecorder::finalize/discard/Drop` 的 `join()` 与 `child.wait()` 没有上界；
   改为子进程留在 recorder 内、统一超时强杀，补超时单测；create 失败清理残留文件。
@@ -70,7 +70,8 @@ P0 未发现。以下只列出本轮确认并处理的项，以及明确暂缓�
 - **I. overlay 两侧都碰撞仍画标签**：改为跳过，与预览和 README 一致，补测试。
 - **J. JPEG 截断遇 EXIF 缩略图会截断正文**：按 JPEG marker 解析到主图 EOI，补合成测试。
 - **K. 依赖门禁缺口**：`self_update` 复用通用扫描器；domain 禁止 `nokhwa`/`gpui_kit`。
-- **L. 死 API**：删除仅测试调用的 `save_update_channel` 与 `MetricsHistory::is_empty`。
+- **L. 死 API**：删除仅测试调用的 `save_update_channel`；`MetricsHistory::is_empty` 保留为
+  `len` 的标准集合配对（clippy `len_without_is_empty`）。
 
 ### P3（文档/清理）
 - 更新 README 的 YUYV 解码描述、`verify-inputs` 的 SKIPPED 语义、一致性测试覆盖描述。
@@ -101,12 +102,27 @@ P0 未发现。以下只列出本轮确认并处理的项，以及明确暂缓�
 5. 发布脚本清单完整性（E）+ 手工 fixture 验证。
 6. 文档（P3）与全量门禁、真实相机复验、第二轮独立审查、PR/CI/合并。
 
-## 4. 验证清单
+## 4. 验证结果
 
-- `cargo fmt --all --check`
-- `cargo clippy --all-targets --locked -- -D warnings`
-- `cargo test --all-targets --locked`
-- `cargo build --all-targets --locked`
-- `bash .github/packaging/verify/verify-inputs.sh`
-- 真实相机 `probe` / `detect`，以及扫码日志相关 ignored 测试
-- 发布脚本 fixture 验证（完整清单/缺资产清单）
+以下为实际执行结果（不是声明）：
+
+- `cargo fmt --all --check`：通过。
+- `cargo clippy --all-targets --locked -- -D warnings`：通过。
+- `cargo test --all-targets --locked`：通过（lib 328 passed / 1 ignored；全部集成测试通过）。
+- `cargo build --all-targets --locked`：通过。
+- `bash .github/packaging/verify/verify-inputs.sh`：通过；本机缺少 `pwsh`，PowerShell 语法检查明确标记 SKIPPED。
+- `cargo run --locked --example probe`：枚举真实相机与格式。
+- `cargo run --locked --example detect`：识别镜头前二维码并生成 overlay。
+- `cargo test --locked --lib app::scan_log::tests::real_cameras_log_visible_codes_once -- --ignored --nocapture`：3 台真实相机各产出 1 条事件（去重后 3 条）。
+- 发布脚本 fixture 验证：`verify-manifest.py --manifest-only` 接受由 `gen-update-manifest.py` 生成的完整清单，拒绝缺资产、非 `sha256` hex、错误仓库 URL 与外部 `notes_url`；`verify-release-state.sh` 用 mock `gh`/`curl` 对完整发布返回 `complete`、缺清单资产返回 `repair`。
+
+## 5. 已执行的两轮独立审查
+
+- 第一轮：3 个只读子代理分别审查架构/依赖、正确性/资源生命周期、安全/构建/测试/文档；发现全部汇总后统一决策。
+- 第二轮：2 个只读子代理审查本轮 diff 与全仓库交互，提出 1 项 P1 与若干 P2/P3；已修复并复核。
+
+## 6. 本轮遗留与风险
+
+- 第三方 Actions 固定 commit SHA、发布 workflow 拆分 secrets job、GitHub Environment/tag 规则集：需要仓库侧设置与上游 SHA 验证，保留为发布链后续项。
+- Webhook 线程 panic 的 UI 通知、UI 线程整帧 PNG 图片克隆、`tracking-allocator` 组 ID 上限、无界命令通道、更新重启与录像竞态、测试服务细节、`open_append` 符号链接与 vendor/nokhwa 全树校验：已在审查中记录，未在本轮无基准/无接口支撑下大改。
+- 自动化发布脚本回归 fixture 目前通过本地验证脚本执行，尚未固化为 CI 中的独立测试；`verify-release-state.sh` 完整状态检查仍按设计允许线上存在额外历史资产。

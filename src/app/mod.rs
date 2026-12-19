@@ -61,11 +61,9 @@ pub struct Cam4uApp {
     pub(crate) cameras: Vec<CameraTile>,
     /// 会话必须由应用持有；Drop 时会等待采集线程退出并关闭设备。
     pub(crate) sessions: BTreeMap<CameraId, CaptureSession>,
-    /// 已交给后台线程回收、但设备还没真正关闭的相机。
-    ///
-    /// 回收是异步的；在这段时间内重新打开同一个设备会拿到 "device busy"，
-    /// 因此启动路径必须跳过这些 id，等回收完成后再由回调恢复。
-    reaping: BTreeSet<CameraId>,
+    /// 已交给后台线程回收、但设备还没真正关闭的相机；值是本次回收会话的
+    /// 邮箱身份，防止旧的完成/超时回调误清新一轮回收的锁。
+    reaping: BTreeMap<CameraId, Arc<CameraMailbox>>,
     /// 用户手动选过的格式。相机打不开（常见原因是带宽不足）时，重试会优先
     /// 使用这里的组合，而不是重新按默认排名拉到最高分辨率。
     preferred_formats: BTreeMap<CameraId, StreamFormat>,
@@ -134,7 +132,7 @@ impl Cam4uApp {
         let mut app = Self {
             cameras: Vec::new(),
             sessions: BTreeMap::new(),
-            reaping: BTreeSet::new(),
+            reaping: BTreeMap::new(),
             preferred_formats: BTreeMap::new(),
             pending_retries: BTreeSet::new(),
             preference_fix_pending: BTreeSet::new(),
@@ -266,7 +264,7 @@ impl Cam4uApp {
     }
 
     fn start_camera(&mut self, info: CameraInfo, cx: &mut Context<Self>) {
-        if self.reaping.contains(&info.id) {
+        if self.reaping.contains_key(&info.id) {
             log::debug!(
                 "camera {}: start skipped; previous session is still being reaped",
                 info.id
@@ -335,13 +333,10 @@ impl Cam4uApp {
         mut snapshot: CameraSnapshot,
         cx: &mut Context<Self>,
     ) {
-        // 旧会话的快照任务可能在新会话启动后才被调度；只接受当前会话邮箱的快照。
-        if !is_current_mailbox(self.sessions.get(id).map(CaptureSession::mailbox), mailbox) {
-            log::debug!("camera {}: ignored snapshot from a stale session", id);
-            return;
-        }
-
-        // 采集线程已经记录过这些日志，这里只负责交给 UI。
+        // 采集线程已经记录过这些日志，这里只负责交给 UI。即使相机会话已经被
+        // 移除，也要先取出这些一次性消息（尤其退出收尾的录像结果），再决定
+        // 是否把快照状态写入当前磁贴。
+        let had_issues = !snapshot.issues.is_empty();
         for issue in std::mem::take(&mut snapshot.issues) {
             self.show_issue(issue);
         }
@@ -350,6 +345,16 @@ impl Cam4uApp {
                 .extend(std::mem::take(&mut snapshot.recording_reports));
             // 磁贴可能刚好被移除；仍要触发一次渲染来展示已经保存的录像。
             cx.notify();
+        }
+        if had_issues {
+            cx.notify();
+        }
+
+        // 旧会话的快照任务可能在新会话启动后才被调度；只接受当前会话邮箱的
+        // 其余状态，避免覆盖新磁贴。
+        if !is_current_mailbox(self.sessions.get(id).map(CaptureSession::mailbox), mailbox) {
+            log::debug!("camera {}: ignored stale session state", id);
+            return;
         }
 
         let Some(index) = self.tile_index(id) else {
@@ -486,9 +491,15 @@ impl Cam4uApp {
         cx.notify();
     }
 
-    /// 完成一次后台会话回收；重复回调（正常完成与超时）只处理第一次。
-    fn finish_reap(&mut self, device: &CameraId, cx: &mut Context<Self>) -> bool {
-        if !self.reaping.remove(device) {
+    /// 完成一次后台会话回收；只有匹配当前回收令牌的回调才生效，
+    /// 旧会话的延迟完成/超时回调不会影响新一轮回收。
+    fn finish_reap(
+        &mut self,
+        device: &CameraId,
+        mailbox: &Arc<CameraMailbox>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !take_reap_token(&mut self.reaping, device, mailbox) {
             return false;
         }
         // 回收期间可能错过了 enable / 热插拔变化；完成后再对齐一次。
@@ -518,13 +529,15 @@ impl Cam4uApp {
 
         // 会话的 join 可能等待驱动返回，交给后台 reaper，避免冻结 UI。
         if let Some(session) = self.sessions.remove(device) {
+            let token = Arc::clone(session.mailbox());
             let reaped = reap(session);
-            self.reaping.insert(device.clone());
+            self.reaping.insert(device.clone(), Arc::clone(&token));
             let id = device.clone();
+            let done_token = Arc::clone(&token);
             cx.spawn(async move |this, cx| {
                 let _ = reaped.recv().await;
                 let _ = this.update(cx, |app, cx| {
-                    app.finish_reap(&id, cx);
+                    app.finish_reap(&id, &done_token, cx);
                 });
             })
             .detach();
@@ -534,7 +547,7 @@ impl Cam4uApp {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(REAP_TIMEOUT).await;
                 let _ = this.update(cx, |app, cx| {
-                    if app.finish_reap(&timeout_id, cx) {
+                    if app.finish_reap(&timeout_id, &token, cx) {
                         log::warn!("camera {timeout_id}: session reaper timed out");
                         app.report_issue(
                             Issue::warning(
@@ -655,7 +668,7 @@ impl Cam4uApp {
                 self.registry.is_enabled(&info.id)
                     && !self.sessions.contains_key(&info.id)
                     && self.tile(&info.id).is_none()
-                    && !self.reaping.contains(&info.id)
+                    && !self.reaping.contains_key(&info.id)
             })
             .cloned()
             .collect();
@@ -957,6 +970,21 @@ fn is_current_mailbox(current: Option<&Arc<CameraMailbox>>, expected: &Arc<Camer
     current.is_some_and(|current| Arc::ptr_eq(current, expected))
 }
 
+/// 仅当设备当前登记的回收令牌与回调携带的令牌一致时才消费它。
+fn take_reap_token(
+    reaping: &mut BTreeMap<CameraId, Arc<CameraMailbox>>,
+    device: &CameraId,
+    mailbox: &Arc<CameraMailbox>,
+) -> bool {
+    let matches = reaping
+        .get(device)
+        .is_some_and(|current| Arc::ptr_eq(current, mailbox));
+    if matches {
+        reaping.remove(device);
+    }
+    matches
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -992,5 +1020,19 @@ mod tests {
         assert!(is_current_mailbox(Some(&first), &first));
         assert!(!is_current_mailbox(Some(&first), &second));
         assert!(!is_current_mailbox(None, &first));
+    }
+
+    #[test]
+    fn stale_reap_callbacks_do_not_clear_a_newer_reap() {
+        let id = CameraId::from("cam0");
+        let first = Arc::new(CameraMailbox::new());
+        let second = Arc::new(CameraMailbox::new());
+        let mut reaping = BTreeMap::from([(id.clone(), Arc::clone(&second))]);
+
+        assert!(!take_reap_token(&mut reaping, &id, &first));
+        assert_eq!(reaping.len(), 1, "old callback must keep the newer lock");
+        assert!(take_reap_token(&mut reaping, &id, &second));
+        assert!(reaping.is_empty());
+        assert!(!take_reap_token(&mut reaping, &id, &second));
     }
 }
