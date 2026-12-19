@@ -156,7 +156,8 @@ fn observe_once_fans_out_same_event_to_log_and_webhook() {
     let directory = tempfile::tempdir().expect("temp dir");
     let log_path = directory.path().join("scan-events.jsonl");
     let service = TestService::start_at("127.0.0.1:0").expect("start test service");
-    let (mut pipeline, error) = ScanPipeline::new(log_path.clone(), &service.hook_url(), false);
+    let (mut pipeline, error) =
+        ScanPipeline::new(log_path.clone(), &service.hook_url(), true, false);
     assert!(error.is_none());
     let cam = camera();
     let known = cameras(&[&cam]);
@@ -193,7 +194,8 @@ fn enabling_log_replays_active_targets_only_to_log() {
     let directory = tempfile::tempdir().expect("temp dir");
     let log_path = directory.path().join("scan-events.jsonl");
     let service = TestService::start_at("127.0.0.1:0").expect("start test service");
-    let (mut pipeline, error) = ScanPipeline::new(log_path.clone(), &service.hook_url(), false);
+    let (mut pipeline, error) =
+        ScanPipeline::new(log_path.clone(), &service.hook_url(), true, false);
     assert!(error.is_none());
     let cam = camera();
     let detections = sample_detections("already-visible");
@@ -234,7 +236,7 @@ fn switching_webhook_url_replays_active_targets_only_to_webhook() {
     let log_path = directory.path().join("scan-events.jsonl");
     let first = TestService::start_at("127.0.0.1:0").expect("start first service");
     let second = TestService::start_at("127.0.0.1:0").expect("start second service");
-    let (mut pipeline, error) = ScanPipeline::new(log_path.clone(), &first.hook_url(), false);
+    let (mut pipeline, error) = ScanPipeline::new(log_path.clone(), &first.hook_url(), true, false);
     assert!(error.is_none());
     let cam = camera();
     let known = cameras(&[&cam]);
@@ -249,7 +251,7 @@ fn switching_webhook_url_replays_active_targets_only_to_webhook() {
 
     let switched_at = stamp() + chrono::Duration::seconds(10);
     let change = pipeline
-        .configure_webhook(&second.hook_url(), false, &known, switched_at)
+        .configure_webhook(&second.hook_url(), true, false, &known, switched_at)
         .expect("switch webhook");
     assert!(change.url_changed);
     let outcome = pipeline.observe_snapshot(
@@ -280,7 +282,7 @@ fn switching_webhook_url_replays_active_targets_only_to_webhook() {
 fn disabling_both_consumers_clears_tracker_and_allows_same_target_again() {
     let directory = tempfile::tempdir().expect("temp dir");
     let log_path = directory.path().join("scan-events.jsonl");
-    let (mut pipeline, error) = ScanPipeline::new(log_path.clone(), "", false);
+    let (mut pipeline, error) = ScanPipeline::new(log_path.clone(), "", false, false);
     assert!(error.is_none());
     let cam = camera();
     let known = cameras(&[&cam]);
@@ -311,10 +313,13 @@ fn disabled_webhook_recovers_on_same_url_with_replay() {
     let directory = tempfile::tempdir().expect("temp dir");
     let log_path = directory.path().join("scan-events.jsonl");
     let service = TestService::start_at("127.0.0.1:0").expect("start test service");
-    let (mut pipeline, _) = ScanPipeline::new(log_path, "", false);
-    // 模拟启动时发送线程失败：配置 URL 仍存在，但 Webhook 处于 disabled。
+    let (mut pipeline, _) = ScanPipeline::new(log_path, "", false, false);
+    // 模拟启动时发送线程失败：配置 URL 仍存在且总开关开启，但 Webhook 处于 disabled。
     pipeline.webhook = Webhook::disabled();
+    pipeline.webhook_enabled = true;
     pipeline.webhook_url = service.hook_url();
+    assert!(pipeline.webhook_configured());
+    assert!(!pipeline.webhook_running());
 
     let cam = camera();
     let detections = sample_detections("recovered-without-url-change");
@@ -328,10 +333,11 @@ fn disabled_webhook_recovers_on_same_url_with_replay() {
     let known = cameras(&[&cam]);
     let recovered_at = original_at + chrono::Duration::seconds(15);
     let change = pipeline
-        .configure_webhook(&service.hook_url(), false, &known, recovered_at)
+        .configure_webhook(&service.hook_url(), true, false, &known, recovered_at)
         .expect("recover worker with same URL");
     assert!(!change.url_changed);
     assert!(change.activated);
+    assert!(pipeline.webhook_running());
 
     pipeline.observe_snapshot(
         &cam,
@@ -355,12 +361,12 @@ fn failed_webhook_config_keeps_previous_runtime_state() {
     let directory = tempfile::tempdir().expect("temp dir");
     let log_path = directory.path().join("scan-events.jsonl");
     let service = TestService::start_at("127.0.0.1:0").expect("start test service");
-    let (mut pipeline, error) = ScanPipeline::new(log_path, &service.hook_url(), true);
+    let (mut pipeline, error) = ScanPipeline::new(log_path, &service.hook_url(), true, true);
     assert!(error.is_none());
     let cam = camera();
     let known = cameras(&[&cam]);
     let error = pipeline
-        .configure_webhook("ftp://invalid.test/hook", false, &known, stamp())
+        .configure_webhook("ftp://invalid.test/hook", true, false, &known, stamp())
         .expect_err("invalid URL must fail");
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     assert_eq!(pipeline.webhook_url(), service.hook_url());
@@ -378,7 +384,7 @@ fn remove_camera_clears_targets_and_replay_flags() {
     let directory = tempfile::tempdir().expect("temp dir");
     let log_path = directory.path().join("scan-events.jsonl");
     let service = TestService::start_at("127.0.0.1:0").expect("start test service");
-    let (mut pipeline, error) = ScanPipeline::new(log_path.clone(), "", false);
+    let (mut pipeline, error) = ScanPipeline::new(log_path.clone(), "", false, false);
     assert!(error.is_none());
     let cam = camera();
     let known = cameras(&[&cam]);
@@ -394,7 +400,7 @@ fn remove_camera_clears_targets_and_replay_flags() {
     assert_eq!(outcome.log.expect("log").expect("write"), 1);
 
     pipeline
-        .configure_webhook(&service.hook_url(), false, &known, stamp())
+        .configure_webhook(&service.hook_url(), true, false, &known, stamp())
         .expect("configure webhook for replay test");
     assert!(pipeline.webhook_replay.contains(&cam));
     pipeline.remove_camera(&cam);
@@ -423,7 +429,7 @@ fn replay_events_use_recorded_operation_timestamp() {
     let directory = tempfile::tempdir().expect("temp dir");
     let log_path = directory.path().join("scan-events.jsonl");
     let service = TestService::start_at("127.0.0.1:0").expect("start test service");
-    let (mut pipeline, error) = ScanPipeline::new(log_path, &service.hook_url(), false);
+    let (mut pipeline, error) = ScanPipeline::new(log_path, &service.hook_url(), true, false);
     assert!(error.is_none());
     let cam = camera();
     let detections = sample_detections("time-check");
@@ -440,7 +446,7 @@ fn replay_events_use_recorded_operation_timestamp() {
     let second = TestService::start_at("127.0.0.1:0").expect("start second service");
     let switched_at = original_at + chrono::Duration::seconds(30);
     pipeline
-        .configure_webhook(&second.hook_url(), false, &known, switched_at)
+        .configure_webhook(&second.hook_url(), true, false, &known, switched_at)
         .expect("switch");
     pipeline.observe_snapshot(
         &cam,
@@ -462,12 +468,12 @@ fn replay_events_use_recorded_operation_timestamp() {
 fn configure_webhook_normalizes_url_and_tracks_image_changes() {
     let directory = tempfile::tempdir().expect("temp dir");
     let log_path = directory.path().join("scan-events.jsonl");
-    let (mut pipeline, error) = ScanPipeline::new(log_path, "", false);
+    let (mut pipeline, error) = ScanPipeline::new(log_path, "", false, false);
     assert!(error.is_none());
     let known = BTreeSet::new();
 
     let change = pipeline
-        .configure_webhook(" HTTP://127.0.0.1:8765/hook ", true, &known, stamp())
+        .configure_webhook(" HTTP://127.0.0.1:8765/hook ", true, true, &known, stamp())
         .expect("configure");
     assert!(change.url_changed);
     assert!(change.image_changed);
@@ -475,7 +481,7 @@ fn configure_webhook_normalizes_url_and_tracks_image_changes() {
     assert!(pipeline.include_scan_image());
 
     let change = pipeline
-        .configure_webhook("http://127.0.0.1:8765/hook", true, &known, stamp())
+        .configure_webhook("http://127.0.0.1:8765/hook", true, true, &known, stamp())
         .expect("same config");
     assert!(!change.url_changed);
     assert!(!change.image_changed);
@@ -487,7 +493,7 @@ fn pipeline_forwards_frame_only_when_include_scan_image_enabled() {
     let directory = tempfile::tempdir().expect("temp dir");
     let log_path = directory.path().join("scan-events.jsonl");
     let service = TestService::start_at("127.0.0.1:0").expect("start test service");
-    let (mut pipeline, error) = ScanPipeline::new(log_path, &service.hook_url(), false);
+    let (mut pipeline, error) = ScanPipeline::new(log_path, &service.hook_url(), true, false);
     assert!(error.is_none());
     let cam = camera();
     let known = cameras(&[&cam]);
@@ -506,7 +512,7 @@ fn pipeline_forwards_frame_only_when_include_scan_image_enabled() {
     assert!(first.get("image").is_none());
 
     let change = pipeline
-        .configure_webhook(&service.hook_url(), true, &known, stamp())
+        .configure_webhook(&service.hook_url(), true, true, &known, stamp())
         .expect("enable image");
     assert!(change.image_changed);
     let detections = sample_detections("with-image");
@@ -531,7 +537,7 @@ fn pipeline_log_write_failure_keeps_tracking_and_flushes_after_recovery() {
     let directory = tempfile::tempdir().expect("temp dir");
     let log_path = directory.path().join("scan-events.jsonl");
     fs::create_dir(&log_path).expect("conflicting dir");
-    let (mut pipeline, error) = ScanPipeline::new(log_path.clone(), "", false);
+    let (mut pipeline, error) = ScanPipeline::new(log_path.clone(), "", false, false);
     assert!(error.is_none());
     let cam = camera();
     let known = cameras(&[&cam]);
@@ -582,4 +588,119 @@ fn pipeline_log_write_failure_keeps_tracking_and_flushes_after_recovery() {
     let logs = log_events(&log_path);
     assert_eq!(logs.len(), 1);
     assert_eq!(logs[0]["payload"], "log-recovery");
+}
+
+#[test]
+fn disabled_webhook_keeps_url_without_observing_or_sending() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let log_path = directory.path().join("scan-events.jsonl");
+    let service = TestService::start_at("127.0.0.1:0").expect("start test service");
+    let (mut pipeline, error) = ScanPipeline::new(log_path, &service.hook_url(), false, false);
+    assert!(error.is_none());
+    assert!(!pipeline.webhook_enabled());
+    assert_eq!(pipeline.webhook_url(), service.hook_url());
+    assert!(!pipeline.observing());
+
+    let cam = camera();
+    let known = cameras(&[&cam]);
+    let detections = sample_detections("while-disabled");
+    let now = Instant::now();
+    pipeline.observe_snapshot(&cam, "Camera 0", &detections, None, now, stamp());
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(service_events(&service).is_empty());
+
+    let enabled_at = stamp() + chrono::Duration::seconds(5);
+    let change = pipeline
+        .configure_webhook(&service.hook_url(), true, false, &known, enabled_at)
+        .expect("enable webhook");
+    assert!(!change.url_changed);
+    assert!(change.enabled_changed);
+    assert!(change.activated);
+    assert!(pipeline.observing());
+
+    pipeline.observe_snapshot(
+        &cam,
+        "Camera 0",
+        &detections,
+        None,
+        now + Duration::from_millis(100),
+        enabled_at,
+    );
+    let events = wait_for_events(&service, 1);
+    assert_eq!(events[0]["payload"], "while-disabled");
+    assert_eq!(
+        events[0]["time"],
+        enabled_at.to_rfc3339_opts(SecondsFormat::Millis, false),
+        "enabling replay uses the enable moment"
+    );
+}
+
+#[test]
+fn disabling_webhook_stops_sending_but_keeps_url() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let log_path = directory.path().join("scan-events.jsonl");
+    let service = TestService::start_at("127.0.0.1:0").expect("start test service");
+    let (mut pipeline, error) = ScanPipeline::new(log_path, &service.hook_url(), true, false);
+    assert!(error.is_none());
+    let cam = camera();
+    let known = cameras(&[&cam]);
+    let now = Instant::now();
+    let first = sample_detections("before-off");
+    pipeline.observe_snapshot(&cam, "Camera 0", &first, None, now, stamp());
+    wait_for_events(&service, 1);
+
+    let change = pipeline
+        .configure_webhook(&service.hook_url(), false, false, &known, stamp())
+        .expect("disable webhook");
+    assert!(!change.url_changed);
+    assert!(change.enabled_changed);
+    assert!(!pipeline.webhook_enabled());
+    assert_eq!(pipeline.webhook_url(), service.hook_url());
+    assert!(!pipeline.observing());
+    assert!(pipeline.webhook_replay.is_empty());
+
+    let second = sample_detections("after-off");
+    pipeline.observe_snapshot(
+        &cam,
+        "Camera 0",
+        &second,
+        None,
+        now + Duration::from_millis(200),
+        stamp(),
+    );
+    wait_webhook_idle(&pipeline);
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(service_events(&service).len(), 1);
+}
+
+#[test]
+fn enabled_webhook_rejects_empty_url_on_start_and_configure() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let log_path = directory.path().join("scan-events.jsonl");
+    let (mut pipeline, error) = ScanPipeline::new(log_path, "", true, false);
+    assert!(error.is_some());
+    assert!(!pipeline.webhook_enabled());
+    assert!(!pipeline.observing());
+
+    let error = pipeline
+        .configure_webhook("", true, false, &BTreeSet::new(), stamp())
+        .expect_err("enabled webhook without URL must be rejected");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(!pipeline.webhook_enabled());
+}
+
+#[test]
+fn enabled_invalid_url_start_clears_enabled_state() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let (pipeline, error) = ScanPipeline::new(
+        directory.path().join("scan-events.jsonl"),
+        "ftp://invalid.test/hook",
+        true,
+        false,
+    );
+    assert!(error.is_some());
+    assert!(!pipeline.webhook_enabled());
+    assert!(!pipeline.webhook_configured());
+    assert!(!pipeline.webhook_running());
+    assert!(!pipeline.observing());
 }

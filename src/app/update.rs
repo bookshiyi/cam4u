@@ -110,7 +110,7 @@ impl Cam4uApp {
         self.listen_for_update_events(rx, cx);
     }
 
-    /// 更新渠道保存成功后提交运行态；由应用设置对话框调用。
+    /// 更新渠道保存成功后提交运行态；由应用设置窗口调用。
     pub(crate) fn apply_update_channel(&mut self, channel: UpdateChannel) {
         self.update.channel = channel;
         self.update.info = None;

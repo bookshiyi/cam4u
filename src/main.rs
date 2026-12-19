@@ -1,9 +1,12 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
 use cam4u::app::Cam4uApp;
 use cam4u::capture;
 use cam4u::platform;
 
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, AppContext, Bounds, TaskExt, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{App, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -31,9 +34,12 @@ fn main() {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
 
-            // 最后一个窗口关闭时退出进程，避免相机线程继续运行。
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
+            // 主窗口关闭时退出进程，避免仅剩设置窗口时相机线程继续运行；
+            // 其余窗口全部关闭时也退出。
+            let main_window_id = Rc::new(Cell::new(None));
+            let closed_window_id = Rc::clone(&main_window_id);
+            cx.on_window_closed(move |cx, window_id| {
+                if closed_window_id.get() == Some(window_id) || cx.windows().is_empty() {
                     cx.quit();
                 }
             })
@@ -47,11 +53,18 @@ fn main() {
                 ..Default::default()
             };
 
-            gpui_kit::open_window(options, cx, |window, cx| {
+            let built_window_id = Rc::clone(&main_window_id);
+            let opened = gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("cam4u");
+                built_window_id.set(Some(window.window_handle().window_id()));
                 cx.new(Cam4uApp::new)
+            });
+            cx.spawn(async move |_cx| {
+                if let Err(error) = opened.await {
+                    log::error!("could not open main window: {error}");
+                }
             })
-            .detach_and_log_err(cx);
+            .detach();
 
             cx.activate(true);
         });

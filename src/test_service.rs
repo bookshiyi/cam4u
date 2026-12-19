@@ -1,7 +1,7 @@
 //! 本机扫码 Webhook 测试服务：接收 POST /hook、解析事件并保存最近记录，
 //! 同时提供 GET / 调试页面、GET /events JSON 和按需图片接口。
 //!
-//! App 设置对话框的「打开测试服务」按钮和 `examples/webhook-receiver.rs` 共用这里。
+//! App 设置窗口的「测试」按钮和 `examples/webhook-receiver.rs` 共用这里。
 //! 仅绑定回环地址，不支持通配 CORS；调试页与接口同源。
 
 use std::collections::VecDeque;
