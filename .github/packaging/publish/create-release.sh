@@ -92,8 +92,10 @@ case "$code" in
         # 而 gh release create 带资产时是"先建 draft、传完再发布"，中途失败
         # 就会留下 draft；此时直接 create 会以 already_exists 失败，
         # 该 tag 就永远发不出去了。所以先确认列表里有没有 draft。
-        draft="$(gh api "repos/$repo/releases?per_page=100" \
-            --jq "[.[] | select(.tag_name == \"$tag\")] | first | .draft // empty")" \
+        # 用 release 列表而不是 `releases?per_page=100`：前者支持大 limit，
+        # 不会在仓库有超过 100 个 Release 后漏掉旧 draft。
+        draft="$(gh release list --limit 1000 --json tagName,isDraft \
+            --jq "[.[] | select(.tagName == \"$tag\")] | first | .isDraft // empty")" \
             || die "cannot list releases while looking for a draft of $tag"
 
         if [ "$draft" = "true" ]; then

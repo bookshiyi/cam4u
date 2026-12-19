@@ -174,6 +174,9 @@ app_settings:
   cancel: "取消"
   save: "保存"
   invalid_url: "请输入 http:// 或 https:// 地址，或留空关闭。"
+  update_channel_label: "更新渠道"
+  update_channel_hint: "稳定版跟随正式发布，每日构建跟随 main 的每日构建。保存时切换渠道会按目标渠道检查更新，并提示安装对应版本。"
+  update_channel_busy: "更新正在进行中，请等待完成后再切换更新渠道。"
   save_failed: "保存设置失败：%{error}"
 
 util:

@@ -65,11 +65,13 @@ def mapped(table: dict[str, str], arch: str, kind: str) -> str:
         sys.exit(f"no {kind} architecture name for '{arch}'")
 
 
-def expected(version: str) -> list[str]:
+def expected(version: str, *, archives_only: bool = False) -> list[str]:
     names: list[str] = []
     for entry in load_targets():
         suffix = ".zip" if entry["platform"] == "windows" else ".tar.gz"
         names.append(f"cam4u-{entry['target']}{suffix}")
+        if archives_only:
+            continue
 
         installers = entry.get("installers", [])
         arch = entry["arch"]
@@ -82,8 +84,8 @@ def expected(version: str) -> list[str]:
     return names
 
 
-def check(version: str, dist: Path) -> None:
-    want = sorted(expected(version))
+def check(version: str, dist: Path, *, archives_only: bool = False) -> None:
+    want = sorted(expected(version, archives_only=archives_only))
     # latest.json 是 publish 环节自己生成的，不属于期望集合。
     actual = sorted(
         path.name
@@ -117,18 +119,21 @@ def check(version: str, dist: Path) -> None:
 
 
 def main() -> None:
-    if len(sys.argv) < 3:
+    args = sys.argv[1:]
+    archives_only = "--archives-only" in args
+    args = [arg for arg in args if arg != "--archives-only"]
+    if len(args) < 2:
         sys.exit(
-            "usage: expected-assets.py list <version>\n"
-            "       expected-assets.py check <version> <dist-dir>"
+            "usage: expected-assets.py [--archives-only] list <version>\n"
+            "       expected-assets.py [--archives-only] check <version> <dist-dir>"
         )
 
-    command, version = sys.argv[1], sys.argv[2]
-    if command == "list" and len(sys.argv) == 3:
-        for name in expected(version):
+    command, version = args[0], args[1]
+    if command == "list" and len(args) == 2:
+        for name in expected(version, archives_only=archives_only):
             print(name)
-    elif command == "check" and len(sys.argv) == 4:
-        check(version, Path(sys.argv[3]))
+    elif command == "check" and len(args) == 3:
+        check(version, Path(args[2]), archives_only=archives_only)
     else:
         sys.exit(f"unknown command: {' '.join(sys.argv[1:])}")
 

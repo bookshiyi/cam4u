@@ -80,15 +80,14 @@ thiserror = "2"
 tracking-allocator = { version = "0.4", default-features = false }
 yuvutils-rs = "0.8"
 zune-jpeg = "0.5.15"
+# 设置文件原子写入（同目录临时文件 + persist）与测试临时目录。
+tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 # 仅用于枚举阶段过滤 UVC metadata 节点，采集本身走 nokhwa。
 v4l = "0.14"
 
-[dev-dependencies]
-# 扫码日志测试用临时目录；只影响测试构建。
-tempfile = "3"
 
 [features]
 

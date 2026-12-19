@@ -8,9 +8,10 @@ CI 和发布相关的脚本、模板。运行时业务代码不依赖这里。
 | 目录 | 对应 workflow | 职责 |
 | --- | --- | --- |
 | `verify/` | `verify.yml` | 只读校验：tag、版本、静态输入、发布状态、分发凭据 |
+| `nightly/` | `nightly.yml` | 判定 main 是否有新提交、计算 Nightly 版本、回验后记录已构建的提交 |
 | `archive/` | `package.yml` | 把二进制打成交付归档（tar.gz / zip / .app） |
 | `package/` | `package.yml` | 把二进制打成安装包（deb / rpm / AppImage / MSIX） |
-| `publish/` | `publish.yml`、`publish-aur.yml`、`publish-winget.yml`、`publish-msstore.yml` | 生成更新清单、创建 Release、渲染 PKGBUILD 等对外动作 |
+| `publish/` | `publish.yml`、`publish-nightly.yml`、`publish-aur.yml`、`publish-winget.yml`、`publish-msstore.yml` | 生成更新清单、创建 Release、渲染 PKGBUILD 等对外动作 |
 | `templates/` | 上面多个环节 | 静态输入：nfpm.yaml、desktop 文件、Info.plist、PKGBUILD、winget 清单模板、MSIX 清单模板 |
 
 ## targets.json 是唯一真源
@@ -55,7 +56,7 @@ CI 和发布相关的脚本、模板。运行时业务代码不依赖这里。
 | `verify-yaml.py` | 检测重复 key（`safe_load` 是 last-wins，而 Actions 会拒绝加载） |
 | `verify-pwsh.py` | 用 PowerShell 自己的 parser 检查 workflow 内联的 `shell: pwsh`（含 `defaults` 继承）和工作区里的 `.ps1` |
 | `resolve-publishers.sh` | 用 `vars.PUBLISH_AUR` / `PUBLISH_WINGET` / `PUBLISH_MSSTORE` 决定分发渠道是否启用（AUR/WinGet 未设置时按凭据自动判定，Store 必须显式设为 `true`） |
-| `expected-assets.py` | 从 `targets.json` 推导期望资产集合，`list` 或 `check` |
+| `expected-assets.py` | 从 `targets.json` 推导期望资产集合，`list` 或 `check`；`--archives-only` 用于只发自更新归档的 Nightly |
 | `verify-release.sh` / `verify-manifest.py` | 发布后用线上地址回验 `latest.json` 和每个资产 |
 
 `archive/`
@@ -76,11 +77,19 @@ CI 和发布相关的脚本、模板。运行时业务代码不依赖这里。
 | `gen-msix-staging.py` | 把商店标识渲染进 MSIX 清单并铺好暂存目录，Linux 上也能跑（target triple → MSIX 架构的映射只在这里） |
 | `package-msix.ps1` | MSIX 打包编排：期望架构取自 targets.json，调 winapp 生成图标/打包/bundle，断言产物 |
 
+`nightly/`
+
+| 文件 | 用途 |
+| --- | --- |
+| `resolve-nightly.sh` | gate：main HEAD 是否不同于上次成功 Nightly，并计算 `X.Y.Z-nightly.YYYYMMDD.RUN` |
+| `mark-nightly.sh` | 线上回验成功后才把 `nightly-commit` 标记写进 Release body，供下次 gate 判定 |
+
 `publish/`
 
 | 文件 | 用途 |
 | --- | --- |
 | `create-release.sh` | 幂等地创建或修补 GitHub Release（重跑走 `upload --clobber`） |
+| `publish-nightly.sh` | 创建/更新滚动 `nightly` 预发布，资产和清单以 `--clobber` 覆盖 |
 | `gen-update-manifest.py` | 从 `dist/` 的最终归档生成 `latest.json` |
 | `render-pkgbuild.sh` | 下载归档、校验布局、算 SHA-256，渲染 AUR PKGBUILD |
 

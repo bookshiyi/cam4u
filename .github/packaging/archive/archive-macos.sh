@@ -4,7 +4,8 @@
 #
 # 用法：archive-macos.sh <bindir> <outdir> <version>
 #   bindir 里应有两个 cam4u-*-apple-darwin
-#   version 形如 0.2.4（不带 v），写进 Info.plist
+#   version 形如 0.2.4（不带 v），写进 Info.plist；
+#   Nightly 允许 0.2.6-nightly.20261218.42 这样的预发布后缀。
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
@@ -13,9 +14,20 @@ cd "$root"
 bin_dir="${1:?usage: archive-macos.sh <bindir> <outdir> <version>}"
 out_dir="${2:?usage: archive-macos.sh <bindir> <outdir> <version>}"
 version="${3:?usage: archive-macos.sh <bindir> <outdir> <version>}"
-if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    echo "::error::version '$version' must look like 0.2.4 (no v prefix)" >&2
+if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+    echo "::error::version '$version' must look like 0.2.4 or 0.2.4-nightly.20261218.1 (no v prefix)" >&2
     exit 1
+fi
+# CFBundleShortVersionString 只写 base（Apple 约定 1–3 段数字）；
+# nightly 的递增构建号放进 CFBundleVersion（20261218.42），稳定版沿用 base。
+base_version="${version%%-*}"
+bundle_version="$base_version"
+if [[ "$version" == *-nightly.* ]]; then
+    bundle_version="${version#*-nightly.}"
+    if [[ ! "$bundle_version" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        echo "::error::nightly version '$version' has no numeric CFBundleVersion suffix" >&2
+        exit 1
+    fi
 fi
 mkdir -p "$out_dir"
 
@@ -39,9 +51,9 @@ for bin in "${bins[@]}"; do
     # 只负责指路。少了这个文件，安装后就是通用空白图标。
     install -m644 "$root/assets/icon.icns" "$app/Contents/Resources/cam4u.icns"
     cp "$root/.github/packaging/templates/Info.plist" "$app/Contents/Info.plist"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${version}" \
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${base_version}" \
         "$app/Contents/Info.plist"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${version}" \
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${bundle_version}" \
         "$app/Contents/Info.plist"
     cp "$root/README.md" "$root/LICENSE" "$tmp/"
 

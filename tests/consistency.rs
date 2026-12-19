@@ -737,7 +737,7 @@ fn module_dependencies_follow_the_layering() {
         ("vision", &["domain", "util", "vision"]),
         ("platform", &["domain", "platform", "util"]),
         ("ui", &["domain", "ui", "util"]),
-        ("update", &["domain", "update", "util"]),
+        ("update", &["domain", "settings", "update", "util"]),
         ("settings", &["settings", "util"]),
         ("test_service", &["domain", "test_service"]),
         ("overlay", &["domain", "overlay"]),

@@ -1,0 +1,106 @@
+name: Publish Nightly
+
+# 环节：publish-nightly。把六平台归档变成滚动 `nightly` 预发布。
+# 只处理自更新需要的 tar.gz / zip，不发安装包，也不碰 AUR / WinGet / Store。
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "Nightly 版本号，例如 0.2.6-nightly.20261218.42"
+        required: true
+        type: string
+      sha:
+        description: "本次构建对应的 main 提交"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download Linux assets
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-dist
+          path: dist
+
+      - name: Download macOS assets
+        uses: actions/download-artifact@v8
+        with:
+          name: macos-dist
+          path: dist
+
+      - name: Download Windows assets
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-dist
+          path: dist
+
+      # Nightly 只发布自更新使用的归档，安装包集合由 targets.json 的
+      # archives 部分推导，避免和 package.yml 各写一份清单。
+      - name: Verify archive set
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: >-
+          python3 .github/packaging/verify/expected-assets.py
+          --archives-only check "$VERSION" dist
+
+      - name: Generate update manifest
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          TAG: nightly
+          REPO: ${{ github.repository }}
+        run: >-
+          python3 .github/packaging/publish/gen-update-manifest.py
+          dist "$VERSION" "$TAG" "$REPO"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/*
+
+      - name: Create or replace rolling nightly release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+          SHA: ${{ inputs.sha }}
+        run: >-
+          bash .github/packaging/publish/publish-nightly.sh
+          nightly dist "$REPO" "$VERSION" "$SHA"
+
+      # 用客户端真正访问的固定地址回验清单和每个资产的 SHA-256。
+      # nightly 不是“最新正式版”，所以不验证 /releases/latest 别名。
+      - name: Verify published nightly manifest
+        shell: bash
+        env:
+          TAG: nightly
+          REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+          IS_LATEST: "false"
+        run: bash .github/packaging/verify/verify-release.sh "$TAG" "$REPO" "$VERSION"
+
+      # 只有上面的线上回验通过后才记录“这个提交已经构建成功”。
+      # gate 依赖这个标记；失败时没有标记，下一次调度会自动重试。
+      - name: Mark nightly commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ inputs.sha }}
+        run: bash .github/packaging/nightly/mark-nightly.sh nightly "$REPO" "$SHA"

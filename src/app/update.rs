@@ -11,9 +11,11 @@ use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::{AnyElement, Context, SharedString, div, prelude::*, px, rgba};
 
 use super::Cam4uApp;
+use crate::settings::UpdateChannel;
 use crate::ui::theme;
 use crate::update::{
-    AvailableUpdate, UpdateEvent, manifest_url, restart, spawn_check, spawn_install,
+    AvailableUpdate, UpdateEvent, app_version, build_channel, restart, spawn_check, spawn_install,
+    updates_enabled,
 };
 use crate::util::format_bytes;
 use rust_i18n::t;
@@ -37,16 +39,27 @@ pub(crate) enum UpdateStatus {
     InstallFailed(String),
 }
 
-#[derive(Default)]
 pub(crate) struct UpdateModel {
     pub status: UpdateStatus,
     pub info: Option<AvailableUpdate>,
     pub dialog_open: bool,
+    /// 用户选择的更新渠道；随应用设置持久化到 `settings.json`。
+    pub channel: UpdateChannel,
     manual_check: bool,
 }
 
 impl UpdateModel {
-    fn is_busy(&self) -> bool {
+    pub(crate) fn new(saved_channel: Option<UpdateChannel>) -> Self {
+        Self {
+            status: UpdateStatus::default(),
+            info: None,
+            dialog_open: false,
+            channel: saved_channel.unwrap_or_else(build_channel),
+            manual_check: false,
+        }
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
         matches!(
             self.status,
             UpdateStatus::Checking | UpdateStatus::Downloading { .. } | UpdateStatus::Installed
@@ -74,7 +87,7 @@ impl Cam4uApp {
         }
 
         // 默认不让 debug 构建覆盖自己；需要联调时设置 CAM4U_UPDATE_DEV=1。
-        if cfg!(debug_assertions) && !crate::util::env_flag("CAM4U_UPDATE_DEV") {
+        if !updates_enabled() {
             if manual {
                 let message = t!("update.dev_skip").to_string();
                 log::warn!("update check skipped: {message}");
@@ -93,8 +106,14 @@ impl Cam4uApp {
         cx.notify();
 
         let (tx, rx) = async_channel::bounded(64);
-        spawn_check(tx, manifest_url(), !manual);
+        spawn_check(tx, self.update.channel, manual);
         self.listen_for_update_events(rx, cx);
+    }
+
+    /// 更新渠道保存成功后提交运行态；由应用设置对话框调用。
+    pub(crate) fn apply_update_channel(&mut self, channel: UpdateChannel) {
+        self.update.channel = channel;
+        self.update.info = None;
     }
 
     fn listen_for_update_events(&self, rx: Receiver<UpdateEvent>, cx: &mut Context<Self>) {
@@ -197,9 +216,12 @@ impl Cam4uApp {
     }
 
     pub(crate) fn install_update(&mut self, cx: &mut Context<Self>) {
-        if self.update.is_busy() || self.update.info.is_none() {
+        if self.update.is_busy() {
             return;
         }
+        let Some(version) = self.update.info.as_ref().map(|info| info.version.clone()) else {
+            return;
+        };
 
         // 更新会重启应用，先让用户停止录像，避免丢帧或文件损坏。
         if self.recording_count() > 0 {
@@ -217,8 +239,10 @@ impl Cam4uApp {
         self.update.dialog_open = true;
         cx.notify();
 
+        // 精确安装用户看到的版本：跨渠道降级也走同一条路径，
+        // 不再把 current_version 降到 0.0.0 让所有版本都显得“更新”。
         let (tx, rx) = async_channel::bounded(64);
-        spawn_install(tx, manifest_url());
+        spawn_install(tx, self.update.channel, version);
         self.listen_for_update_events(rx, cx);
     }
 }
@@ -232,14 +256,32 @@ pub(crate) fn sidebar_update_controls(
         UpdateStatus::Checking => t!("update.checking").to_string(),
         UpdateStatus::Downloading { .. } => t!("update.updating").to_string(),
         UpdateStatus::Installed => t!("update.restarting").to_string(),
-        _ => format!("v{}", env!("CARGO_PKG_VERSION")),
+        _ => format!("v{}", app_version()),
+    };
+
+    let has_known_update = model.has_known_update();
+    let version_tooltip = if has_known_update {
+        t!("update.view_update_button").to_string()
+    } else if model.channel != build_channel() {
+        t!(
+            "update.check_button_channel_pending",
+            installed = build_channel().label(),
+            channel = model.channel.label()
+        )
+        .to_string()
+    } else {
+        t!(
+            "update.check_button_channel",
+            channel = model.channel.label()
+        )
+        .to_string()
     };
 
     let version_button = Button::new("check-updates")
         .text()
         .xsmall()
         .label(version_label)
-        .tooltip(t!("update.check_button"))
+        .tooltip(version_tooltip)
         .disabled(model.is_busy())
         .on_click(cx.listener(|app, _, _, cx| {
             if app.update.has_known_update() {
@@ -252,12 +294,16 @@ pub(crate) fn sidebar_update_controls(
     let update_button = model
         .info
         .as_ref()
-        .filter(|_| model.has_known_update())
+        .filter(|_| has_known_update)
         .map(|info| {
             Button::new("update-available")
                 .xsmall()
                 .primary()
-                .label(t!("update.update_button"))
+                .label(if model.channel != build_channel() {
+                    t!("update.switch_button")
+                } else {
+                    t!("update.update_button")
+                })
                 .tooltip(t!("update.update_to", version = info.version))
                 .on_click(cx.listener(|app, _, _, cx| app.open_update_dialog(cx)))
                 .into_any_element()
@@ -278,6 +324,8 @@ pub(crate) fn update_dialog(model: &UpdateModel, cx: &mut Context<Cam4uApp>) -> 
     let version = info.map(|info| info.version.as_str()).unwrap_or_default();
     let date = info.and_then(|info| info.date.as_deref());
     let notes_url = info.and_then(|info| info.notes_url.clone());
+    // 跨渠道安装时版本可能降低或不变，文案和行为都要按“切换”处理。
+    let switching = model.channel != build_channel();
 
     let mut body = div().flex().flex_col().gap_2().min_w_0();
     let mut footer = div().flex().items_center().justify_end().gap_2();
@@ -301,20 +349,39 @@ pub(crate) fn update_dialog(model: &UpdateModel, cx: &mut Context<Cam4uApp>) -> 
         }
         UpdateStatus::Available => {
             body = body
-                .child(body_text(&t!(
-                    "update.available",
-                    current = env!("CARGO_PKG_VERSION"),
-                    latest = version
-                )))
+                .child(body_text(&if switching {
+                    t!(
+                        "update.channel_switch",
+                        current = app_version(),
+                        latest = version,
+                        channel = model.channel.label()
+                    )
+                    .to_string()
+                } else {
+                    t!(
+                        "update.available",
+                        current = app_version(),
+                        latest = version
+                    )
+                    .to_string()
+                }))
                 .when_some(date, |element, date| {
                     element.child(muted_text(&t!("update.published_at", date = date)))
                 })
-                .child(muted_text(&t!("update.release_hint")));
+                .child(muted_text(&if switching {
+                    t!("update.channel_switch_hint").to_string()
+                } else {
+                    t!("update.release_hint").to_string()
+                }));
             footer = footer.child(close_button(cx)).child(
                 Button::new("update-install")
                     .xsmall()
                     .primary()
-                    .label(t!("update.download_and_update"))
+                    .label(if switching {
+                        t!("update.switch_and_update").to_string()
+                    } else {
+                        t!("update.download_and_update").to_string()
+                    })
                     .on_click(cx.listener(|app, _, _, cx| app.install_update(cx))),
             );
         }
@@ -357,7 +424,14 @@ pub(crate) fn update_dialog(model: &UpdateModel, cx: &mut Context<Cam4uApp>) -> 
             body = body
                 .child(body_text(&t!("update.check_failed")))
                 .child(muted_text(error))
+                .child(muted_text(&t!(
+                    "update.current_channel",
+                    channel = model.channel.label()
+                )))
                 .child(muted_text(&t!("update.check_failed_hint")));
+            if notes_url.is_none() {
+                footer = footer.child(release_page_button(model.channel, cx));
+            }
             footer = footer.child(close_button(cx)).child(
                 Button::new("update-recheck")
                     .xsmall()
@@ -371,6 +445,9 @@ pub(crate) fn update_dialog(model: &UpdateModel, cx: &mut Context<Cam4uApp>) -> 
                 .child(body_text(&t!("update.failed")))
                 .child(muted_text(error))
                 .child(muted_text(&t!("update.failed_hint")));
+            if notes_url.is_none() {
+                footer = footer.child(release_page_button(model.channel, cx));
+            }
             footer = footer.child(close_button(cx)).child(
                 Button::new("update-retry")
                     .xsmall()
@@ -380,10 +457,7 @@ pub(crate) fn update_dialog(model: &UpdateModel, cx: &mut Context<Cam4uApp>) -> 
             );
         }
         UpdateStatus::UpToDate | UpdateStatus::Idle => {
-            body = body.child(body_text(&t!(
-                "update.up_to_date",
-                version = env!("CARGO_PKG_VERSION")
-            )));
+            body = body.child(body_text(&t!("update.up_to_date", version = app_version())));
             footer = footer.child(close_button(cx));
         }
     }
@@ -404,14 +478,25 @@ pub(crate) fn update_dialog(model: &UpdateModel, cx: &mut Context<Cam4uApp>) -> 
                 .flex()
                 .flex_col()
                 .min_w_0()
-                .gap_1()
+                .gap_2()
                 .child(
                     div()
                         .text_lg()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .child(t!("update.title").to_string()),
                 )
-                .child(muted_text(&format!("cam4u {}", env!("CARGO_PKG_VERSION")))),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(muted_text(&format!("cam4u {}", app_version())))
+                        .child(muted_text(&t!(
+                            "update.current_channel",
+                            channel = model.channel.label()
+                        ))),
+                ),
         )
         .child(body)
         .child(footer);
@@ -427,6 +512,15 @@ pub(crate) fn update_dialog(model: &UpdateModel, cx: &mut Context<Cam4uApp>) -> 
         .items_center()
         .justify_center()
         .child(card)
+        .into_any_element()
+}
+
+fn release_page_button(channel: UpdateChannel, cx: &mut Context<Cam4uApp>) -> AnyElement {
+    let url = channel.release_page_url();
+    Button::new("update-release-page")
+        .xsmall()
+        .label(t!("update.open_release_page"))
+        .on_click(cx.listener(move |_app, _, _, cx| cx.open_url(url)))
         .into_any_element()
 }
 

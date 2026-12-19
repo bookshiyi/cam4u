@@ -319,6 +319,14 @@ begin
 # 11. targets.json 结构合法，且能推导出资产名。
 python3 "$root/.github/packaging/verify/expected-assets.py" list 0.0.0 >/dev/null \
     || err "targets.json cannot be turned into an asset list"
+# Nightly 的 --archives-only 必须正好是全量资产里的归档子集。
+full_archives="$(python3 "$root/.github/packaging/verify/expected-assets.py" \
+    list 0.0.0 | grep -E '\.(tar\.gz|zip)$' | sort)"
+only_archives="$(python3 "$root/.github/packaging/verify/expected-assets.py" \
+    --archives-only list 0.0.0 | sort)"
+if [ "$full_archives" != "$only_archives" ]; then
+    err "expected-assets.py --archives-only diverges from the archive subset of list"
+fi
 note "targets.json is usable"
 
 begin
@@ -357,6 +365,7 @@ for static in \
     .github/packaging/templates/Info.plist \
     .github/packaging/templates/nfpm.yaml \
     .github/packaging/templates/msix/Package.appxmanifest \
+    .github/packaging/nightly/marker.sh \
     assets/icon.svg assets/icon.png assets/icon.icns \
     LICENSE README.md; do
     [ -f "$root/$static" ] || err "missing static input: $static"
