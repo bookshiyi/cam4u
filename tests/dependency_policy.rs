@@ -9,8 +9,11 @@
 //! 迁移到 1.0 之前（0.13 + gpui-pre）这些测试会失败；升级后通过。
 //! 解析函数另外用 fixture 覆盖“旧版本被拒绝”的红灯路径和“1.0 被接受”的绿灯路径。
 //!
-//! 边界：校验本包的 Cargo.toml、已解析的 Cargo.lock、`src/**` 的依赖收敛
-//! （`self_update` 只能在 `src/update.rs`）以及 `vendor/` 补丁版本。
+//! 边界：校验本包的 Cargo.toml、已解析的 Cargo.lock、`src/**`/`examples/**`/`tests/**`
+//! 的依赖收敛（`self_update` 只能在 `src/update.rs`，`ureq` 只能在 `src/webhook.rs`，
+//! `axum`/`tokio` 只能在 `src/test_service.rs`，`resvg` 只能在 `src/overlay.rs`，
+//! `url` 只能在 `src/settings.rs`，`base64` 只能在 webhook/test_service，
+//! `serde` 只能在 `src/domain/scan.rs`）以及 `vendor/` 补丁版本。
 //! 其它 crate（含 `[dev-dependencies]`）通过 feature 合并重新启用 `gpui-pre`
 //! 时，官方 gpui 已经是 lock 里的可选依赖，lock 不会变化，这里也发现不了；
 //! 需要时用 `cargo tree -i gpui` 做人工核对。
@@ -548,6 +551,335 @@ fn rust_files(directory: &std::path::Path) -> Vec<PathBuf> {
     }
     files.sort();
     files
+}
+
+fn identifier_occurs(source: &str, name: &str) -> bool {
+    let bytes = source.as_bytes();
+    let needle = name.as_bytes();
+    if needle.is_empty() || needle.len() > bytes.len() {
+        return false;
+    }
+    let token_char = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let mut start = 0;
+    while let Some(offset) = source[start..].find(name) {
+        let index = start + offset;
+        let before_ok = index == 0 || !token_char(bytes[index - 1]);
+        let after = index + needle.len();
+        let after_ok = after == bytes.len() || !token_char(bytes[after]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = index + needle.len();
+    }
+    false
+}
+
+fn skip_char_literal(bytes: &[u8], index: usize) -> Option<usize> {
+    let mut cursor = index + 1;
+    if cursor >= bytes.len() {
+        return None;
+    }
+    if bytes[cursor] == b'\\' {
+        cursor += 1;
+        while cursor < bytes.len() && cursor < index + 16 {
+            if bytes[cursor] == b'\'' {
+                return Some(cursor + 1);
+            }
+            cursor += 1;
+        }
+        return None;
+    }
+    if bytes.get(cursor + 1) == Some(&b'\'') {
+        return Some(cursor + 2);
+    }
+    None
+}
+
+fn skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut cursor = start;
+    if bytes.get(cursor) == Some(&b'b') {
+        cursor += 1;
+    }
+    if bytes.get(cursor) != Some(&b'r') {
+        return None;
+    }
+    cursor += 1;
+    let mut hashes = 0;
+    while bytes.get(cursor) == Some(&b'#') {
+        hashes += 1;
+        cursor += 1;
+    }
+    if bytes.get(cursor) != Some(&b'"') {
+        return None;
+    }
+    cursor += 1;
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'"' {
+            let mut after = cursor + 1;
+            let mut count = 0;
+            while count < hashes && bytes.get(after) == Some(&b'#') {
+                count += 1;
+                after += 1;
+            }
+            if count == hashes {
+                return Some(after);
+            }
+        }
+        cursor += 1;
+    }
+    Some(bytes.len())
+}
+
+/// Strip comments and string/char literals so dependency references in prose,
+/// raw strings or character literals cannot produce false positives/negatives.
+fn strip_comments_and_strings(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut output = String::with_capacity(source.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            index += 2;
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            index += 2;
+            let mut depth = 1usize;
+            while index < bytes.len() && depth > 0 {
+                if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
+                    depth += 1;
+                    index += 2;
+                } else if bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/') {
+                    depth -= 1;
+                    index += 2;
+                } else {
+                    if bytes[index] == b'\n' {
+                        output.push('\n');
+                    }
+                    index += 1;
+                }
+            }
+            continue;
+        }
+        if let Some(next) = skip_raw_string(bytes, index) {
+            output.push_str("\"\"");
+            index = next;
+            continue;
+        }
+        if bytes[index] == b'\''
+            && let Some(next) = skip_char_literal(bytes, index)
+        {
+            output.push_str("''");
+            index = next;
+            continue;
+        }
+        if bytes[index] == b'b'
+            && bytes.get(index + 1) == Some(&b'\'')
+            && let Some(next) = skip_char_literal(bytes, index + 1)
+        {
+            output.push_str("''");
+            index = next;
+            continue;
+        }
+        let quote_index = if bytes[index] == b'"' {
+            Some(index)
+        } else if bytes[index] == b'b' && bytes.get(index + 1) == Some(&b'"') {
+            Some(index + 1)
+        } else {
+            None
+        };
+        if let Some(quote) = quote_index {
+            let mut cursor = quote + 1;
+            while cursor < bytes.len() {
+                if bytes[cursor] == b'\\' {
+                    cursor += 2;
+                    continue;
+                }
+                let byte = bytes[cursor];
+                cursor += 1;
+                if byte == b'"' {
+                    break;
+                }
+            }
+            output.push_str("\"\"");
+            index = cursor;
+            continue;
+        }
+        let character = source[index..]
+            .chars()
+            .next()
+            .expect("valid utf-8 boundary");
+        output.push(character);
+        index += character.len_utf8();
+    }
+    output
+}
+
+/// Whether `source` mentions the crate `name` via a path or any `use`/`extern crate`
+/// form (including aliases and grouped/multiline imports).
+fn mentions_crate(source: &str, name: &str) -> bool {
+    let cleaned = strip_comments_and_strings(source);
+    if cleaned.contains(&format!("{name}::")) {
+        return true;
+    }
+    let mut in_import = false;
+    for line in cleaned.lines() {
+        let trimmed = line.trim();
+        if !in_import {
+            let starts_import = trimmed.starts_with("use ")
+                || trimmed.starts_with("pub use ")
+                || trimmed.starts_with("pub(crate) use ")
+                || trimmed.starts_with("pub(super) use ")
+                || trimmed.starts_with("extern crate ");
+            if !starts_import {
+                continue;
+            }
+            in_import = !trimmed.contains(';');
+        }
+        if identifier_occurs(trimmed, name) {
+            return true;
+        }
+        if trimmed.contains(';') {
+            in_import = false;
+        }
+    }
+    false
+}
+
+fn assert_crate_confined_to(name: &str, owners: &[&str]) {
+    let root = repo_root();
+    for owner_relative in owners {
+        let owner = root.join(owner_relative);
+        assert!(
+            mentions_crate(
+                &fs::read_to_string(&owner)
+                    .unwrap_or_else(|error| panic!("read {}: {error}", owner.display())),
+                name
+            ),
+            "{owner_relative} should own the {name} dependency"
+        );
+    }
+
+    let mut files = Vec::new();
+    for directory in ["src", "examples", "tests"] {
+        let path = root.join(directory);
+        if path.is_dir() {
+            files.extend(rust_files(&path));
+        }
+    }
+    let mut offenders = Vec::new();
+    for file in files {
+        if owners.iter().any(|owner| root.join(owner) == file) {
+            continue;
+        }
+        let source = fs::read_to_string(&file)
+            .unwrap_or_else(|error| panic!("read {}: {error}", file.display()));
+        if mentions_crate(&source, name) {
+            offenders.push(file.display().to_string());
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "{name} must stay behind {owners:?}; leaked into: {offenders:#?}"
+    );
+}
+
+#[test]
+fn dependency_scanner_handles_literals_comments_and_multiline_imports() {
+    let harmless = r##"
+        let raw = r#"url::Url and axum::Router"#;
+        let byte_raw = br#"webhook::send"#;
+        let ch = '"';
+        let byte_ch = b'"';
+        /* outer /* nested axum:: */ still comment url:: */
+        // ureq::Agent in line comment
+        let text = "resvg::render";
+    "##;
+    assert!(!mentions_crate(harmless, "url"));
+    assert!(!mentions_crate(harmless, "axum"));
+    assert!(!mentions_crate(harmless, "webhook"));
+    assert!(!mentions_crate(harmless, "resvg"));
+    assert!(!mentions_crate(harmless, "ureq"));
+
+    let grouped = "use foo::{\n    Bar,\n    url::Url,\n};\n";
+    assert!(mentions_crate(grouped, "url"));
+    let alias = "use tokio as runtime;\n";
+    assert!(mentions_crate(alias, "tokio"));
+    let serde_json_only = "fn f() { let _ = serde_json::json!({}); }\n";
+    assert!(!mentions_crate(serde_json_only, "serde"));
+    let serde_path = "fn f<T: serde::Serialize>() {}\n";
+    assert!(mentions_crate(serde_path, "serde"));
+}
+
+#[test]
+fn runtime_dependencies_stay_in_their_owned_modules() {
+    assert_crate_confined_to("ureq", &["src/webhook.rs"]);
+    assert_crate_confined_to("axum", &["src/test_service.rs"]);
+    assert_crate_confined_to("tokio", &["src/test_service.rs"]);
+    assert_crate_confined_to("resvg", &["src/overlay.rs"]);
+    assert_crate_confined_to("url", &["src/settings.rs"]);
+    assert_crate_confined_to("base64", &["src/webhook.rs", "src/test_service.rs"]);
+    assert_crate_confined_to("serde", &["src/domain/scan.rs"]);
+}
+
+#[test]
+fn dependencies_keep_reviewed_features_and_versions() {
+    let manifest = read_repo_file("Cargo.toml");
+    let ureq = dependency_table(&manifest, "ureq").expect("ureq dependency table");
+    assert!(
+        ureq.contains("default-features = false") && ureq.contains("\"rustls\""),
+        "ureq must disable default features and only keep rustls"
+    );
+    for forbidden in ["\"gzip\"", "\"native-tls\"", "\"socks-proxy\""] {
+        assert!(
+            !ureq.contains(forbidden),
+            "ureq must not enable {forbidden}"
+        );
+    }
+
+    let axum = dependency_table(&manifest, "axum").expect("axum dependency table");
+    assert!(
+        axum.contains("default-features = false")
+            && axum.contains("\"http1\"")
+            && axum.contains("\"tokio\""),
+        "axum must only enable http1 + tokio"
+    );
+    for forbidden in ["\"json\"", "\"form\"", "\"ws\"", "\"multipart\""] {
+        assert!(
+            !axum.contains(forbidden),
+            "axum must not enable {forbidden}"
+        );
+    }
+
+    let tokio = dependency_table(&manifest, "tokio").expect("tokio dependency table");
+    assert!(
+        tokio.contains("default-features = false"),
+        "tokio must disable default features"
+    );
+    for forbidden in ["\"full\"", "\"rt-multi-thread\"", "\"process\""] {
+        assert!(
+            !tokio.contains(forbidden),
+            "tokio must not enable {forbidden}"
+        );
+    }
+
+    let resvg = dependency_table(&manifest, "resvg").expect("resvg dependency table");
+    assert!(
+        resvg.contains("default-features = false")
+            && resvg.contains("\"text\"")
+            && resvg.contains("\"system-fonts\""),
+        "resvg must only enable text + system-fonts"
+    );
+
+    let url = dependency_table(&manifest, "url").expect("url dependency table");
+    assert!(url.contains("version = \"2\""), "url should stay on 2.x");
+    let base64 = dependency_table(&manifest, "base64").expect("base64 dependency table");
+    assert!(
+        base64.contains("version = \"0.23\""),
+        "base64 should stay on the reviewed 0.23 line"
+    );
 }
 
 #[test]

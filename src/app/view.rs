@@ -394,13 +394,27 @@ impl Render for Cam4uApp {
             .when_some(selector, |element, selector| element.child(selector))
             .child(scan_formats_selector(self.scan_formats, cx))
             .child(scan_log_toggle(
-                self.scan_logging,
+                self.scan.logging(),
                 self.scan_formats,
-                self.scan_log.path(),
+                self.scan.log_path(),
                 cx,
             ));
 
         let actions_group = div().flex().flex_col().child(actions);
+
+        let app_settings_button = Button::new("app-settings-open")
+            .xsmall()
+            .ghost()
+            .icon(IconName::Settings)
+            .accessibility_label(t!("app_settings.open"))
+            .tooltip(t!("app_settings.open"))
+            .on_click(cx.listener(|app, _, window, cx| app.open_app_settings(window, cx)));
+        let bottom_controls = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(app_settings_button)
+            .child(update::sidebar_update_controls(&self.update, cx));
 
         let metrics_group = div()
             .flex()
@@ -411,7 +425,7 @@ impl Render for Cam4uApp {
                 self.summary(),
                 &self.summary_history,
             ))
-            .child(update::sidebar_update_controls(&self.update, cx));
+            .child(bottom_controls);
 
         let sidebar = div()
             .w(sidebar_width)

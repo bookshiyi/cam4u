@@ -1,0 +1,262 @@
+use super::*;
+use std::fs;
+
+#[test]
+fn missing_file_loads_defaults() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("settings.json");
+    assert_eq!(load_settings(&path), AppSettings::default());
+}
+
+#[test]
+fn saved_settings_round_trip() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("nested").join("settings.json");
+    let settings = AppSettings {
+        webhook_url: "https://example.com/hooks/cam4u".to_string(),
+        include_scan_image: true,
+    };
+    save_settings(&path, &settings).expect("save settings");
+    assert_eq!(load_settings(&path), settings);
+    let value: Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("json");
+    assert_eq!(value["v"], json!(1));
+    assert_eq!(
+        value["webhook_url"],
+        json!("https://example.com/hooks/cam4u")
+    );
+    assert_eq!(value["include_scan_image"], json!(true));
+}
+
+#[test]
+fn missing_or_mistyped_fields_fall_back_to_defaults() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("settings.json");
+    let invalid_payloads = [
+        r#"{"v":1,"webhook_url":"http://127.0.0.1:8765/hook"}"#,
+        r#"{"v":1,"include_scan_image":true}"#,
+        r#"{"webhook_url":"http://127.0.0.1:8765/hook","include_scan_image":true}"#,
+        r#"{"v":1,"webhook_url":123,"include_scan_image":true}"#,
+        r#"{"v":1,"webhook_url":"http://127.0.0.1:8765/hook","include_scan_image":"true"}"#,
+        r#"[]"#,
+        r#"null"#,
+    ];
+    for payload in invalid_payloads {
+        fs::write(&path, payload).expect("write");
+        assert_eq!(
+            load_settings(&path),
+            AppSettings::default(),
+            "payload must fall back to defaults: {payload}"
+        );
+    }
+}
+
+#[test]
+fn invalid_url_field_falls_back_to_defaults() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("settings.json");
+    fs::write(
+        &path,
+        r#"{"v":1,"webhook_url":"http://example.com:bad","include_scan_image":true}"#,
+    )
+    .expect("write");
+    assert_eq!(load_settings(&path), AppSettings::default());
+}
+
+#[test]
+fn unsupported_settings_version_falls_back_to_defaults() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("settings.json");
+    fs::write(
+        &path,
+        r#"{"v":2,"webhook_url":"http://127.0.0.1:8765/hook","include_scan_image":true}"#,
+    )
+    .expect("write");
+    assert_eq!(load_settings(&path), AppSettings::default());
+}
+
+#[test]
+fn corrupt_file_falls_back_to_defaults() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("settings.json");
+    fs::write(&path, "{not json").expect("write");
+    assert_eq!(load_settings(&path), AppSettings::default());
+}
+
+#[test]
+fn read_error_path_falls_back_to_defaults() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("settings-as-directory");
+    fs::create_dir(&path).expect("create directory");
+    assert_eq!(load_settings(&path), AppSettings::default());
+}
+
+#[test]
+fn saved_file_is_private_on_unix() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("settings.json");
+    save_settings(
+        &path,
+        &AppSettings {
+            webhook_url: "http://127.0.0.1:8765/hook".to_string(),
+            include_scan_image: false,
+        },
+    )
+    .expect("save settings");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}
+
+#[test]
+fn save_app_settings_updates_only_after_success() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("settings.json");
+    let mut current = AppSettings::default();
+
+    let saved = save_app_settings(&path, &mut current, " HTTP://127.0.0.1:8765/hook ", false)
+        .expect("save");
+    assert_eq!(saved.webhook_url, "http://127.0.0.1:8765/hook");
+    assert!(!saved.include_scan_image);
+    assert_eq!(current, saved);
+
+    let saved = save_app_settings(&path, &mut current, "http://127.0.0.1:8765/hook", true)
+        .expect("toggle image");
+    assert!(saved.include_scan_image);
+    assert_eq!(current, saved);
+}
+
+#[test]
+fn save_app_settings_keeps_runtime_state_on_validation_or_io_failure() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("settings.json");
+    let initial = AppSettings {
+        webhook_url: "https://example.com/hook".to_string(),
+        include_scan_image: true,
+    };
+    let mut current = initial.clone();
+
+    let error = save_app_settings(&path, &mut current, "ftp://example.com", false)
+        .expect_err("invalid scheme");
+    assert!(matches!(
+        error,
+        SaveSettingsError::InvalidUrl(WebhookUrlError::Scheme)
+    ));
+    assert_eq!(current, initial);
+    assert!(!path.exists());
+
+    // 已有合法文件时，校验失败不能破坏旧文件。
+    save_settings(&path, &initial).expect("seed settings");
+    let error = save_app_settings(&path, &mut current, "ftp://example.com", false)
+        .expect_err("invalid scheme");
+    assert!(matches!(
+        error,
+        SaveSettingsError::InvalidUrl(WebhookUrlError::Scheme)
+    ));
+    assert_eq!(load_settings(&path), initial);
+
+    // 目标路径是个目录，rename 会失败；运行态不能被修改且不能留下临时文件。
+    let blocking_parent = directory.path().join("blocking-parent");
+    fs::create_dir(&blocking_parent).expect("blocking parent");
+    let blocking = blocking_parent.join("blocking");
+    fs::create_dir(&blocking).expect("blocking directory");
+    let error = save_app_settings(&blocking, &mut current, "https://example.com/next", false)
+        .expect_err("save failure");
+    assert!(matches!(error, SaveSettingsError::Io(_)));
+    assert_eq!(current, initial);
+    assert_eq!(
+        fs::read_dir(&blocking_parent).expect("read parent").count(),
+        1,
+        "failed save must remove its temporary file"
+    );
+}
+
+#[test]
+fn webhook_url_validation_accepts_http_and_https() {
+    assert_eq!(validate_webhook_url("   "), Ok(String::new()));
+    assert_eq!(
+        validate_webhook_url(" http://127.0.0.1:8765/hook "),
+        Ok("http://127.0.0.1:8765/hook".to_string())
+    );
+    assert_eq!(
+        validate_webhook_url("https://example.com/hooks/cam4u"),
+        Ok("https://example.com/hooks/cam4u".to_string())
+    );
+    assert_eq!(
+        validate_webhook_url("HTTP://example.com/hook"),
+        Ok("http://example.com/hook".to_string())
+    );
+    assert_eq!(
+        validate_webhook_url("http://[::1]:8765/hook"),
+        Ok("http://[::1]:8765/hook".to_string())
+    );
+}
+
+#[test]
+fn webhook_url_validation_rejects_invalid_values() {
+    assert_eq!(
+        validate_webhook_url("example.com/hook"),
+        Err(WebhookUrlError::Scheme)
+    );
+    assert_eq!(
+        validate_webhook_url("ftp://example.com/hook"),
+        Err(WebhookUrlError::Scheme)
+    );
+    assert_eq!(
+        validate_webhook_url("http://"),
+        Err(WebhookUrlError::MissingHost)
+    );
+    assert_eq!(
+        validate_webhook_url("https:///hook"),
+        Err(WebhookUrlError::MissingHost)
+    );
+    assert_eq!(
+        validate_webhook_url("http://example.com/a b"),
+        Err(WebhookUrlError::Whitespace)
+    );
+    assert_eq!(
+        validate_webhook_url("http://example.com:bad/hook"),
+        Err(WebhookUrlError::Invalid)
+    );
+    assert_eq!(
+        validate_webhook_url("http://[::1/hook"),
+        Err(WebhookUrlError::Invalid)
+    );
+    assert_eq!(
+        validate_webhook_url("http://user:pass@example.com/hook"),
+        Err(WebhookUrlError::Credentials)
+    );
+    assert_eq!(
+        validate_webhook_url("http://user@example.com/hook"),
+        Err(WebhookUrlError::Credentials)
+    );
+    assert_eq!(
+        validate_webhook_url("http://example.com/ho\nok"),
+        Err(WebhookUrlError::Whitespace)
+    );
+    assert_eq!(
+        validate_webhook_url("http://example.com/ho\tok"),
+        Err(WebhookUrlError::Whitespace)
+    );
+}
+
+#[test]
+fn redaction_removes_credentials_path_and_query() {
+    assert_eq!(
+        redact_webhook_url("https://user:pass@hooks.example.com/services/SECRET?token=x#frag"),
+        "https://hooks.example.com"
+    );
+    assert_eq!(
+        redact_webhook_url("http://127.0.0.1:8765/hook"),
+        "http://127.0.0.1:8765"
+    );
+    assert_eq!(
+        redact_webhook_url("http://[::1]:8765/hook"),
+        "http://[::1]:8765"
+    );
+    assert_eq!(redact_webhook_url("not a url"), "<invalid url>");
+    assert_eq!(redact_webhook_url(""), "<empty>");
+}

@@ -82,7 +82,11 @@ macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app
   - 面向多相机 demo 做高召回：默认开启更努力的检测、旋转、反色、多尺度和去噪；检测到候选但解码失败时，会依次换用全局直方图和固定阈值二值化器重试
   - 4K 相机最多降到 2560 长边分析，保留小条码细节；EAN/UPC 附加码也会尝试读取
   - 左侧栏相机列表下方的扫码设置面板可以逐个勾选码制，并提供全部 / 一维码 / 二维码 / 关闭快捷项；选择会实时同步到所有相机的分析线程，取消全部勾选时只停止识别与绿框绘制
-  - 扫码下拉框下方的「扫码日志」开关打开后，按「相机 + 码制 + 内容」去重：同一目标持续可见时只记一条，离开至少 2 秒后再次出现才记新的一条；识别结果以 JSON Lines 追加到系统本地数据目录的 `cam4u/scan-events.jsonl`，可用 `CAM4U_SCAN_LOG` 覆盖路径
+  - 扫码结果由单一生产者按「相机 + 物理目标」跟踪去重：同一目标持续可见（包括框移动、短暂无法解码退化成黄框 ROI 或短暂丢框）时只记一条，离开至少 2 秒后再次出现才记新的一条；本机日志与 Webhook 共享同一份事件与时间戳。扫码日志以 JSON Lines 追加到系统本地数据目录的 `cam4u/scan-events.jsonl`，可用 `CAM4U_SCAN_LOG` 覆盖路径。打开/重新打开扫码日志时，会在该相机下一次快照观察时把仍活跃的已解码目标重放写入一次（时间戳记录为打开时刻；若相机无新快照或目标已离开窗口则不重放），且不影响 Webhook 的去重状态
+  - 侧栏底部的「应用设置」按钮打开独立设置对话框，可填写一个扫码 Webhook URL（留空关闭）；地址持久化到系统本地数据目录的 `cam4u/settings.json`（可用 `CAM4U_SETTINGS` 覆盖路径）。出现新的已解码扫码结果时，后台线程向该 URL 发送 `POST`，未开启完整画面时请求体与扫码日志 JSON 相同并带 `X-Cam4u-Event: scan`；不重试、不保证事件不丢，网络失败只记日志且不阻塞预览。保存/切换 URL 成功或发送线程从失败状态恢复时，会在该相机下一次快照观察时把仍活跃的已解码目标重放给 Webhook（时间戳记录为切换/恢复时刻；若相机无新快照或目标已离开窗口则不重放），不重复写入日志
+  - 设置对话框里的「打开测试服务」会在本机启动仅限回环地址的测试接收器（优先 `127.0.0.1:8765`，占用时顺延 8766~8775）、把 `/hook` 地址填入输入框并在浏览器打开调试页；调试页展示简单解析后的扫码字段与缩略图（限制最大显示尺寸，点击可打开大图 lightbox），`GET /events` 返回事件摘要 JSON，图片按需从 `/events/<id>/image` 加载
+  - 设置对话框里的「同时推送完整画面」开关（默认关闭）开启后，新扫码事件的 JSON 会额外附带 `image: { mime: "image/png", width, height, data_base64 }`，内容为当时该相机完整画面叠加 ROI 框（已解码绿框、候选黄框）和扫码结果标签；同一快照的多个检测共享一份画面（同批只复制/渲染/编码一次），其原始像素只计一次，并计入整个待发送队列共享的 128MB 图片预算（预算不足时该批降级为无图事件），像素复制仅在开启且有新事件时在 UI 线程执行一次，叠加渲染/PNG 编码/base64 与截图保存都在后台线程完成
+  - 截图（拍照）与 Webhook 图片共用同一套叠加渲染，保存的画面包含与预览一致的 ROI 框和识别结果标签，便于定位
 - UI 使用 [gpui-kit](https://github.com/longbridge/gpui-kit) 的 `Button` / `Tag` / `Empty` / `Checkbox` / `Popover` / `Slider` / `Switch` 组件
 - 界面文案跟随系统语言自动切换：中文系统用简体中文，其他语言回退英文；文案按语言/领域拆分在 `locales/<locale>/*.yml`，启动时用 `sys-locale` 检测一次，`gpui-kit` / `gpui-component` 自带的组件文案也会一起切换；驱动报告的相机控制项名称会映射到 `control.*`，macOS/Linux 的专有名称同样有中文文案；码制名称、`ffmpeg` / `PATH` / `Release` 等专有名词保持原样，不强行翻译
 
@@ -192,6 +196,14 @@ CAM4U_CAMERA=USB2.0 CAM4U_DEBUG_DETECTIONS=1 RUST_LOG=cam4u=info \
 ```
 
 应用运行时也可以用 `CAM4U_DEBUG_DETECTIONS=1` 打印底层四角坐标和映射后的屏幕坐标（每秒最多一次）。
+
+本机联调扫码 Webhook 接收器（默认监听 `127.0.0.1:8765`）：
+
+```bash
+cargo run --example webhook-receiver
+# 在 cam4u 的「应用设置」里点「打开测试服务」，或手动填入 http://127.0.0.1:8765/hook，然后扫码
+# 浏览器打开 http://127.0.0.1:8765/ 查看解析后的字段和缩略图（点击图片可查看大图），GET /events 返回事件摘要 JSON
+```
 
 ## 发布
 
@@ -446,6 +458,9 @@ src/
 │   ├── frame.rs            # Frame 与 BGRA 校验
 │   ├── metrics.rs          # MetricsPoint / MetricsHistory（相机与应用共用的采样窗口）
 │   ├── recording.rs        # 录像状态与统计
+│   ├── scan.rs             # ScanEvent 模型 + ScanTracker 物理目标跟踪（含 ROI 续命）
+│   ├── scan/
+│   │   └── tests.rs        # ScanTracker 跟踪/ROI/冲突退役/相机隔离测试
 │   └── error.rs            # CaptureError / Issue（统一摘要、细节、建议）
 ├── capture/                # 采集适配器：nokhwa / ffmpeg
 │   ├── nokhwa.rs           # 枚举、格式协商/打开、后端类型转换
@@ -463,10 +478,21 @@ src/
 │   ├── mod.rs              # 模块声明与采样器导出
 │   ├── metrics.rs          # 每相机 CPU / 堆内存（tracking-allocator）
 │   └── app_metrics.rs      # 应用 FPS / CPU / GPU / RSS（Linux GPU 读 DRM fdinfo）
-├── util.rs                 # 跨层小工具：环境变量、字节格式化、panic 文案
+├── util.rs                 # 跨层小工具：环境变量、数据路径、字节格式化、panic 文案
 ├── update.rs               # 更新服务：清单、渠道、下载、校验、替换（不依赖 GPUI）
+├── settings.rs             # 应用设置持久化（webhook_url / include_scan_image）+ URL 校验/脱敏
+├── settings/
+│   └── tests.rs            # 设置持久化/严格解析/URL 校验/脱敏测试
+├── overlay.rs              # ROI 框 + 扫码标签叠加渲染（Webhook 图片 / 截图共用，resvg）
+├── webhook.rs              # 扫码 Webhook：后台线程 + 有界队列 + 图片字节预算（ureq/base64）
+├── webhook/
+│   └── tests.rs            # Webhook 投递/队列/图片预算/URL 切换/epoch 取消测试
+├── test_service.rs         # 仅回环的本机测试服务：axum + /hook /events /events/<id>/image
 ├── app/                    # 应用编排 + GPUI 视图
 │   ├── mod.rs              # 应用编排、会话/指标/通知、生命周期
+│   ├── app_settings.rs     # 应用设置对话框（Webhook / 测试服务 / 完整画面开关）与保存
+│   ├── app_settings/
+│   │   └── tests.rs        # 设置保存/规范化/校验失败/配置失败回滚测试
 │   ├── registry.rs         # 设备发现差量 + 用户启用状态
 │   ├── actions.rs          # 截图、录像、重试
 │   ├── camera_layout.rs    # 主次布局计算 + 位移/缩放动画
@@ -477,7 +503,15 @@ src/
 │   ├── format_select.rs    # 生成格式下拉选项 + 菜单（缓存由 CameraTile 持有）
 │   ├── control_sliders.rs  # 数字控制项滑动条实体与 capabilities 同步
 │   ├── camera_settings.rs  # 相机控制面板（滑动条 / Switch / 重置）
-│   ├── scan_log.rs         # 扫码日志：去重 + JSONL 追加
+│   ├── scan_events.rs      # 扫码事件生产者：ScanTracker + 统一时间戳 / 重放
+│   ├── scan_events/
+│   │   └── tests.rs        # ScanProducer 事件/时间戳/重放/相机清理测试
+│   ├── scan_pipeline.rs    # 单生产者双消费者编排：fanout、独立 replay、清理
+│   ├── scan_pipeline/
+│   │   └── tests.rs        # ScanPipeline fanout/独立 replay/恢复/失败回滚测试
+│   ├── scan_log.rs         # 扫码日志消费者：JSONL 追加 + 失败 pending 重试
+│   ├── scan_log/
+│   │   └── tests.rs        # ScanLog JSONL/权限/退避/pending 上限/轮转测试
 │   ├── notices.rs          # 后台结果/错误 → GPUI Kit 通知（复用上游 toast）
 │   └── update.rs           # 更新状态、左下角入口、详情对话框
 ├── ui/                     # 可复用展示组件，不反向依赖 app
