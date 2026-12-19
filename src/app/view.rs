@@ -319,6 +319,7 @@ fn camera_canvas_size(
 impl Render for Cam4uApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frames.fetch_add(1, Ordering::Relaxed);
+        self.control_sliders.schedule_pending_snaps(window, cx);
         self.flush_snapshot_reports(window, cx);
         self.flush_recording_reports(window, cx);
         self.flush_notices(window, cx);

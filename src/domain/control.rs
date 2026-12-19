@@ -49,6 +49,17 @@ pub enum ControlKind {
     },
 }
 
+impl ControlKind {
+    /// 当前值，用于和驱动报告的默认值比较。
+    pub fn current_value(&self) -> ControlValue {
+        match self {
+            Self::Integer { value, .. } => ControlValue::Integer(*value),
+            Self::Boolean { value } => ControlValue::Boolean(*value),
+            Self::Enum { value, .. } => ControlValue::Enum(*value),
+        }
+    }
+}
+
 /// 一个可调节的相机控制项。
 #[derive(Clone, Debug, PartialEq)]
 pub struct ControlInfo {
@@ -200,6 +211,11 @@ impl ControlInfo {
             }
         }
         t!("control.driver_specific_desc", name = self.name).to_string()
+    }
+
+    /// 当前值是否仍等于驱动默认值。
+    pub fn is_default(&self) -> bool {
+        self.kind.current_value() == self.default
     }
 
     pub fn value_label(&self) -> String {
@@ -481,5 +497,41 @@ mod tests {
             default: ControlValue::Boolean(true),
         };
         assert_eq!(control.value_label(), t!("control.on").to_string());
+    }
+
+    #[test]
+    fn controls_report_whether_they_match_the_driver_default() {
+        let mut control = integer(50, 0, 255, 1);
+        assert_eq!(control.kind.current_value(), ControlValue::Integer(50));
+        assert!(!control.is_default());
+
+        control.kind = ControlKind::Integer {
+            min: 0,
+            max: 255,
+            step: 1,
+            value: 100,
+        };
+        assert!(control.is_default());
+
+        let mut boolean = other_control("White balance");
+        assert!(boolean.is_default());
+        boolean.kind = ControlKind::Boolean { value: false };
+        assert!(!boolean.is_default());
+
+        let mut mode = ControlInfo {
+            id: ControlId::Focus,
+            name: "Focus Mode".to_string(),
+            kind: ControlKind::Enum {
+                value: 1,
+                possible: vec![0, 1, 2],
+            },
+            default: ControlValue::Enum(1),
+        };
+        assert!(mode.is_default());
+        mode.kind = ControlKind::Enum {
+            value: 2,
+            possible: vec![0, 1, 2],
+        };
+        assert!(!mode.is_default());
     }
 }

@@ -5,7 +5,6 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::Dialog;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::switch::Switch;
 use std::collections::BTreeSet;
 use std::io;
@@ -15,6 +14,7 @@ use chrono::{DateTime, Local};
 use gpui_kit::{Context, Entity, IntoElement, Render, Window, div, prelude::*, px};
 
 use super::Cam4uApp;
+use super::notices;
 use super::scan_pipeline::{ScanPipeline, WebhookConfigChange};
 use crate::domain::camera::CameraId;
 use crate::settings::{
@@ -48,7 +48,7 @@ impl AppSettingsForm {
                 cx.open_url(&endpoints.page_url);
             }
             Err(message) => {
-                window.push_notification(Notification::warning(message), cx);
+                notices::warning(message).push(window, cx);
             }
         }
     }
@@ -62,7 +62,7 @@ impl AppSettingsForm {
         }) {
             Ok(()) => window.close_dialog(cx),
             Err(message) => {
-                window.push_notification(Notification::warning(message), cx);
+                notices::warning(message).push(window, cx);
             }
         }
     }

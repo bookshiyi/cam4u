@@ -8,8 +8,6 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::notification::Notification;
 use gpui_kit::{
     AnyElement, Bounds, ClipboardItem, ContentMask, Corners, CursorStyle, DispatchPhase, Hitbox,
     HitboxBehavior, Hsla, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, ObjectFit,
@@ -18,14 +16,12 @@ use gpui_kit::{
 use rust_i18n::t;
 
 use super::detection_label;
+use super::notices;
 use crate::domain::detection::{Detection, NormalizedPoint, NormalizedRect};
 use crate::ui::theme;
 
 /// 调试坐标日志的节流时间。
 static LAST_DETECTION_LOG: Mutex<Option<Instant>> = Mutex::new(None);
-
-/// 复制成功的通知 key；连续点击时替换上一条，避免堆叠。
-struct CopyNotification;
 
 /// prepaint 阶段算好的叠加内容：识别标签和整块标签的鼠标命中框。
 #[derive(Default)]
@@ -251,13 +247,7 @@ pub(super) fn render_surface(
                         // 本次按下用于复制；磁贴的 click 会读取并清掉这个标记。
                         copy_clicked.set(true);
                         cx.write_to_clipboard(ClipboardItem::new_string(label.payload.clone()));
-                        // 提示放在左下角，避免 toast 遮住右上角相机的预览和标签。
-                        window.push_notification(
-                            Notification::success(t!("tile.copied"))
-                                .placement(gpui_kit::Anchor::BottomLeft)
-                                .id1::<CopyNotification>("scan-copy"),
-                            cx,
-                        );
+                        notices::copied().push(window, cx);
                         // 不在这里截断事件：让下拉框的“点击外部”等逻辑正常关闭，
                         // 磁贴的聚焦点击会读取 copy_clicked 后跳过。
                     }

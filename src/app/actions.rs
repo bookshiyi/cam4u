@@ -8,12 +8,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::notification::Notification;
 use gpui_kit::{Context, RenderImage, Window};
 
 use super::Cam4uApp;
 use super::camera_tile::CameraTile;
+use super::notices;
 use crate::capture::{recording_path, snapshot_path};
 use crate::domain::camera::{CameraId, CameraStatus};
 use crate::domain::detection::Detection;
@@ -84,7 +83,7 @@ impl Cam4uApp {
         let jobs: Vec<SnapshotJob> = self.cameras.iter().filter_map(snapshot_job).collect();
 
         if jobs.is_empty() {
-            window.push_notification(Notification::info(t!("actions.no_frame")), cx);
+            notices::info(t!("actions.no_frame")).push(window, cx);
             return;
         }
 
@@ -154,13 +153,10 @@ impl Cam4uApp {
                 let paths = report.saved_paths;
                 window.defer(cx, move |window, cx| {
                     if saved == 0 {
-                        window.push_notification(Notification::info(t!("actions.no_frame")), cx);
+                        notices::info(t!("actions.no_frame")).push(window, cx);
                     } else {
                         log::info!("saved {saved} snapshots");
-                        window.push_notification(
-                            super::notices::snapshot_saved_notification(saved, paths),
-                            cx,
-                        );
+                        notices::snapshot_saved(saved, paths).push(window, cx);
                     }
                 });
             } else {
@@ -186,10 +182,8 @@ impl Cam4uApp {
                 }
             }
             if failures.is_empty() {
-                window.push_notification(
-                    Notification::info(t!("actions.stopping_recordings", count = recording_count)),
-                    cx,
-                );
+                notices::info(t!("actions.stopping_recordings", count = recording_count))
+                    .push(window, cx);
             } else {
                 self.report_command_failures(&t!("actions.stop_recording"), None, failures);
             }
@@ -219,12 +213,9 @@ impl Cam4uApp {
                     failures,
                 );
             } else if started == 0 {
-                window.push_notification(Notification::warning(t!("actions.no_live_camera")), cx);
+                notices::warning(t!("actions.no_live_camera")).push(window, cx);
             } else {
-                window.push_notification(
-                    Notification::info(t!("actions.recording_count", count = started)),
-                    cx,
-                );
+                notices::info(t!("actions.recording_count", count = started)).push(window, cx);
             }
         }
 

@@ -34,7 +34,9 @@ scan:
 settings:
   title: "Camera settings"
   reset: "Reset"
-  reset_tooltip: "Restore camera controls to defaults"
+  reset_tooltip: "Restore all camera controls to defaults"
+  reset_item: "Reset this control"
+  reset_item_tooltip: "Restore this control to its default value"
   close: "Close"
   waiting: "Waiting for camera capabilities…"
   no_controls: "No adjustable controls"
