@@ -34,7 +34,9 @@ scan:
 settings:
   title: "相机设置"
   reset: "重置"
-  reset_tooltip: "将相机控制项恢复为默认值"
+  reset_tooltip: "将相机全部控制项恢复为默认值"
+  reset_item: "重置此参数"
+  reset_item_tooltip: "将当前参数恢复为默认值"
   close: "关闭"
   waiting: "等待相机能力信息…"
   no_controls: "没有可调节的控制项"

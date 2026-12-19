@@ -1,8 +1,9 @@
-//! 把后台错误转换成 GPUI Kit 的通知。
+//! 把后台错误和操作结果转换成统一的 GPUI Kit 通知。
 //!
-//! 采集线程、视觉线程等后台路径没有 `Window`，先把 `Issue` 放进队列，
-//! 由根视图在渲染时交给已有的 `WindowExt::push_notification`，避免自己
-//! 维护一套通知面板和关闭逻辑。
+//! 所有通知都经由 [`Notice`] 构造与发送：固定右上角位置；普通通知自动消失，
+//! 诊断类 `Issue` 通知保持到用户主动关闭，并使用独立的通知 id 交给 GPUI Kit
+//! 原生通知栈叠放。采集线程、视觉线程等后台路径没有 `Window`，先把 `Issue`
+//! 放进队列，由根视图在渲染时统一 flush。
 
 use std::path::{Path, PathBuf};
 
@@ -10,12 +11,82 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::{Context, SharedString, Window};
+use gpui_kit::{Anchor, App, Context, ElementId, SharedString, Window};
 use rust_i18n::t;
 
 use super::Cam4uApp;
 use crate::domain::error::{Issue, Severity};
 use crate::domain::recording::RecordingSummary;
+
+/// 所有通知统一出现在右上角，避免不同调用点各自指定位置。
+const NOTICE_PLACEMENT: Anchor = Anchor::TopRight;
+
+/// 通知的统一封装。
+///
+/// GPUI Kit 的通知系统原生支持多条通知叠放（同一个 placement 下纵向排列），
+/// 默认使用随机 id，因此普通通知会自然堆叠；需要替换旧通知的调用才显式设置 id。
+pub(crate) struct Notice(Notification);
+
+impl Notice {
+    fn new(notification: Notification) -> Self {
+        Self(notification.placement(NOTICE_PLACEMENT).autohide(true))
+    }
+
+    fn title(mut self, title: impl Into<SharedString>) -> Self {
+        self.0 = self.0.title(title);
+        self
+    }
+
+    fn keyed1<T: 'static>(mut self, key: impl Into<ElementId>) -> Self {
+        self.0 = self.0.id1::<T>(key);
+        self
+    }
+
+    /// 让诊断类通知保持到用户主动关闭，避免重要错误在阅读前自动消失。
+    fn persistent(mut self) -> Self {
+        self.0 = self.0.autohide(false);
+        self
+    }
+
+    fn action<F>(mut self, action: F) -> Self
+    where
+        F: Fn(&mut Notification, &mut Window, &mut Context<Notification>) -> Button + 'static,
+    {
+        // Notification::action 默认关闭自动隐藏；这里重新启用，保证带操作按钮的
+        // 通知也会在固定时间后消失。
+        self.0 = self
+            .0
+            .action(action)
+            .placement(NOTICE_PLACEMENT)
+            .autohide(true);
+        self
+    }
+
+    pub(crate) fn push(self, window: &mut Window, cx: &mut App) {
+        window.push_notification(self.0, cx);
+    }
+}
+
+pub(crate) fn info(message: impl Into<SharedString>) -> Notice {
+    Notice::new(Notification::info(message))
+}
+
+pub(crate) fn success(message: impl Into<SharedString>) -> Notice {
+    Notice::new(Notification::success(message))
+}
+
+pub(crate) fn warning(message: impl Into<SharedString>) -> Notice {
+    Notice::new(Notification::warning(message))
+}
+
+fn error(message: impl Into<SharedString>) -> Notice {
+    Notice::new(Notification::error(message))
+}
+
+/// 识别结果复制成功的通知。
+pub(crate) fn copied() -> Notice {
+    success(t!("tile.copied"))
+}
 
 /// 已保存文件通知里要定位的文件。
 ///
@@ -31,10 +102,7 @@ const MAX_PENDING_NOTICES: usize = 32;
 /// 错误通知的稳定 key，用于让同一条错误替换上一条，而不是不断堆叠。
 struct IssueNotification;
 
-/// 截图已保存通知的 key；每批新截图替换上一批，避免通知堆叠。
-struct SnapshotSavedNotification;
-
-/// 录像已保存通知的 key；连续保存时替换上一条，避免通知越积越多。
+/// 录像保存累计结果的 key：同一轮停止录像替换上一条，不同轮次可以叠放。
 struct RecordingSavedNotification;
 
 /// 通知里的“打开所在文件夹”图标按钮。
@@ -62,15 +130,14 @@ fn folder_button(path: PathBuf) -> Button {
 }
 
 /// 截图保存成功后的通知；有文件时附带打开文件夹按钮。
-pub(crate) fn snapshot_saved_notification(saved: usize, paths: Vec<PathBuf>) -> Notification {
+pub(crate) fn snapshot_saved(saved: usize, paths: Vec<PathBuf>) -> Notice {
     let target = reveal_target(&paths).map(Path::to_path_buf);
-    let notification = Notification::success(t!("actions.saved_count", saved = saved))
-        .title(t!("actions.snapshot_saved_title"))
-        .id::<SnapshotSavedNotification>();
+    let notice =
+        success(t!("actions.saved_count", saved = saved)).title(t!("actions.snapshot_saved_title"));
 
     match target {
-        Some(path) => notification.action(move |_, _, _| folder_button(path.clone())),
-        None => notification,
+        Some(path) => notice.action(move |_, _, _| folder_button(path.clone())),
+        None => notice,
     }
 }
 
@@ -80,6 +147,7 @@ pub(crate) fn snapshot_saved_notification(saved: usize, paths: Vec<PathBuf>) -> 
 /// 才不会从 4 变回 1；开始新一次录像时由应用层清空。
 #[derive(Debug, Default)]
 pub(crate) struct RecordingSavedTotals {
+    generation: u64,
     saved: usize,
     frames: u64,
     path: Option<PathBuf>,
@@ -92,31 +160,39 @@ impl RecordingSavedTotals {
         self.path = Some(summary.path);
     }
 
+    /// 开始新一次录像时清空累计结果，并开启新的通知替换 key。
     pub(crate) fn clear(&mut self) {
-        *self = Self::default();
+        self.generation = self.generation.wrapping_add(1);
+        self.saved = 0;
+        self.frames = 0;
+        self.path = None;
+    }
+
+    fn notification_key(&self) -> String {
+        self.generation.to_string()
     }
 
     /// 累计结果对应的通知；没有结果时不生成任何通知。
-    pub(crate) fn notification(&self) -> Option<Notification> {
+    pub(crate) fn notification(&self) -> Option<Notice> {
         if self.saved == 0 {
             return None;
         }
-        let notification = Notification::success(t!(
+        let notice = success(t!(
             "actions.recordings_saved_message",
             saved = self.saved,
             frames = self.frames
         ))
-        .title(t!("actions.recording_saved_title"))
-        .id::<RecordingSavedNotification>();
+        .title(t!("actions.recording_saved_title"));
 
-        match self.path.clone() {
-            Some(path) => Some(notification.action(move |_, _, _| folder_button(path.clone()))),
-            None => Some(notification),
-        }
+        let notice = match self.path.clone() {
+            Some(path) => notice.action(move |_, _, _| folder_button(path.clone())),
+            None => notice,
+        };
+        Some(notice.keyed1::<RecordingSavedNotification>(self.notification_key()))
     }
 }
 
-fn notification_for(issue: Issue) -> Notification {
+fn notification_for(issue: Issue) -> Notice {
     // key 包含级别、摘要和原因：同一类错误反复出现时替换旧通知，
     // 但不同原因的控制项/录制错误不会互相覆盖。
     let key = format!("{:?}|{}", issue.severity, issue.log_text());
@@ -129,15 +205,15 @@ fn notification_for(issue: Issue) -> Notification {
         message.push_str(&hint);
     }
 
-    let notification = match issue.severity {
-        Severity::Warning => Notification::warning(message),
-        Severity::Error => Notification::error(message),
+    let notice = match issue.severity {
+        Severity::Warning => warning(message),
+        Severity::Error => error(message),
     };
 
-    notification
+    notice
         .title(title)
-        .id1::<IssueNotification>(key)
-        .autohide(false)
+        .keyed1::<IssueNotification>(key)
+        .persistent()
 }
 
 impl Cam4uApp {
@@ -174,7 +250,7 @@ impl Cam4uApp {
         let issues: Vec<Issue> = self.pending_notices.drain(..).collect();
         window.defer(cx, move |window, cx| {
             for issue in issues {
-                window.push_notification(notification_for(issue), cx);
+                notification_for(issue).push(window, cx);
             }
         });
     }
@@ -189,7 +265,7 @@ impl Cam4uApp {
         }
         if let Some(notification) = self.recording_saved.notification() {
             window.defer(cx, move |window, cx| {
-                window.push_notification(notification, cx);
+                notification.push(window, cx);
             });
         }
     }
@@ -246,5 +322,17 @@ mod tests {
         totals.clear();
 
         assert!(totals.notification().is_none());
+    }
+
+    #[test]
+    fn recording_notifications_replace_within_one_generation_but_stack_across_runs() {
+        let mut totals = RecordingSavedTotals::default();
+        totals.add(recording_summary("/tmp/record_0.mkv", 10));
+        let first_key = totals.notification_key();
+        totals.add(recording_summary("/tmp/record_2.mkv", 20));
+        assert_eq!(totals.notification_key(), first_key);
+
+        totals.clear();
+        assert_ne!(totals.notification_key(), first_key);
     }
 }
