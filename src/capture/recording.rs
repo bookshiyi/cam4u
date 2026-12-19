@@ -10,11 +10,14 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::domain::recording::RecordingSummary;
+
+/// 收尾时等待 ffmpeg 退出的上限；超时后强杀子进程，避免采集/回收线程永久挂起。
+const FINALIZE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 保证 ffmpeg 子进程在 create 失败、写线程 panic 或提前返回时也被回收。
 struct ChildProcess(Option<Child>);
@@ -31,14 +34,38 @@ impl ChildProcess {
             .ok_or_else(|| io::Error::other("ffmpeg stdin is unavailable"))
     }
 
-    fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+    fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
         let child = self
             .0
             .as_mut()
             .ok_or_else(|| io::Error::other("ffmpeg process is unavailable"))?;
-        let status = child.wait()?;
-        self.0 = None;
+        let status = child.try_wait()?;
+        if status.is_some() {
+            self.0 = None;
+        }
         Ok(status)
+    }
+
+    fn wait_with_timeout(&mut self, timeout: Duration) -> io::Result<std::process::ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.try_wait() {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) => {}
+                Err(error) => {
+                    self.kill_and_wait();
+                    return Err(error);
+                }
+            }
+            if Instant::now() >= deadline {
+                self.kill_and_wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("ffmpeg did not exit within {}s", timeout.as_secs()),
+                ));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn kill_and_wait(&mut self) {
@@ -59,6 +86,8 @@ impl Drop for ChildProcess {
 pub struct FfmpegRecorder {
     tx: Option<SyncSender<Vec<u8>>>,
     writer: Option<JoinHandle<io::Result<()>>>,
+    /// 子进程由 recorder 持有，收尾才能在超时后强制终止；写线程只持有 stdin。
+    child: Option<ChildProcess>,
     error: Arc<Mutex<Option<String>>>,
     /// 写入线程回收的空闲缓冲；`push_frame` 优先复用，避免每帧重新分配。
     /// 最多保留 2 个，避免长时间录像囤积过多整帧内存。
@@ -98,20 +127,36 @@ impl FfmpegRecorder {
             .stderr(Stdio::inherit());
 
         let mut child = ChildProcess::new(command.spawn()?);
-        let stdin = child.stdin()?;
+        let stdin = match child.stdin() {
+            Ok(stdin) => stdin,
+            Err(error) => {
+                child.kill_and_wait();
+                let _ = fs::remove_file(path);
+                return Err(error);
+            }
+        };
 
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(4);
         let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(2);
         let error = Arc::new(Mutex::new(None));
         let writer_error = Arc::clone(&error);
         let writer_free = free_tx.clone();
-        let writer = thread::Builder::new()
+        let writer = match thread::Builder::new()
             .name("camera-record".to_string())
-            .spawn(move || write_frames(stdin, child, rx, writer_free, writer_error))?;
+            .spawn(move || write_frames(stdin, rx, writer_free, writer_error))
+        {
+            Ok(writer) => writer,
+            Err(error) => {
+                child.kill_and_wait();
+                let _ = fs::remove_file(path);
+                return Err(error);
+            }
+        };
 
         Ok(Self {
             tx: Some(tx),
             writer: Some(writer),
+            child: Some(child),
             error,
             free_tx,
             free_rx,
@@ -128,7 +173,12 @@ impl FfmpegRecorder {
     ///
     /// 写入是 `try_send`，队列满时丢帧而不是阻塞采集线程。
     pub fn push_frame(&mut self, raw: &[u8], bgra: &[u8]) -> io::Result<()> {
-        if let Some(message) = self.error.lock().ok().and_then(|mut error| error.take()) {
+        if let Some(message) = self
+            .error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
             return Err(io::Error::other(message));
         }
 
@@ -182,6 +232,12 @@ impl FfmpegRecorder {
     pub fn discard(mut self) {
         self.finalized = true;
         drop(self.tx.take());
+        if let Err(error) = self.stop_process() {
+            log::debug!(
+                "failed to stop empty recording {}: {error}",
+                self.path.display()
+            );
+        }
         if let Some(writer) = self.writer.take() {
             let _ = writer.join();
         }
@@ -196,21 +252,41 @@ impl FfmpegRecorder {
         self.finalized = true;
 
         drop(self.tx.take());
-        if let Some(writer) = self.writer.take() {
-            match writer.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => return Err(error),
-                Err(_) => {
-                    return Err(io::Error::other("recording writer thread panicked"));
-                }
-            }
-        }
+        // 先有界等待子进程退出（超时强杀会让阻塞中的 stdin 写入立即失败），
+        // 再 join 写线程，保证整个收尾过程不会无限挂起。
+        let child_result = self.stop_process();
+        let writer_result = match self.writer.take() {
+            Some(writer) => match writer.join() {
+                Ok(result) => result,
+                Err(_) => Err(io::Error::other("recording writer thread panicked")),
+            },
+            None => Ok(()),
+        };
 
-        if let Some(message) = self.error.lock().ok().and_then(|mut error| error.take()) {
+        if let Some(message) = self
+            .error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
             return Err(io::Error::other(message));
         }
-
+        child_result?;
+        writer_result?;
         Ok(self.summary())
+    }
+
+    fn stop_process(&mut self) -> io::Result<()> {
+        let result = match self.child.as_mut() {
+            Some(child) => child.wait_with_timeout(FINALIZE_TIMEOUT),
+            None => return Ok(()),
+        };
+        self.child = None;
+        let status = result?;
+        if !status.success() {
+            return Err(io::Error::other(format!("ffmpeg exited with {status}")));
+        }
+        Ok(())
     }
 
     fn summary(&self) -> RecordingSummary {
@@ -226,7 +302,6 @@ impl FfmpegRecorder {
 
 fn write_frames(
     mut stdin: ChildStdin,
-    mut child: ChildProcess,
     rx: mpsc::Receiver<Vec<u8>>,
     free: mpsc::SyncSender<Vec<u8>>,
     error: Arc<Mutex<Option<String>>>,
@@ -234,12 +309,7 @@ fn write_frames(
     while let Ok(data) = rx.recv() {
         if let Err(write_error) = stdin.write_all(&data) {
             let message = format!("ffmpeg input failed: {write_error}");
-            if let Ok(mut error) = error.lock() {
-                *error = Some(message);
-            }
-            // ffmpeg 可能已经退出，也可能还在等待输入；统一回收子进程，
-            // 避免留下僵尸进程或让写线程卡住。
-            child.kill_and_wait();
+            *error.lock().unwrap_or_else(PoisonError::into_inner) = Some(message);
             return Err(write_error);
         }
         // 写完后把缓冲还给采集线程；池已满或接收端销毁时直接丢弃。
@@ -247,15 +317,6 @@ fn write_frames(
     }
 
     drop(stdin);
-    let status = child.wait()?;
-    if !status.success() {
-        let message = format!("ffmpeg exited with {status}");
-        if let Ok(mut error) = error.lock() {
-            *error = Some(message.clone());
-        }
-        return Err(io::Error::other(message));
-    }
-
     Ok(())
 }
 
@@ -387,5 +448,43 @@ mod tests {
     fn output_container_is_appended_before_path() {
         let args = FfmpegArgs::new(true, 640, 480, 30.0);
         assert_eq!(args.as_slice().last().map(String::as_str), Some("matroska"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stuck_process_wait_times_out_and_is_killed() {
+        let child = Command::new("sh")
+            .args(["-c", "exec sleep 5"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let mut child = ChildProcess::new(child);
+        let error = child
+            .wait_with_timeout(Duration::from_millis(100))
+            .expect_err("a stuck process must time out");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            child.0.is_none(),
+            "timed-out child must be killed and reaped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn waiting_for_an_already_reaped_process_is_an_error_not_a_timeout() {
+        let child = Command::new("true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn true");
+        let mut child = ChildProcess::new(child);
+        assert!(child.wait_with_timeout(Duration::from_secs(2)).is_ok());
+        let error = child
+            .wait_with_timeout(Duration::from_millis(50))
+            .expect_err("a reaped process is unavailable");
+        assert_ne!(error.kind(), io::ErrorKind::TimedOut);
     }
 }

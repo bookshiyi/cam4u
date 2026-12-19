@@ -13,7 +13,8 @@
 //! 的依赖收敛（`self_update` 只能在 `src/update.rs`，`ureq` 只能在 `src/webhook.rs`，
 //! `axum`/`tokio` 只能在 `src/test_service.rs`，`resvg` 只能在 `src/overlay.rs`，
 //! `url` 只能在 `src/settings.rs`，`base64` 只能在 webhook/test_service，
-//! `serde` 只能在 `src/domain/scan.rs` 与 `src/settings.rs`）以及 `vendor/` 补丁版本。
+//! `serde` 只能在 `src/domain/scan.rs` 与 `src/settings.rs`；`nokhwa` 只能留在
+//! `src/capture/`，`domain` 不得依赖 `nokhwa`/`gpui_kit`/`gpui_fps`）以及 `vendor/` 补丁版本。
 //! 其它 crate（含 `[dev-dependencies]`）通过 feature 合并重新启用 `gpui-pre`
 //! 时，官方 gpui 已经是 lock 里的可选依赖，lock 不会变化，这里也发现不了；
 //! 需要时用 `cargo tree -i gpui` 做人工核对。
@@ -884,30 +885,44 @@ fn dependencies_keep_reviewed_features_and_versions() {
 
 #[test]
 fn self_update_is_confined_to_the_update_module() {
-    let root = repo_root();
-    let update_module = root.join("src/update.rs");
-    assert!(
-        fs::read_to_string(&update_module)
-            .expect("read src/update.rs")
-            .contains("self_update"),
-        "the update module should own the self_update dependency"
-    );
+    assert_crate_confined_to("self_update", &["src/update.rs"]);
+}
 
-    let mut offenders = Vec::new();
+#[test]
+fn nokhwa_stays_inside_the_capture_module() {
+    let root = repo_root();
     for file in rust_files(&root.join("src")) {
-        if file == update_module {
+        let relative = file
+            .strip_prefix(&root)
+            .expect("source file under repo root")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if relative.starts_with("src/capture/") {
             continue;
         }
         let source = fs::read_to_string(&file)
             .unwrap_or_else(|error| panic!("read {}: {error}", file.display()));
-        if source.contains("self_update::") {
-            offenders.push(file.display().to_string());
+        assert!(
+            !mentions_crate(&source, "nokhwa"),
+            "{relative}: nokhwa must stay inside src/capture"
+        );
+    }
+}
+
+#[test]
+fn domain_does_not_depend_on_hardware_or_ui_crates() {
+    let root = repo_root();
+    for file in rust_files(&root.join("src/domain")) {
+        let source = fs::read_to_string(&file)
+            .unwrap_or_else(|error| panic!("read {}: {error}", file.display()));
+        for crate_name in ["nokhwa", "gpui_kit", "gpui_fps"] {
+            assert!(
+                !mentions_crate(&source, crate_name),
+                "{}: domain must not depend on {crate_name}",
+                file.display()
+            );
         }
     }
-    assert!(
-        offenders.is_empty(),
-        "self_update must stay behind crate::update; leaked into: {offenders:#?}"
-    );
 }
 
 /// Read `[package] version` from a Cargo manifest without pulling in a TOML parser.

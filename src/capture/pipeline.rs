@@ -486,23 +486,27 @@ fn capture_loop(
                     }
                 }
                 CameraCommand::SetFormat(requested) => {
-                    if let Some(active) = runtime.recorder.take()
-                        && let Err(error) = finish_recording(active, publisher, info)
-                    {
-                        report(
-                            publisher,
-                            Issue::warning(
-                                t!(
-                                    "capture.format_switch_recording",
-                                    camera = info.short_name()
-                                ),
-                                error.to_string(),
-                            )
-                            .with_hint(t!("capture.format_switch_recording_hint")),
-                        );
+                    match runtime.recorder.take() {
+                        Some(active) => match finish_recording(active, publisher, info) {
+                            Ok(()) => publisher.set_recording(RecordingState::Idle),
+                            Err(error) => {
+                                report(
+                                    publisher,
+                                    Issue::warning(
+                                        t!(
+                                            "capture.format_switch_recording",
+                                            camera = info.short_name()
+                                        ),
+                                        error.to_string(),
+                                    )
+                                    .with_hint(t!("capture.format_switch_recording_hint")),
+                                );
+                                // 收尾失败的文件可能未封装/已损坏，磁贴不能显示正常 Idle。
+                                publisher.set_recording(RecordingState::Error);
+                            }
+                        },
+                        None => publisher.set_recording(RecordingState::Idle),
                     }
-                    // 无论之前是否在录像，都清掉可能残留的录制错误状态。
-                    publisher.set_recording(RecordingState::Idle);
 
                     if let Err(error) = camera.stop_stream() {
                         report(

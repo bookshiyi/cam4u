@@ -159,8 +159,8 @@ impl AppMetrics {
 ///
 /// `sysinfo` 刷新、进程树遍历和 DRM fdinfo 读取都不再占用 GPUI 主线程。
 /// UI 侧丢弃接收端后线程会在下一次发送失败时退出。
-pub(crate) fn spawn(sender: Sender<MetricsPoint>, frames: Arc<AtomicU64>) {
-    let spawn = std::thread::Builder::new()
+pub(crate) fn spawn(sender: Sender<MetricsPoint>, frames: Arc<AtomicU64>) -> std::io::Result<()> {
+    std::thread::Builder::new()
         .name("cam4u-metrics".to_string())
         .spawn(move || {
             let mut metrics = AppMetrics::new();
@@ -174,10 +174,8 @@ pub(crate) fn spawn(sender: Sender<MetricsPoint>, frames: Arc<AtomicU64>) {
                     Err(async_channel::TrySendError::Closed(_)) => break,
                 }
             }
-        });
-    if let Err(error) = spawn {
-        log::warn!("app metrics: failed to spawn background sampler: {error}");
-    }
+        })?;
+    Ok(())
 }
 
 /// 当前进程及全部子进程。

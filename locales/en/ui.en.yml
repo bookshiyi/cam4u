@@ -151,6 +151,13 @@ actions:
 app:
   scan_sync_failed: "Barcode settings sync failed (cameras: %{count})"
   scan_sync_hint: "These cameras may have stopped. Click Retry on the preview to reconnect."
+  scan_start_failed: "Camera scan failed to start"
+  scan_start_hint: "Background device detection could not start. Restart cam4u; if it persists, check system thread limits."
+  metrics_start_failed: "Resource metrics failed to start"
+  metrics_start_hint: "CPU/GPU/memory sampling is unavailable for this session."
+  reap_timeout: "Camera %{camera} did not close in time"
+  reap_timeout_detail: "The previous capture session is still reclaiming the device after %{seconds} seconds."
+  reap_timeout_hint: "Click Retry to reconnect; if the device stays busy, unplug and reconnect it."
   recording_stopped_removed: "Recording stopped: camera %{camera} was removed"
   recording_stopped_removed_detail: "The active recording was closed because the preview was removed."
   recording_stopped_removed_hint: "Check the cam4u folder in your Pictures directory for the video file."

@@ -212,33 +212,6 @@ fn invalid_update_channel_falls_back_to_defaults() {
 }
 
 #[test]
-fn save_update_channel_preserves_webhook_settings() {
-    let directory = tempfile::tempdir().expect("temp dir");
-    let path = directory.path().join("settings.json");
-    let initial = AppSettings {
-        webhook_url: "http://127.0.0.1:8765/hook".to_string(),
-        include_scan_image: true,
-        update_channel: Some(UpdateChannel::Stable),
-    };
-    save_settings(&path, &initial).expect("seed settings");
-
-    let saved = save_update_channel(&path, UpdateChannel::Nightly).expect("save channel");
-    assert_eq!(
-        saved,
-        AppSettings {
-            update_channel: Some(UpdateChannel::Nightly),
-            ..initial.clone()
-        }
-    );
-    assert_eq!(load_settings(&path), saved);
-    let value: Value =
-        serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("json");
-    assert_eq!(value["update_channel"], json!("nightly"));
-    assert_eq!(value["webhook_url"], json!("http://127.0.0.1:8765/hook"));
-    assert_eq!(value["include_scan_image"], json!(true));
-}
-
-#[test]
 fn save_app_settings_preserves_update_channel_preference() {
     let directory = tempfile::tempdir().expect("temp dir");
     let path = directory.path().join("settings.json");

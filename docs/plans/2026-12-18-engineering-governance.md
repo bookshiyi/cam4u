@@ -67,8 +67,8 @@
 - **T3/E6/E7**：诊断丢弃不一致：issue 溢出静默、`join` panic 被丢弃、stop 分支错误完全静默。**确定**。
 - **X1 死 API**：`CameraRegistry::enabled`（仅集成测试）、`AppMetrics::default`、
   `domain/mod.rs` 的无人使用重导出、`ControlInfo::adjust`（生产 0 调用，仅测试）。
-  `resolve_log_path` 虽然只做转发，但它是 `CAM4U_SCAN_LOG` 覆盖规则的测试缝
-  （避免测试修改进程环境变量），评估后保留。**确定**。
+  （历史补充：`resolve_log_path` 已在后续 #37 的扫码管线合并中移除，
+  测试注入改由 `ScanLog::new` 接收路径完成。）**确定**。
 
 ### 明确不采纳 / 已验证不成立
 - **F6「缩略图模式仍每帧上传整帧纹理」：不成立**。`RenderImage::new` 只是包装

@@ -45,8 +45,8 @@ case "$code" in
         # 按 tag 查不到 draft，得去列表里找：停在 draft 的 Release 公开地址永远 404。
         # 查询失败必须报错，不能当成"没有 draft"——否则 create-release 会撞上
         # already_exists，这个 tag 就永久发不出去了。
-        draft="$(gh api "repos/$repo/releases?per_page=100" \
-            --jq "[.[] | select(.tag_name == \"$tag\")] | first | .draft // empty")" \
+        draft="$(gh release list --limit 1000 --json tagName,isDraft \
+            --jq "[.[] | select(.tagName == \"$tag\")] | first | .isDraft // empty")" \
             || die "cannot list releases while looking for a draft of $tag"
         if [ "$draft" = "true" ]; then
             log "release $tag exists but is still a draft"
@@ -80,40 +80,91 @@ fi
 gh release download "$tag" -p latest.json -D "$work" >/dev/null 2>&1 \
     || { log "cannot download latest.json from $tag"; echo repair; exit 0; }
 
-# 校验清单内容，并在 API 提供摘要时比对线上资产的 sha256。
+python3 "$root/.github/packaging/verify/expected-assets.py" \
+    --archives-only list "$version" > "$work/expected-archives.txt"
+
+# 校验清单内容、期望归档集合，并在 API 提供摘要时比对线上资产的 sha256。
 # 退出码 2 = 这个 API/gh 版本没返回 digest，退回只比名字。
 manifest_rc=0
-python3 - "$work/latest.json" "$assets_json" "$version" "$tag" <<'PY' || manifest_rc=$?
+python3 - "$work/latest.json" "$assets_json" "$work/expected-archives.txt" \
+    "$version" "$tag" "$repo" <<'PY' || manifest_rc=$?
 import json
+import re
 import sys
 
-manifest_path, assets_path, version, tag = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+manifest_path, assets_path, expected_path, version, tag, repo = sys.argv[1:7]
 release = json.load(open(manifest_path))["releases"][0]
 
 if release["version"] != version:
     print(f"manifest version {release['version']} != {version}", file=sys.stderr)
     sys.exit(1)
 
-notes = str(release.get("notes_url", ""))
-if not notes.endswith(f"/releases/tag/{tag}"):
-    print(f"notes_url does not point at {tag}: {notes!r}", file=sys.stderr)
+notes = release.get("notes_url")
+expected_notes = f"https://github.com/{repo}/releases/tag/{tag}"
+if not isinstance(notes, str) or notes != expected_notes:
+    print(f"notes_url must equal {expected_notes}: {notes!r}", file=sys.stderr)
+    sys.exit(1)
+
+expected = {
+    line
+    for line in open(expected_path, encoding="utf-8").read().splitlines()
+    if line
+}
+entries = release.get("assets") or []
+if not isinstance(entries, list) or not entries:
+    print("manifest has no asset entries", file=sys.stderr)
+    sys.exit(1)
+manifest_names = set()
+for entry in entries:
+    if not isinstance(entry, dict):
+        print(f"invalid manifest asset entry: {entry!r}", file=sys.stderr)
+        sys.exit(1)
+    name = entry.get("name")
+    digest = entry.get("digest")
+    url = entry.get("url")
+    if not isinstance(name, str) or not name or name in manifest_names:
+        print(f"invalid or duplicate manifest asset: {name!r}", file=sys.stderr)
+        sys.exit(1)
+    if "/" in name or "\\" in name:
+        print(f"asset name must be a file name: {name!r}", file=sys.stderr)
+        sys.exit(1)
+    manifest_names.add(name)
+    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        print(f"asset {name} lacks a sha256 hex digest: {digest!r}", file=sys.stderr)
+        sys.exit(1)
+    expected_url = f"https://github.com/{repo}/releases/download/{tag}/{name}"
+    if url != expected_url:
+        print(
+            f"asset {name} URL must equal {expected_url}: {url!r}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+missing_in_manifest = sorted(expected - manifest_names)
+extra_in_manifest = sorted(manifest_names - expected)
+if missing_in_manifest or extra_in_manifest:
+    print(
+        "manifest asset set drifted from targets.json: "
+        f"missing={missing_in_manifest} extra={extra_in_manifest}",
+        file=sys.stderr,
+    )
     sys.exit(1)
 
 assets = json.load(open(assets_path))["assets"]
 by_name = {asset["name"]: (asset.get("digest") or "") for asset in assets}
 
 # 先看清单里列的资产是否都在线上；缺了就是 repair，与 digest 是否可读无关。
-missing = [entry["name"] for entry in release["assets"] if entry["name"] not in by_name]
+missing = [entry["name"] for entry in entries if entry["name"] not in by_name]
 if missing:
     for name in missing:
         print(f"missing published asset: {name}", file=sys.stderr)
     sys.exit(1)
 
 # 这个 API/gh 版本没返回任何 digest 时才退回只比名字。
-if not any(by_name[entry["name"]] for entry in release["assets"]):
+if not any(by_name[entry["name"]] for entry in entries):
     sys.exit(2)
 
-for entry in release["assets"]:
+for entry in entries:
     name = entry["name"]
     if by_name[name] != entry["digest"]:
         print(
