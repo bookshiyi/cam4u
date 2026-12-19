@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use chrono::TimeZone;
 use tempfile::tempdir;
 
-use crate::settings::load_settings;
+use crate::settings::{AppSettings, load_settings};
 
 fn stamp() -> DateTime<Local> {
     Local
@@ -32,6 +32,7 @@ fn saves_normalized_settings_and_configures_pipeline() {
         &mut pipeline,
         " HTTP://127.0.0.1:8765/hook ",
         true,
+        Some(UpdateChannel::Nightly),
         &cameras,
         stamp(),
     )
@@ -46,6 +47,7 @@ fn saves_normalized_settings_and_configures_pipeline() {
         AppSettings {
             webhook_url: "http://127.0.0.1:8765/hook".to_string(),
             include_scan_image: true,
+            update_channel: Some(UpdateChannel::Nightly),
         }
     );
 }
@@ -62,6 +64,7 @@ fn invalid_url_does_not_write_or_change_pipeline() {
         &mut pipeline,
         "ftp://example.test/hook",
         true,
+        Some(UpdateChannel::Nightly),
         &cameras,
         stamp(),
     )
@@ -80,6 +83,7 @@ fn configure_failure_rolls_back_settings_and_keeps_runtime_state() {
     let previous = AppSettings {
         webhook_url: "https://old.example/hook".to_string(),
         include_scan_image: false,
+        update_channel: Some(UpdateChannel::Nightly),
     };
     save_settings(&settings, &previous).expect("seed settings");
     let mut pipeline = pipeline("scan.jsonl", &previous.webhook_url, false);
@@ -90,6 +94,7 @@ fn configure_failure_rolls_back_settings_and_keeps_runtime_state() {
         &mut pipeline,
         "https://new.example/hook",
         true,
+        Some(UpdateChannel::Stable),
         &cameras,
         stamp(),
         |_, _, _, _, _| Err(io::Error::other("boom")),

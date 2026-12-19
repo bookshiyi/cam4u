@@ -13,6 +13,7 @@ use std::time::Duration;
 use async_channel::Sender;
 use rust_i18n::t;
 
+use crate::settings::UpdateChannel;
 use crate::util::panic_message;
 
 /// 稳定渠道的清单：GitHub Release 的 `latest` 指针始终指向最新的正式版。
@@ -25,9 +26,6 @@ const DEFAULT_STABLE_MANIFEST: &str =
 const DEFAULT_NIGHTLY_MANIFEST: &str =
     "https://github.com/bookshiyi/cam4u/releases/download/nightly/latest.json";
 
-/// 用户选择的更新渠道保存在配置目录下的这个文件里。
-const CHANNEL_FILE: &str = "update-channel";
-
 /// 检查失败时让用户手动打开发布页。
 const STABLE_RELEASES_PAGE: &str = "https://github.com/bookshiyi/cam4u/releases";
 const NIGHTLY_RELEASE_PAGE: &str = "https://github.com/bookshiyi/cam4u/releases/tag/nightly";
@@ -37,20 +35,7 @@ const NIGHTLY_RELEASE_PAGE: &str = "https://github.com/bookshiyi/cam4u/releases/
 /// `stable` 只跟随正式 Release，`nightly` 跟随 main 的每日构建。
 /// 两个渠道的版本号不能直接比较（同为 `0.2.6` 的 nightly 在 semver 上小于
 /// 稳定版），所以切换渠道时客户端会强制安装目标渠道的最新版本。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UpdateChannel {
-    Stable,
-    Nightly,
-}
-
 impl UpdateChannel {
-    pub(crate) const fn key(self) -> &'static str {
-        match self {
-            Self::Stable => "stable",
-            Self::Nightly => "nightly",
-        }
-    }
-
     pub(crate) fn label(self) -> String {
         match self {
             Self::Stable => t!("update.channel_stable").to_string(),
@@ -62,14 +47,6 @@ impl UpdateChannel {
         match self {
             Self::Stable => STABLE_RELEASES_PAGE,
             Self::Nightly => NIGHTLY_RELEASE_PAGE,
-        }
-    }
-
-    pub(crate) fn from_key(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "stable" => Some(Self::Stable),
-            "nightly" => Some(Self::Nightly),
-            _ => None,
         }
     }
 }
@@ -172,63 +149,6 @@ fn resolve_manifest(channel: UpdateChannel, runtime_override: Option<&str>) -> R
 /// 最后回退到官方地址。
 pub(crate) fn manifest_for_channel(channel: UpdateChannel) -> ResolvedManifest {
     resolve_manifest(channel, runtime_manifest_override().as_deref())
-}
-
-fn channel_path() -> Option<std::path::PathBuf> {
-    dirs::config_dir().map(|directory| directory.join("cam4u").join(CHANNEL_FILE))
-}
-
-/// 读取用户保存的渠道；没有保存过或文件损坏时使用 `fallback`。
-pub(crate) fn load_channel_from(path: &std::path::Path, fallback: UpdateChannel) -> UpdateChannel {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|value| UpdateChannel::from_key(&value))
-        .unwrap_or(fallback)
-}
-
-pub(crate) fn load_channel() -> UpdateChannel {
-    channel_path()
-        .map(|path| load_channel_from(&path, build_channel()))
-        .unwrap_or_else(build_channel)
-}
-
-/// 保存用户选择的渠道。
-///
-/// 先写同目录临时文件再 rename：崩溃或断电不会留下半截偏好文件。
-pub(crate) fn save_channel_to(
-    path: &std::path::Path,
-    channel: UpdateChannel,
-) -> std::io::Result<()> {
-    let result = (|| -> std::io::Result<()> {
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let temp_path = path.with_extension("tmp");
-        if let Err(error) = std::fs::write(&temp_path, format!("{}\n", channel.key())) {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(error);
-        }
-        if let Err(error) = std::fs::rename(&temp_path, path) {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(error);
-        }
-        Ok(())
-    })();
-    result
-        .map_err(|error| std::io::Error::new(error.kind(), format!("{}: {error}", path.display())))
-}
-
-pub(crate) fn save_channel(channel: UpdateChannel) -> std::io::Result<()> {
-    let path = channel_path().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "system config directory is unavailable",
-        )
-    })?;
-    save_channel_to(&path, channel)
 }
 
 /// 启动后延迟多久再检查，避免和相机枚举、首帧渲染抢资源。
@@ -539,47 +459,6 @@ mod tests {
         assert!(should_prompt_update(false, Nightly, Stable, true));
         assert!(!should_prompt_update(false, Stable, Nightly, false));
         assert!(!should_prompt_update(false, Nightly, Stable, false));
-    }
-
-    #[test]
-    fn channel_file_round_trips_and_recovers_from_garbage() {
-        let dir =
-            std::env::temp_dir().join(format!("cam4u-update-channel-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("cam4u").join("update-channel");
-
-        // 文件不存在时使用调用方给出的默认渠道。
-        assert_eq!(
-            load_channel_from(&path, UpdateChannel::Stable),
-            UpdateChannel::Stable
-        );
-        assert_eq!(
-            load_channel_from(&path, UpdateChannel::Nightly),
-            UpdateChannel::Nightly
-        );
-
-        save_channel_to(&path, UpdateChannel::Nightly).unwrap();
-        assert_eq!(
-            load_channel_from(&path, UpdateChannel::Stable),
-            UpdateChannel::Nightly
-        );
-        assert!(!path.with_extension("tmp").exists());
-
-        // 覆盖写入走 rename，不残留旧内容。
-        save_channel_to(&path, UpdateChannel::Stable).unwrap();
-        assert_eq!(
-            load_channel_from(&path, UpdateChannel::Nightly),
-            UpdateChannel::Stable
-        );
-
-        // 损坏文件回落到调用方给出的默认渠道。
-        std::fs::write(&path, "not-a-channel").unwrap();
-        assert_eq!(
-            load_channel_from(&path, UpdateChannel::Nightly),
-            UpdateChannel::Nightly
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,14 +1,37 @@
 //! 应用级设置：持久化到本地数据目录，供启动时加载和设置对话框保存。
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::util::data_file_path;
+
+/// 更新渠道偏好；未保存过时由当前二进制的构建渠道决定。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateChannel {
+    Stable,
+    Nightly,
+}
+
+impl UpdateChannel {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Nightly => "nightly",
+        }
+    }
+
+    pub fn from_key(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "stable" => Some(Self::Stable),
+            "nightly" => Some(Self::Nightly),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AppSettings {
@@ -16,6 +39,8 @@ pub struct AppSettings {
     pub webhook_url: String,
     /// 推送扫码事件时是否附带当时相机的完整画面（PNG + base64）。
     pub include_scan_image: bool,
+    /// 用户显式选择的更新渠道；`None` 表示跟随当前构建渠道。
+    pub update_channel: Option<UpdateChannel>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +56,17 @@ pub enum WebhookUrlError {
 pub enum SaveSettingsError {
     InvalidUrl(WebhookUrlError),
     Io(io::Error),
+}
+
+/// 设置文件里的 JSON 结构；`update_channel` 可选，兼容只含 Webhook
+/// 字段的旧版 v1 文件。
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredSettings {
+    v: u32,
+    webhook_url: String,
+    include_scan_image: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    update_channel: Option<String>,
 }
 
 /// 设置文件位置：`CAM4U_SETTINGS` 优先，否则使用系统本地数据目录下的
@@ -58,26 +94,22 @@ pub fn load_settings(path: &Path) -> AppSettings {
 }
 
 fn parse_settings(text: &str) -> Result<AppSettings, String> {
-    let value: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| "settings must be a JSON object".to_string())?;
-    if object.get("v").and_then(Value::as_u64) != Some(1) {
+    let stored: StoredSettings = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    if stored.v != 1 {
         return Err("unsupported or missing settings version".to_string());
     }
-    let raw_url = object
-        .get("webhook_url")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing webhook_url".to_string())?;
     let webhook_url =
-        validate_webhook_url(raw_url).map_err(|_| "invalid webhook_url".to_string())?;
-    let include_scan_image = object
-        .get("include_scan_image")
-        .and_then(Value::as_bool)
-        .ok_or_else(|| "missing include_scan_image".to_string())?;
+        validate_webhook_url(&stored.webhook_url).map_err(|_| "invalid webhook_url".to_string())?;
+    let update_channel = match stored.update_channel {
+        Some(raw) => Some(
+            UpdateChannel::from_key(&raw).ok_or_else(|| "invalid update_channel".to_string())?,
+        ),
+        None => None,
+    };
     Ok(AppSettings {
         webhook_url,
-        include_scan_image,
+        include_scan_image: stored.include_scan_image,
+        update_channel,
     })
 }
 
@@ -92,66 +124,55 @@ pub fn save_app_settings(
     let next = AppSettings {
         webhook_url,
         include_scan_image,
+        update_channel: current.update_channel,
     };
     save_settings(path, &next).map_err(SaveSettingsError::Io)?;
     *current = next.clone();
     Ok(next)
 }
 
+/// 只更新更新渠道，保留同一设置文件里的 Webhook 配置。
+pub fn save_update_channel(path: &Path, channel: UpdateChannel) -> io::Result<AppSettings> {
+    let mut settings = load_settings(path);
+    settings.update_channel = Some(channel);
+    save_settings(path, &settings)?;
+    Ok(settings)
+}
+
 pub fn save_settings(path: &Path, settings: &AppSettings) -> io::Result<()> {
-    if let Some(parent) = path
+    let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let stored = StoredSettings {
+        v: 1,
+        webhook_url: settings.webhook_url.clone(),
+        include_scan_image: settings.include_scan_image,
+        update_channel: settings
+            .update_channel
+            .map(|channel| channel.key().to_string()),
+    };
+
+    // tempfile 在同目录创建唯一临时文件（Unix 默认 0600），persist 原子替换目标；
+    // 失败时 Drop 会自动清理临时文件。
+    let mut file = tempfile::Builder::new()
+        .prefix(".settings.")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    serde_json::to_writer(file.as_file_mut(), &stored).map_err(io::Error::other)?;
+    file.as_file_mut().write_all(b"\n")?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+
+    #[cfg(unix)]
     {
-        fs::create_dir_all(parent)?;
-    }
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "settings.json".to_string());
-    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    let temp_path = parent.join(format!(
-        ".{file_name}.{}.{timestamp}.{sequence}.tmp",
-        std::process::id()
-    ));
-
-    let result = (|| -> io::Result<()> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
+        if let Ok(directory) = fs::File::open(parent) {
+            let _ = directory.sync_all();
         }
-        let mut file = options.open(&temp_path)?;
-        let payload = json!({
-            "v": 1,
-            "webhook_url": settings.webhook_url,
-            "include_scan_image": settings.include_scan_image,
-        });
-        writeln!(file, "{payload}")?;
-        file.flush()?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp_path, path)?;
-        #[cfg(unix)]
-        {
-            if let Ok(directory) = fs::File::open(parent) {
-                let _ = directory.sync_all();
-            }
-        }
-        Ok(())
-    })();
-
-    if result.is_err() {
-        let _ = fs::remove_file(&temp_path);
     }
-    result
+    Ok(())
 }
 
 pub fn validate_webhook_url(input: &str) -> Result<String, WebhookUrlError> {

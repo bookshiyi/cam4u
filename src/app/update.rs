@@ -11,11 +11,11 @@ use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::{AnyElement, Context, SharedString, div, prelude::*, px, rgba};
 
 use super::Cam4uApp;
-use crate::domain::error::Issue;
+use crate::settings::UpdateChannel;
 use crate::ui::theme;
 use crate::update::{
-    AvailableUpdate, UpdateChannel, UpdateEvent, app_version, build_channel, load_channel, restart,
-    save_channel, spawn_check, spawn_install, updates_enabled,
+    AvailableUpdate, UpdateEvent, app_version, build_channel, restart, spawn_check, spawn_install,
+    updates_enabled,
 };
 use crate::util::format_bytes;
 use rust_i18n::t;
@@ -43,23 +43,23 @@ pub(crate) struct UpdateModel {
     pub status: UpdateStatus,
     pub info: Option<AvailableUpdate>,
     pub dialog_open: bool,
-    /// 用户选择的更新渠道；持久化在配置目录，重启后保留。
+    /// 用户选择的更新渠道；随应用设置持久化到 `settings.json`。
     pub channel: UpdateChannel,
     manual_check: bool,
 }
 
 impl UpdateModel {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(saved_channel: Option<UpdateChannel>) -> Self {
         Self {
             status: UpdateStatus::default(),
             info: None,
             dialog_open: false,
-            channel: load_channel(),
+            channel: saved_channel.unwrap_or_else(build_channel),
             manual_check: false,
         }
     }
 
-    fn is_busy(&self) -> bool {
+    pub(crate) fn is_busy(&self) -> bool {
         matches!(
             self.status,
             UpdateStatus::Checking | UpdateStatus::Downloading { .. } | UpdateStatus::Installed
@@ -110,32 +110,10 @@ impl Cam4uApp {
         self.listen_for_update_events(rx, cx);
     }
 
-    /// 切换更新渠道：保存选择，并立即按新渠道检查一次。
-    ///
-    /// 检查结果可能是一次“降级”（nightly → stable），所以不能用
-    /// `is_update_available()` 把它过滤掉；真正安装时按清单里的版本号精确安装。
-    pub(crate) fn set_update_channel(&mut self, channel: UpdateChannel, cx: &mut Context<Self>) {
-        if self.update.channel == channel || self.update.is_busy() {
-            return;
-        }
-
-        // debug 构建默认不检查更新，也不该改掉本机上正式版保存的渠道偏好。
-        let save_result = if !updates_enabled() {
-            log::debug!("update channel not persisted in debug build");
-            Ok(())
-        } else {
-            save_channel(channel)
-        };
+    /// 更新渠道保存成功后提交运行态；由应用设置对话框调用。
+    pub(crate) fn apply_update_channel(&mut self, channel: UpdateChannel) {
         self.update.channel = channel;
         self.update.info = None;
-        if let Err(error) = save_result {
-            self.report_issue(Issue::warning(
-                t!("update.channel_save_failed"),
-                t!("update.channel_save_failed_detail", error = error),
-            ));
-        }
-        // 手动检查会打开对话框，让用户看到目标渠道的版本号和“切换”说明。
-        self.start_update_check(true, cx);
     }
 
     fn listen_for_update_events(&self, rx: Receiver<UpdateEvent>, cx: &mut Context<Self>) {
@@ -514,7 +492,10 @@ pub(crate) fn update_dialog(model: &UpdateModel, cx: &mut Context<Cam4uApp>) -> 
                         .justify_between()
                         .gap_2()
                         .child(muted_text(&format!("cam4u {}", app_version())))
-                        .child(channel_selector(model, cx)),
+                        .child(muted_text(&t!(
+                            "update.current_channel",
+                            channel = model.channel.label()
+                        ))),
                 ),
         )
         .child(body)
@@ -532,37 +513,6 @@ pub(crate) fn update_dialog(model: &UpdateModel, cx: &mut Context<Cam4uApp>) -> 
         .justify_center()
         .child(card)
         .into_any_element()
-}
-
-/// 渠道切换：两个小按钮，当前渠道高亮。下载/安装期间禁用。
-fn channel_selector(model: &UpdateModel, cx: &mut Context<Cam4uApp>) -> AnyElement {
-    let mut row = div().flex().items_center().gap_1();
-    for (channel, id, tooltip) in [
-        (
-            UpdateChannel::Stable,
-            "update-channel-stable",
-            t!("update.channel_stable_hint"),
-        ),
-        (
-            UpdateChannel::Nightly,
-            "update-channel-nightly",
-            t!("update.channel_nightly_hint"),
-        ),
-    ] {
-        let mut button = Button::new(id)
-            .xsmall()
-            .label(channel.label())
-            .tooltip(tooltip);
-        if model.channel == channel {
-            button = button.primary();
-        }
-        row = row.child(button.disabled(model.is_busy()).on_click(cx.listener(
-            move |app, _, _, cx| {
-                app.set_update_channel(channel, cx);
-            },
-        )));
-    }
-    row.into_any_element()
 }
 
 fn release_page_button(channel: UpdateChannel, cx: &mut Context<Cam4uApp>) -> AnyElement {

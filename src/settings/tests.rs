@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::{Value, json};
 use std::fs;
 
 #[test]
@@ -15,6 +16,7 @@ fn saved_settings_round_trip() {
     let settings = AppSettings {
         webhook_url: "https://example.com/hooks/cam4u".to_string(),
         include_scan_image: true,
+        update_channel: Some(UpdateChannel::Nightly),
     };
     save_settings(&path, &settings).expect("save settings");
     assert_eq!(load_settings(&path), settings);
@@ -26,6 +28,7 @@ fn saved_settings_round_trip() {
         json!("https://example.com/hooks/cam4u")
     );
     assert_eq!(value["include_scan_image"], json!(true));
+    assert_eq!(value["update_channel"], json!("nightly"));
 }
 
 #[test]
@@ -100,6 +103,7 @@ fn saved_file_is_private_on_unix() {
         &AppSettings {
             webhook_url: "http://127.0.0.1:8765/hook".to_string(),
             include_scan_image: false,
+            update_channel: None,
         },
     )
     .expect("save settings");
@@ -136,6 +140,7 @@ fn save_app_settings_keeps_runtime_state_on_validation_or_io_failure() {
     let initial = AppSettings {
         webhook_url: "https://example.com/hook".to_string(),
         include_scan_image: true,
+        update_channel: Some(UpdateChannel::Nightly),
     };
     let mut current = initial.clone();
 
@@ -171,6 +176,83 @@ fn save_app_settings_keeps_runtime_state_on_validation_or_io_failure() {
         fs::read_dir(&blocking_parent).expect("read parent").count(),
         1,
         "failed save must remove its temporary file"
+    );
+}
+
+#[test]
+fn legacy_file_without_update_channel_loads_webhook_settings() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("settings.json");
+    fs::write(
+        &path,
+        r#"{"v":1,"webhook_url":"http://127.0.0.1:8765/hook","include_scan_image":true}"#,
+    )
+    .expect("write");
+    assert_eq!(
+        load_settings(&path),
+        AppSettings {
+            webhook_url: "http://127.0.0.1:8765/hook".to_string(),
+            include_scan_image: true,
+            update_channel: None,
+        }
+    );
+}
+
+#[test]
+fn invalid_update_channel_falls_back_to_defaults() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("settings.json");
+    for payload in [
+        r#"{"v":1,"webhook_url":"http://127.0.0.1:8765/hook","include_scan_image":true,"update_channel":"beta"}"#,
+        r#"{"v":1,"webhook_url":"http://127.0.0.1:8765/hook","include_scan_image":true,"update_channel":123}"#,
+    ] {
+        fs::write(&path, payload).expect("write");
+        assert_eq!(load_settings(&path), AppSettings::default(), "{payload}");
+    }
+}
+
+#[test]
+fn save_update_channel_preserves_webhook_settings() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("settings.json");
+    let initial = AppSettings {
+        webhook_url: "http://127.0.0.1:8765/hook".to_string(),
+        include_scan_image: true,
+        update_channel: Some(UpdateChannel::Stable),
+    };
+    save_settings(&path, &initial).expect("seed settings");
+
+    let saved = save_update_channel(&path, UpdateChannel::Nightly).expect("save channel");
+    assert_eq!(
+        saved,
+        AppSettings {
+            update_channel: Some(UpdateChannel::Nightly),
+            ..initial.clone()
+        }
+    );
+    assert_eq!(load_settings(&path), saved);
+    let value: Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("json");
+    assert_eq!(value["update_channel"], json!("nightly"));
+    assert_eq!(value["webhook_url"], json!("http://127.0.0.1:8765/hook"));
+    assert_eq!(value["include_scan_image"], json!(true));
+}
+
+#[test]
+fn save_app_settings_preserves_update_channel_preference() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("settings.json");
+    let mut current = AppSettings {
+        update_channel: Some(UpdateChannel::Nightly),
+        ..AppSettings::default()
+    };
+    let saved =
+        save_app_settings(&path, &mut current, "https://example.com/hook", true).expect("save");
+    assert_eq!(saved.update_channel, Some(UpdateChannel::Nightly));
+    assert_eq!(current, saved);
+    assert_eq!(
+        load_settings(&path).update_channel,
+        Some(UpdateChannel::Nightly)
     );
 }
 

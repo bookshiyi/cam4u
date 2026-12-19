@@ -12,8 +12,6 @@ update:
   switch_button: "Switch"
   current_channel: "Current channel: %{channel}"
   open_release_page: "Open releases"
-  channel_save_failed: "Update channel preference was not saved"
-  channel_save_failed_detail: "Write failed: %{error}. This session will still use the selected channel, but it will revert after a restart."
   channel_stable: "Stable"
   channel_nightly: "Nightly"
   channel_stable_hint: "Only receive official releases."

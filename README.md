@@ -406,19 +406,19 @@ run id），由 `build.yml` 在编译期通过 `CAM4U_BUILD_VERSION` 注入二�
 
 ### 自动更新
 
-应用启动后会在后台检查更新，有新版本时在左下角版本号旁出现更新按钮。更新对话框里
-可以在 **稳定版（stable）** 和 **每日构建（nightly）** 之间切换：
+应用启动后会在后台检查更新，有新版本时在左下角版本号旁出现更新按钮。在「应用设置」
+对话框里可以在 **稳定版（stable）** 和 **每日构建（nightly）** 之间切换：
 
 ```text
 stable  https://github.com/bookshiyi/cam4u/releases/latest/download/latest.json
 nightly https://github.com/bookshiyi/cam4u/releases/download/nightly/latest.json
 ```
 
-渠道选择保存在系统配置目录下的 `cam4u/update-channel`，重启后保留；没有保存过时
-跟随当前二进制的构建渠道（Nightly 安装包默认使用 nightly）。两个渠道的版本号不能直接比较（`0.2.6-nightly...` 在 semver 上低于 `0.2.6`），
+渠道选择与 Webhook 设置共用 `cam4u/settings.json`（`CAM4U_SETTINGS` 同样可覆盖路径），
+在「应用设置」里保存，重启后保留；没有保存过时跟随当前二进制的构建渠道（Nightly 安装包默认使用 nightly）。两个渠道的版本号不能直接比较（`0.2.6-nightly...` 在 semver 上低于 `0.2.6`），
 所以切换渠道时会按清单里的版本号精确安装目标渠道的最新版本，允许“降级”回到稳定版；
 同一渠道内仍然只在版本更高时提示更新。自动检查只提示真实升级，跨渠道的切换提示在用户
-主动检查或点击渠道时出现。手动从网页安装 nightly 但配置里已有 stable 时，仍按 stable
+主动检查或保存渠道切换时出现。手动从网页安装 nightly 但配置里已有 stable 时，仍按 stable
 检查并提示切回。
 
 清单由 `.github/packaging/publish/gen-update-manifest.py` 在发布流水线里生成，包含每个平台产物的下载地址和
@@ -480,7 +480,7 @@ src/
 │   └── app_metrics.rs      # 应用 FPS / CPU / GPU / RSS（Linux GPU 读 DRM fdinfo）
 ├── util.rs                 # 跨层小工具：环境变量、数据路径、字节格式化、panic 文案
 ├── update.rs               # 更新服务：清单、渠道、下载、校验、替换（不依赖 GPUI）
-├── settings.rs             # 应用设置持久化（webhook_url / include_scan_image）+ URL 校验/脱敏
+├── settings.rs             # 应用设置持久化（webhook_url / include_scan_image / update_channel）+ URL 校验/脱敏
 ├── settings/
 │   └── tests.rs            # 设置持久化/严格解析/URL 校验/脱敏测试
 ├── overlay.rs              # ROI 框 + 扫码标签叠加渲染（Webhook 图片 / 截图共用，resvg）
@@ -490,7 +490,7 @@ src/
 ├── test_service.rs         # 仅回环的本机测试服务：axum + /hook /events /events/<id>/image
 ├── app/                    # 应用编排 + GPUI 视图
 │   ├── mod.rs              # 应用编排、会话/指标/通知、生命周期
-│   ├── app_settings.rs     # 应用设置对话框（Webhook / 测试服务 / 完整画面开关）与保存
+│   ├── app_settings.rs     # 应用设置对话框（Webhook / 测试服务 / 完整画面开关 / 更新渠道）与保存
 │   ├── app_settings/
 │   │   └── tests.rs        # 设置保存/规范化/校验失败/配置失败回滚测试
 │   ├── registry.rs         # 设备发现差量 + 用户启用状态
@@ -513,7 +513,7 @@ src/
 │   ├── scan_log/
 │   │   └── tests.rs        # ScanLog JSONL/权限/退避/pending 上限/轮转测试
 │   ├── notices.rs          # 后台结果/错误 → GPUI Kit 通知（复用上游 toast）
-│   └── update.rs           # 更新状态、左下角入口、详情对话框
+│   └── update.rs           # 更新状态、左下角入口、更新详情对话框
 ├── ui/                     # 可复用展示组件，不反向依赖 app
 │   ├── metrics.rs          # 指标卡片、图表格式化
 │   └── theme.rs            # 配色常量

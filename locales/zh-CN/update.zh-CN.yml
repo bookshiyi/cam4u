@@ -12,8 +12,6 @@ update:
   switch_button: "切换"
   current_channel: "当前检查渠道：%{channel}"
   open_release_page: "打开发布页面"
-  channel_save_failed: "更新渠道偏好未能保存"
-  channel_save_failed_detail: "写入失败：%{error}。本次仍会使用所选渠道，但重启后会恢复。"
   channel_stable: "稳定版"
   channel_nightly: "每日构建"
   channel_stable_hint: "只接收正式版本发布。"
