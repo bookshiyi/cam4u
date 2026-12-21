@@ -8,7 +8,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gpui_kit::{Context, RenderImage, Window};
+use gpui_kit::{Context, Window};
 
 use super::Cam4uApp;
 use super::camera_tile::CameraTile;
@@ -17,7 +17,7 @@ use crate::capture::{recording_path, snapshot_path};
 use crate::domain::camera::{CameraId, CameraStatus};
 use crate::domain::detection::Detection;
 use crate::domain::error::{Issue, io_hint};
-use crate::domain::frame::swap_red_blue;
+use crate::domain::frame::{Frame, swap_red_blue};
 use crate::util::panic_message;
 use rust_i18n::t;
 
@@ -45,7 +45,7 @@ pub(super) fn consume_pending_retry(
 
 /// 一次「保存全部截图」的后台结果。
 ///
-/// PNG 编码和磁盘写入在后台线程完成，UI 线程只移交只读图像引用并展示结果，
+/// PNG 编码和磁盘写入在后台线程完成，UI 线程只移交共享源帧句柄并展示结果，
 /// 避免多台 4K 相机同时截图时卡住 GPUI 主线程。
 pub(crate) struct SnapshotReport {
     pub(crate) saved: usize,
@@ -63,12 +63,14 @@ impl SnapshotReport {
 
 /// 已从 UI 线程移交给后台线程的截图任务。
 ///
-/// `RenderImage` 的像素缓冲是只读的，且实现了 `Send + Sync`；后台线程持有
-/// `Arc` 即可读取，不需要在 UI 线程先复制整帧。
+/// 使用磁贴保留的完整分辨率源帧（像素是 `Arc`，UI 线程 `Clone` 只移动句柄），
+/// 不依赖预览纹理分辨率。后台线程编码 PNG 时仍需要一份 RGBA 整帧副本：
+/// 有检测时由 `annotated_png` 在内部构造，无检测时在后台线程显式复制源帧后
+/// 交换红蓝通道；源帧本身始终保持只读。
 struct SnapshotJob {
     camera: String,
     path: PathBuf,
-    image: Arc<RenderImage>,
+    frame: Frame,
     detections: Arc<Vec<Detection>>,
 }
 
@@ -295,12 +297,12 @@ impl Cam4uApp {
     }
 }
 
-/// 把磁贴当前画面移交给后台截图线程；没有画面时跳过。
+/// 把磁贴当前完整分辨率源帧移交给后台截图线程；没有画面时跳过。
 fn snapshot_job(tile: &CameraTile) -> Option<SnapshotJob> {
     Some(SnapshotJob {
         camera: tile.info.short_name().to_string(),
         path: snapshot_path(tile.info.index),
-        image: tile.image()?,
+        frame: tile.latest_frame()?,
         detections: tile.detections(),
     })
 }
@@ -334,31 +336,22 @@ fn write_snapshot_job(job: SnapshotJob) -> Result<PathBuf, Issue> {
     let SnapshotJob {
         camera,
         path,
-        image,
+        frame,
         detections,
     } = job;
-    let size = image.size(0);
-    let width = u32::try_from(size.width.0).map_err(|_| {
-        Issue::error(
-            t!("actions.invalid_size", camera = camera),
-            t!("actions.width", width = size.width.0).to_string(),
-        )
-    })?;
-    let height = u32::try_from(size.height.0).map_err(|_| {
-        Issue::error(
-            t!("actions.invalid_size", camera = camera),
-            t!("actions.height", height = size.height.0).to_string(),
-        )
-    })?;
-    let Some(bytes) = image.as_bytes(0) else {
+    if frame.width == 0 || frame.height == 0 || !frame.has_valid_pixels() {
         return Err(no_frame_issue(&camera));
-    };
+    }
+    // 源帧像素与采集/视觉共享且保持只读：有检测时 `annotated_png` 只读取 BGRA
+    // 输入并在内部构造 RGBA 副本；无检测时才在写入函数里复制一份像素做红蓝交换。
+    let Frame {
+        width,
+        height,
+        pixels,
+        ..
+    } = frame;
 
-    // 只保留编码需要的 BGRA 副本，尽早释放上一帧的 Arc。
-    let mut pixels = bytes.to_vec();
-    drop(image);
-
-    write_snapshot_png(&camera, width, height, &mut pixels, &detections, &path)?;
+    write_snapshot_png(&camera, width, height, &pixels, &detections, &path)?;
     Ok(path)
 }
 
@@ -366,7 +359,7 @@ fn write_snapshot_png(
     camera: &str,
     width: u32,
     height: u32,
-    pixels: &mut [u8],
+    pixels: &[u8],
     detections: &[Detection],
     path: &Path,
 ) -> Result<(), Issue> {
@@ -384,11 +377,13 @@ fn write_snapshot_png(
     // 先写临时文件再改名：进程在编码中途退出时不会留下截断的最终 PNG。
     let temp_path = path.with_extension("png.tmp");
     if detections.is_empty() {
-        // RenderImage 内部是 BGRA；PNG 需要 RGBA。交换在后台线程完成。
-        swap_red_blue(pixels);
+        // 源帧内部是 BGRA，PNG 需要 RGBA；在后台线程复制一份像素后再交换通道，
+        // 避免修改采集线程和其他消费者共享的源帧。
+        let mut rgba = pixels.to_vec();
+        swap_red_blue(&mut rgba);
         let save_result = image::save_buffer_with_format(
             &temp_path,
-            pixels,
+            &rgba,
             width,
             height,
             image::ColorType::Rgba8,
@@ -399,6 +394,7 @@ fn write_snapshot_png(
             return Err(image_write_issue(camera, path, error));
         }
     } else {
+        // `annotated_png` 只读取 BGRA 输入，并在内部完成 RGBA 转换与叠加绘制。
         let png = match crate::overlay::annotated_png(width, height, pixels, detections) {
             Ok(png) => png,
             Err(error) => {
@@ -471,7 +467,9 @@ fn snapshot_issue(saved: usize, failed: Vec<Issue>) -> Issue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{Frame as ImageFrame, RgbaImage};
+    use crate::capture::CameraSnapshot;
+    use crate::domain::camera::CameraInfo;
+    use crate::domain::recording::RecordingState;
 
     #[test]
     fn pending_retry_is_consumed_only_at_a_final_status() {
@@ -502,11 +500,10 @@ mod tests {
 
     fn test_snapshot_job(index: u32, path: PathBuf) -> SnapshotJob {
         let pixels = vec![0, 0, 255, 255];
-        let image = RgbaImage::from_raw(1, 1, pixels).expect("1x1 image");
         SnapshotJob {
             camera: format!("camera-{index}"),
             path,
-            image: Arc::new(RenderImage::new(vec![ImageFrame::new(image)])),
+            frame: Frame::from_bgra(1, 1, pixels, 30.0),
             detections: crate::domain::detection::empty_detections(),
         }
     }
@@ -560,9 +557,70 @@ mod tests {
     }
 
     #[test]
-    fn render_image_can_move_to_the_snapshot_writer() {
+    fn frame_can_move_to_the_snapshot_writer() {
         fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<gpui_kit::RenderImage>();
+        assert_send_sync::<Frame>();
+    }
+
+    #[test]
+    fn snapshot_job_saves_full_resolution_png_after_preview_is_staged_smaller() {
+        let info = CameraInfo::new("test", 0, "Test", "description", "", "index:0");
+        let mut tile = CameraTile::new(info, None);
+        assert!(snapshot_job(&tile).is_none());
+
+        let (width, height) = (640u32, 360u32);
+        let pixels = [0u8, 0, 255, 255].repeat(width as usize * height as usize);
+        tile.apply(CameraSnapshot {
+            status: CameraStatus::Streaming,
+            frame: Some(Frame::from_bgra(width, height, pixels, 30.0)),
+            detections: crate::domain::detection::empty_detections(),
+            recording: RecordingState::Idle,
+            capabilities: None,
+            issues: Vec::new(),
+            recording_reports: Vec::new(),
+        });
+        assert!(
+            tile.stage_preview_for_test(320, 180),
+            "preview should be staged at a smaller size than the source frame"
+        );
+
+        let mut job = snapshot_job(&tile).expect("tile has a full-resolution frame");
+        assert_eq!((job.frame.width, job.frame.height), (width, height));
+
+        let path = std::env::temp_dir().join(format!(
+            "cam4u-snapshot-fullres-{}-{:?}.png",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        job.path = path.clone();
+        write_snapshot_job(job).expect("write full-resolution snapshot");
+        let image = image::open(&path).expect("open snapshot").to_rgba8();
+        assert_eq!(image.dimensions(), (width, height));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn snapshot_job_reports_missing_source_frame() {
+        let info = CameraInfo::new("test", 0, "Test", "description", "", "index:0");
+        let tile = CameraTile::new(info, None);
+        assert!(snapshot_job(&tile).is_none());
+
+        // 即使绕过 snapshot_job，writer 也会把无效源帧转成失败报告而不是写出空文件。
+        let path = std::env::temp_dir().join(format!(
+            "cam4u-snapshot-missing-{}-{:?}.png",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let job = SnapshotJob {
+            camera: "test".to_string(),
+            path: path.clone(),
+            frame: Frame::from_bgra(0, 0, Vec::new(), 30.0),
+            detections: crate::domain::detection::empty_detections(),
+        };
+        let issue = write_snapshot_job(job).expect_err("missing frame must report an issue");
+        assert_eq!(issue.severity, crate::domain::error::Severity::Warning);
+        assert!(issue.hint.is_some());
+        assert!(!path.exists());
     }
 
     #[test]
@@ -600,6 +658,7 @@ mod tests {
         for chunk in pixels.as_chunks_mut::<4>().0 {
             chunk.copy_from_slice(&[128, 128, 128, 255]);
         }
+        let source = pixels.clone();
         let detection = Detection {
             rect: NormalizedRect {
                 x: 0.25,
@@ -618,8 +677,12 @@ mod tests {
             payload: Some("overlay".to_string()),
         };
 
-        write_snapshot_png("test", width, height, &mut pixels, &[detection], &path)
+        write_snapshot_png("test", width, height, &pixels, &[detection], &path)
             .expect("write annotated snapshot");
+        assert_eq!(
+            pixels, source,
+            "annotated snapshot must not modify source BGRA"
+        );
         let image = image::open(&path).expect("open snapshot").to_rgba8();
         assert_eq!(image.dimensions(), (width, height));
         let has_green = image.pixels().any(|pixel| {
@@ -638,12 +701,54 @@ mod tests {
             std::thread::current().id()
         ));
         // BGRA 红色（B=0, G=0, R=255）；R/B 交换后仍是 RGBA 红色。
-        let mut pixels = vec![0, 0, 255, 255];
+        let pixels = vec![0, 0, 255, 255];
+        let original = pixels.clone();
 
-        write_snapshot_png("test", 1, 1, &mut pixels, &[], &path).expect("write snapshot");
+        write_snapshot_png("test", 1, 1, &pixels, &[], &path).expect("write snapshot");
+        assert_eq!(
+            pixels, original,
+            "unannotated snapshot must not modify source BGRA"
+        );
         let image = image::open(&path).expect("open snapshot").to_rgba8();
         assert_eq!(image.get_pixel(0, 0).0, [255, 0, 0, 255]);
 
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn snapshot_job_with_detections_keeps_shared_source_pixels_untouched() {
+        use crate::domain::detection::{DetectionKind, NormalizedRect, ScanFormat};
+
+        let width = 8;
+        let height = 4;
+        let pixels = std::sync::Arc::new(vec![10u8; width as usize * height as usize * 4]);
+        let shared = std::sync::Arc::clone(&pixels);
+        let detection = Detection {
+            rect: NormalizedRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            },
+            quad: None,
+            kind: DetectionKind::QrCode,
+            format: Some(ScanFormat::QrCode),
+            payload: Some("shared".to_string()),
+        };
+        let path = std::env::temp_dir().join(format!(
+            "cam4u-snapshot-shared-{}-{:?}.png",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let job = SnapshotJob {
+            camera: "camera".to_string(),
+            path: path.clone(),
+            frame: Frame::from_bgra_arc(width, height, pixels, 30.0),
+            detections: std::sync::Arc::new(vec![detection]),
+        };
+
+        write_snapshot_job(job).expect("write snapshot with shared frame");
+        assert!(shared.iter().all(|&byte| byte == 10));
         let _ = std::fs::remove_file(path);
     }
 }

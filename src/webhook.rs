@@ -43,7 +43,7 @@ impl Default for Limits {
 struct PendingImage {
     width: u32,
     height: u32,
-    pixels: Vec<u8>,
+    pixels: Arc<Vec<u8>>,
     detections: Arc<Vec<Detection>>,
 }
 
@@ -248,7 +248,7 @@ impl Webhook {
             image_frame.map(|frame| PendingImage {
                 width: frame.width,
                 height: frame.height,
-                pixels: frame.pixels.clone(),
+                pixels: Arc::clone(&frame.pixels),
                 detections: Arc::clone(detections),
             })
         } else {
@@ -374,13 +374,18 @@ fn run_worker(shared: Arc<QueueShared>, timeout: Duration) {
 
         if job_is_current(&shared, job.epoch) {
             let encoded = job.image.as_ref().map(|image| {
-                overlay::annotated_png(image.width, image.height, &image.pixels, &image.detections)
-                    .map(|png| ScanImage {
-                        mime: "image/png".to_string(),
-                        width: image.width,
-                        height: image.height,
-                        data_base64: STANDARD.encode(png),
-                    })
+                overlay::annotated_png(
+                    image.width,
+                    image.height,
+                    image.pixels.as_slice(),
+                    &image.detections,
+                )
+                .map(|png| ScanImage {
+                    mime: "image/png".to_string(),
+                    width: image.width,
+                    height: image.height,
+                    data_base64: STANDARD.encode(png),
+                })
             });
             if let Some(Err(error)) = &encoded {
                 log::warn!(

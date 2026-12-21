@@ -1,7 +1,8 @@
 //! 视觉分析：使用 zxing-cpp 检测条形码/二维码，并返回四角框。
 //!
-//! 分析在工作线程中执行，采集线程只负责提交缩放后的灰度图，避免解码阻塞
-//! 取帧。结果通过「最新结果」邮箱回传，UI 每帧读取一次。
+//! 分析在工作线程中执行，采集线程只提交共享帧（`Arc` 像素句柄），
+//! 灰度化、缩放和解码都在工作线程完成，避免阻塞取帧。
+//! 结果通过「最新结果」邮箱回传，采集线程读取最新结果并随相机快照发布给 UI。
 
 mod decode;
 mod prepare;
@@ -23,13 +24,12 @@ pub fn analyze_with_formats(frame: &Frame, formats: ScanFormats) -> Vec<Detectio
     let Some(prepared) = prepare::Prepared::from_frame(frame) else {
         return Vec::new();
     };
-    analyze_prepared(&prepared, formats, false)
+    analyze_prepared(&prepared, formats)
 }
 
 pub(crate) fn analyze_prepared(
     prepared: &prepare::Prepared,
     formats: ScanFormats,
-    exhaustive: bool,
 ) -> Vec<Detection> {
-    decode::decode(prepared, formats, exhaustive)
+    decode::decode_full(prepared, &decode::Formats::new(formats), false)
 }

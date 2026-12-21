@@ -1,20 +1,24 @@
 //! 已解码的一帧画面。
 
+use std::sync::Arc;
+
 /// 一帧已解码为 BGRA8 的画面。
 ///
-/// 解码器可能输出 RGBA 或 BGRA（YUYV 的 SIMD 转换器直接输出 BGRA）；
-/// RGBA 路径在发布前统一转换为 GPUI `RenderImage` 所需的 BGRA 字节序，
-/// 截图导出 PNG 时再交换回 RGBA。
+/// 采集解码器统一直接输出 BGRA8，供 GPU 预览纹理、vision 灰度化和录像共享；
+/// `from_rgba` 仅保留给测试或外部 RGBA 输入，截图导出 PNG 时再交换回 RGBA。
 ///
 /// 检测结果不属于画面本身（分析是异步的，结果可能来自更早的一帧），
 /// 因此由 `CameraSnapshot` 单独携带，不放进 `Frame`。
-// 刻意不实现 `Clone` / `PartialEq`：帧包含完整像素缓冲，复制和比较成本都很高。
-#[derive(Debug)]
+///
+/// 像素缓冲放在 `Arc` 里：采集线程发布预览、提交视觉分析、Webhook 排队共享
+/// 同一份只读像素，`Clone` 只复制句柄。帧构造完成后不再修改像素，因此不需要
+/// `Arc::make_mut` 之类的写时复制；刻意不实现 `PartialEq`（比较整帧成本很高）。
+#[derive(Clone, Debug)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
     /// 紧凑排列的 BGRA8 像素，长度为 `width * height * 4`。
-    pub pixels: Vec<u8>,
+    pub pixels: Arc<Vec<u8>>,
     /// 采集侧的平滑帧率。
     pub capture_fps: f32,
 }
@@ -28,6 +32,11 @@ impl Frame {
 
     /// 从已经是 BGRA8 的像素构造帧（例如 YUYV 的 SIMD 转换器直接输出 BGRA）。
     pub fn from_bgra(width: u32, height: u32, pixels: Vec<u8>, capture_fps: f32) -> Self {
+        Self::from_bgra_arc(width, height, Arc::new(pixels), capture_fps)
+    }
+
+    /// 从共享的 BGRA8 缓冲构造帧，不复制像素。
+    pub fn from_bgra_arc(width: u32, height: u32, pixels: Arc<Vec<u8>>, capture_fps: f32) -> Self {
         debug_assert_eq!(Self::expected_pixel_len(width, height), Some(pixels.len()));
         Self {
             width,
@@ -80,16 +89,21 @@ mod tests {
 
     #[test]
     fn validates_bgra_buffer_size() {
-        let mut frame = Frame {
+        let frame = Frame {
             width: 2,
             height: 2,
-            pixels: vec![0; 16],
+            pixels: Arc::new(vec![0; 16]),
             capture_fps: 30.0,
         };
         assert!(frame.has_valid_pixels());
 
-        frame.pixels.pop();
-        assert!(!frame.has_valid_pixels());
+        let invalid = Frame {
+            width: 2,
+            height: 2,
+            pixels: Arc::new(vec![0; 15]),
+            capture_fps: 30.0,
+        };
+        assert!(!invalid.has_valid_pixels());
     }
 
     #[test]
@@ -108,14 +122,21 @@ mod tests {
     #[test]
     fn rgba_frames_are_converted_to_bgra() {
         let frame = Frame::from_rgba(1, 1, vec![255, 0, 0, 255], 30.0);
-        assert_eq!(frame.pixels, vec![0, 0, 255, 255]);
+        assert_eq!(frame.pixels.as_slice(), &[0, 0, 255, 255]);
         assert!(frame.has_valid_pixels());
     }
 
     #[test]
     fn bgra_frames_are_kept_as_is() {
         let frame = Frame::from_bgra(1, 1, vec![0, 0, 255, 255], 30.0);
-        assert_eq!(frame.pixels, vec![0, 0, 255, 255]);
+        assert_eq!(frame.pixels.as_slice(), &[0, 0, 255, 255]);
         assert!(frame.has_valid_pixels());
+    }
+
+    #[test]
+    fn cloning_a_frame_shares_the_pixel_buffer() {
+        let frame = Frame::from_bgra(1, 1, vec![0, 0, 255, 255], 30.0);
+        let cloned = frame.clone();
+        assert!(Arc::ptr_eq(&frame.pixels, &cloned.pixels));
     }
 }

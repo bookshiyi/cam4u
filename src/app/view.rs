@@ -348,7 +348,7 @@ impl Render for Cam4uApp {
         let infos = self.registry.sorted_infos();
 
         // 设置栏是否真正渲染，也决定相机会不会为它让出宽度。
-        let settings_tile = self.settings_tile();
+        let settings_open = self.settings_tile().is_some();
 
         // 相机画布使用绝对坐标做布局过渡；这里先算出内容区尺寸。
         let viewport = window.viewport_size();
@@ -356,9 +356,28 @@ impl Render for Cam4uApp {
             viewport.width.as_f32(),
             viewport.height.as_f32(),
             sidebar_width.as_f32(),
-            settings_tile.is_some(),
+            settings_open,
         );
 
+        // 在构建画面元素前，按目标布局显示尺寸（含 DPI）更新每个相机的动态预览纹理；
+        // 只有版本变化或显示尺寸变化时才上传，未绘制的中间帧不会创建纹理。
+        // 上传/创建失败时在所有磁贴借用结束后统一安排延迟重试，避免在借用
+        // self.cameras 期间再次触发渲染或修改应用状态。
+        let mut needs_preview_retry = false;
+        if !self.cameras.is_empty() {
+            let areas = {
+                let ids: Vec<_> = self.cameras.iter().map(|tile| &tile.info.id).collect();
+                let focus = self
+                    .focused
+                    .as_ref()
+                    .filter(|focused| ids.contains(focused));
+                super::camera_layout::tile_display_areas(&ids, focus, body_size)
+            };
+            for (tile, area) in self.cameras.iter_mut().zip(areas) {
+                needs_preview_retry |= tile.sync_preview(window, area.width, area.height, scale);
+            }
+        }
+        let settings_tile = self.settings_tile();
         let body = if self.cameras.is_empty() {
             empty_state(!self.registry.discovered().is_empty())
         } else {
@@ -374,6 +393,11 @@ impl Render for Cam4uApp {
         let settings_sidebar =
             settings_tile.map(|tile| settings_view(tile, &self.control_sliders, cx));
         let selector = (!infos.is_empty()).then(|| camera_selector(&infos, &self.registry, cx));
+        // 侧栏选择器还持有 `infos` 对注册表的借用；等它构造完成后才能再次
+        // 可变借用 `self` 来安排预览上传失败的延迟重试。
+        if needs_preview_retry {
+            self.schedule_preview_retry(cx);
+        }
         let recording_count = self.recording_count();
         let actions = sidebar_actions(
             SidebarStats {

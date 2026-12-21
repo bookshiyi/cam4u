@@ -5,6 +5,10 @@
 //! - 两者都固定使用 `gpui-fast` 后端，不能悄悄切回默认后端；
 //! - 已解析的 Kit crate 必须属于同一个 1.0.x 版本；
 //! - gpui-fast 系列必须同为 0.1.23+，且不能出现同名多版本（重复核心）。
+//! - `[patch.crates-io]` 的 `nokhwa` 与 `nokhwa-bindings-linux` 必须精确匹配
+//!   对应包名并指向各自 vendor 目录；vendor 版本与 Cargo.lock 唯一版本一致，
+//!   lock 条目不带 source/checksum（确认是本地 path 补丁），且 vendor 源码中
+//!   确实包含声明的修复。
 //!
 //! 迁移到 1.0 之前（0.13 + gpui-pre）这些测试会失败；升级后通过。
 //! 解析函数另外用 fixture 覆盖“旧版本被拒绝”的红灯路径和“1.0 被接受”的绿灯路径。
@@ -14,7 +18,8 @@
 //! `axum`/`tokio` 只能在 `src/test_service.rs`，`resvg` 只能在 `src/overlay.rs`，
 //! `url` 只能在 `src/settings.rs`，`base64` 只能在 webhook/test_service，
 //! `serde` 只能在 `src/domain/scan.rs` 与 `src/settings.rs`；`nokhwa` 只能留在
-//! `src/capture/`，`domain` 不得依赖 `nokhwa`/`gpui_kit`/`gpui_fps`）以及 `vendor/` 补丁版本。
+//! `src/capture/`，`domain` 不得依赖 `nokhwa`/`gpui_kit`/`gpui_fps`）以及 `vendor/`
+//! 补丁的包名映射、锁定版本、path 来源与修复内容。
 //! 其它 crate（含 `[dev-dependencies]`）通过 feature 合并重新启用 `gpui-pre`
 //! 时，官方 gpui 已经是 lock 里的可选依赖，lock 不会变化，这里也发现不了；
 //! 需要时用 `cargo tree -i gpui` 做人工核对。
@@ -77,6 +82,14 @@ fn lock_packages(lock: &str) -> BTreeMap<&str, Vec<&str>> {
         }
     }
     packages
+}
+
+/// 取出 Cargo.lock 中指定包名的所有 `[[package]]` 块。
+fn lock_package_blocks<'a>(lock: &'a str, name: &str) -> Vec<&'a str> {
+    lock.split("[[package]]")
+        .skip(1)
+        .filter(|block| lock_value(block, "name") == Some(name))
+        .collect()
 }
 
 fn lock_value<'a>(block: &'a str, key: &str) -> Option<&'a str> {
@@ -925,8 +938,9 @@ fn domain_does_not_depend_on_hardware_or_ui_crates() {
     }
 }
 
-/// Read `[package] version` from a Cargo manifest without pulling in a TOML parser.
-fn manifest_version(manifest: &str) -> &str {
+/// Read a string field from `[package]` without pulling in a TOML parser.
+fn manifest_package_field<'a>(manifest: &'a str, key: &str) -> Option<&'a str> {
+    let prefix = format!("{key} = \"");
     let mut in_package = false;
     for line in manifest.lines() {
         let line = line.trim();
@@ -934,30 +948,70 @@ fn manifest_version(manifest: &str) -> &str {
             in_package = line == "[package]";
             continue;
         }
-        if in_package
-            && let Some(rest) = line.strip_prefix("version = \"")
-            && let Some(version) = rest.split('"').next()
-        {
-            return version;
+        if in_package && let Some(rest) = line.strip_prefix(prefix.as_str()) {
+            return rest.split('"').next();
         }
     }
-    panic!("manifest [package] has no literal version");
+    None
 }
 
-/// True when `[patch.crates-io]` maps `nokhwa` to the vendored copy.
-fn patches_nokhwa_to_vendor(manifest: &str) -> bool {
+/// Read `[package] version` from a Cargo manifest without pulling in a TOML parser.
+fn manifest_version(manifest: &str) -> &str {
+    manifest_package_field(manifest, "version").expect("manifest [package] has no literal version")
+}
+
+/// True when `[patch.crates-io]` maps exactly `package` to `path`.
+fn patch_entry_is_path(manifest: &str, package: &str, path: &str) -> bool {
     let mut in_patch = false;
+    let expected_path = format!("path = \"{path}\"");
     for line in manifest.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.starts_with('[') {
             in_patch = line == "[patch.crates-io]";
             continue;
         }
-        if in_patch && line.starts_with("nokhwa") && line.contains("vendor/nokhwa") {
+        if !in_patch {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() == package && value.contains(&expected_path) {
             return true;
         }
     }
     false
+}
+
+/// True when `[patch.crates-io]` maps exactly `nokhwa` to the vendored copy.
+fn patches_nokhwa_to_vendor(manifest: &str) -> bool {
+    patch_entry_is_path(manifest, "nokhwa", "vendor/nokhwa")
+}
+
+/// Return the brace-balanced body of `fn <name>(...)` from cleaned source.
+fn function_body<'a>(source: &'a str, name: &str) -> &'a str {
+    let needle = format!("fn {name}(");
+    let start = source
+        .find(&needle)
+        .unwrap_or_else(|| panic!("function {name} not found"));
+    let open = source[start..]
+        .find('{')
+        .map(|offset| start + offset)
+        .unwrap_or_else(|| panic!("function {name} has no body"));
+    let mut depth = 0usize;
+    for (offset, character) in source[open..].char_indices() {
+        match character {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[open..=open + offset];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("function {name} has unbalanced braces");
 }
 
 #[test]
@@ -967,6 +1021,48 @@ fn vendor_patch_detection_ignores_comments() {
     ));
     assert!(!patches_nokhwa_to_vendor(
         "# see vendor/nokhwa/README.cam4u.md\n[dependencies]\nnokhwa = \"0.10\"\n"
+    ));
+}
+
+#[test]
+fn nokhwa_bindings_patch_line_does_not_satisfy_nokhwa_patch() {
+    let manifest =
+        "[patch.crates-io]\nnokhwa-bindings-linux = { path = \"vendor/nokhwa-bindings-linux\" }\n";
+    assert!(
+        !patches_nokhwa_to_vendor(manifest),
+        "nokhwa-bindings-linux must not be treated as the nokhwa patch"
+    );
+    assert!(
+        patch_entry_is_path(
+            manifest,
+            "nokhwa-bindings-linux",
+            "vendor/nokhwa-bindings-linux"
+        ),
+        "the exact bindings-linux package key must be detected"
+    );
+}
+
+#[test]
+fn vendor_patch_detection_requires_exact_package_keys() {
+    assert!(patch_entry_is_path(
+        "[patch.crates-io]\nnokhwa = { path = \"vendor/nokhwa\" }\n",
+        "nokhwa",
+        "vendor/nokhwa"
+    ));
+    assert!(patch_entry_is_path(
+        "[patch.crates-io]\nnokhwa-bindings-linux = { path = \"vendor/nokhwa-bindings-linux\" }\n",
+        "nokhwa-bindings-linux",
+        "vendor/nokhwa-bindings-linux"
+    ));
+    assert!(!patch_entry_is_path(
+        "[patch.crates-io]\nnokhwa-bindings-linux = { path = \"vendor/nokhwa-bindings-linux\" }\n",
+        "nokhwa",
+        "vendor/nokhwa"
+    ));
+    assert!(!patch_entry_is_path(
+        "[patch.crates-io]\nnokhwa = { path = \"vendor/nokhwa-bindings-linux\" }\n",
+        "nokhwa",
+        "vendor/nokhwa"
     ));
 }
 
@@ -988,10 +1084,117 @@ fn vendored_nokhwa_matches_the_locked_version() {
         "vendor/nokhwa drifted from Cargo.lock; re-vendor the exact upstream version"
     );
 
+    let blocks = lock_package_blocks(&lock, "nokhwa");
+    assert_eq!(blocks.len(), 1, "nokhwa must appear once in Cargo.lock");
+    assert!(
+        lock_value(blocks[0], "source").is_none(),
+        "patched nokhwa must resolve from the local path, not a registry source"
+    );
+    assert!(
+        lock_value(blocks[0], "checksum").is_none(),
+        "patched nokhwa must not carry a registry checksum"
+    );
+
     // The patch is only justified by the AVFoundation frame-rate filter fix.
     let backend = read_repo_file("vendor/nokhwa/src/backends/capture/avfoundation.rs");
     assert!(
         backend.contains("x.format() == fourcc"),
         "the vendored AVFoundation filter fix is missing"
     );
+}
+
+#[test]
+fn vendored_nokhwa_bindings_linux_matches_the_locked_version() {
+    let manifest = read_repo_file("Cargo.toml");
+    assert!(
+        patch_entry_is_path(
+            &manifest,
+            "nokhwa-bindings-linux",
+            "vendor/nokhwa-bindings-linux"
+        ),
+        "the V4L2 bytesused fix must stay applied through the exact vendor patch key"
+    );
+
+    let vendor = read_repo_file("vendor/nokhwa-bindings-linux/Cargo.toml");
+    let vendored = manifest_version(&vendor);
+    assert_eq!(
+        manifest_package_field(&vendor, "license"),
+        Some("Apache-2.0"),
+        "vendored nokhwa-bindings-linux must keep its Apache-2.0 license declaration"
+    );
+    let license_path = repo_root().join("vendor/nokhwa-bindings-linux/LICENSE");
+    let license = fs::read_to_string(&license_path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", license_path.display()));
+    assert!(
+        license.contains("Apache License") && license.contains("Version 2.0"),
+        "vendored nokhwa-bindings-linux must ship its upstream Apache-2.0 LICENSE"
+    );
+    let lock = read_repo_file("Cargo.lock");
+    let packages = lock_packages(&lock);
+    let locked = single_version(&packages, "nokhwa-bindings-linux")
+        .expect("nokhwa-bindings-linux is locked");
+    assert_eq!(
+        vendored, locked,
+        "vendor/nokhwa-bindings-linux drifted from Cargo.lock; re-vendor the exact upstream version"
+    );
+    assert_eq!(locked, "0.1.4", "the vendored patch targets upstream 0.1.4");
+
+    let blocks = lock_package_blocks(&lock, "nokhwa-bindings-linux");
+    assert_eq!(
+        blocks.len(),
+        1,
+        "nokhwa-bindings-linux must appear once in Cargo.lock"
+    );
+    assert!(
+        lock_value(blocks[0], "source").is_none(),
+        "patched nokhwa-bindings-linux must resolve from the local path"
+    );
+    assert!(
+        lock_value(blocks[0], "checksum").is_none(),
+        "patched nokhwa-bindings-linux must not carry a registry checksum"
+    );
+
+    // Scope function checks to the Linux `mod internal`, otherwise the
+    // non-Linux `todo!()` stubs would match the same function names.
+    let raw = read_repo_file("vendor/nokhwa-bindings-linux/src/lib.rs");
+    let linux_source = raw
+        .split_once("#[cfg(not(target_os = \"linux\"))]")
+        .map(|(linux, _)| linux)
+        .expect("vendor bindings must have a non-Linux fallback module marker");
+    let source = strip_comments_and_strings(linux_source);
+    for function in ["frame", "frame_raw"] {
+        let body = function_body(&source, function);
+        assert!(
+            body.contains("truncate_to_bytesused(data, meta.bytesused)"),
+            "{function}() must truncate V4L2 frames to bytesused"
+        );
+    }
+
+    let clamp = function_body(&source, "truncate_to_bytesused");
+    assert!(
+        clamp.contains("usize::try_from(bytesused)"),
+        "truncate_to_bytesused must convert bytesused with bounds checks"
+    );
+    assert!(
+        clamp.contains(".min(data.len())"),
+        "truncate_to_bytesused must clamp bytesused to the actual data length"
+    );
+    assert!(
+        clamp.contains("&data[..len]"),
+        "truncate_to_bytesused must slice only the clamped prefix"
+    );
+
+    let readme = read_repo_file("vendor/nokhwa-bindings-linux/README.cam4u.md");
+    for expected in [
+        "bytesused",
+        "truncate_to_bytesused",
+        "no-arena-buffer",
+        "Stream",
+        "Apache-2.0",
+    ] {
+        assert!(
+            readme.contains(expected),
+            "vendor README.cam4u.md must document {expected}"
+        );
+    }
 }

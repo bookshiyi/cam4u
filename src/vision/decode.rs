@@ -3,7 +3,7 @@
 //! 使用上游四角定位，再拟合成真正的旋转矩形，并在一维码上扩展高度：
 //! - 解码成功时返回文本 + 旋转矩形；
 //! - `return_errors(true)` 时，上游也会返回“检测到但解码失败”的位置，
-//!   这样低清晰度画面仍然可以画出绿色 ROI。
+//!   这样低清晰度画面仍然可以画出黄色候选 ROI。
 
 use zxingcpp::{BarcodeFormat, Binarizer, EanAddOnSymbol, ImageFormat, ImageView, PointI, read};
 
@@ -20,52 +20,134 @@ use crate::util::debug_detections;
 /// 多码画面、误检候选都需要留出余量。
 const MAX_SYMBOLS: i32 = 8;
 
-/// 返回合并/去重后的检测框；失败时返回空列表。
-///
-/// 这是一个面向“多相机 demo”的高召回实现：先用默认的局部平均二值化器
-/// 扫描；如果检测到候选但全部解码失败，再换全局直方图和固定阈值各试一次。
-///
-/// `exhaustive` 为 `true` 时，即使连候选都没有，也会把所有二值化器试一遍。
-/// 工作线程会周期性触发这种深度扫描，兼顾日常帧率和极难场景的召回率。
-pub(super) fn decode(
-    prepared: &Prepared,
-    formats: ScanFormats,
-    exhaustive: bool,
-) -> Vec<Detection> {
-    let formats = formats_for(formats);
+/// 已解析的码制列表（固定大小数组，避免每次扫描分配 `Vec`）。
+pub(super) struct Formats {
+    items: [BarcodeFormat; ScanFormat::ALL.len()],
+    len: usize,
+}
+
+impl Formats {
+    pub(super) fn new(formats: ScanFormats) -> Self {
+        let mut items = [BarcodeFormat::QRCode; ScanFormat::ALL.len()];
+        let mut len = 0;
+        for format in formats.iter() {
+            items[len] = to_zxing(format);
+            len += 1;
+        }
+        Self { items, len }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn as_slice(&self) -> &[BarcodeFormat] {
+        &self.items[..self.len]
+    }
+}
+
+/// zxing 扫描参数；快速路径与完整高召回路径共用同一套二值化/旋转/反色开关，
+/// 只在 `try_harder`、`try_denoise` 和最大符号数上不同。
+#[derive(Clone, Copy)]
+struct ScanConfig {
+    try_harder: bool,
+    try_denoise: bool,
+    max_number_of_symbols: i32,
+}
+
+/// 常规帧快速路径：单符号、浅难度，清晰码/1D 可快速命中。
+const FAST_SCAN: ScanConfig = ScanConfig {
+    try_harder: false,
+    try_denoise: false,
+    max_number_of_symbols: 1,
+};
+
+/// 难码/多码完整路径：保留多码、去噪和更强的扫描能力。
+const FULL_SCAN: ScanConfig = ScanConfig {
+    try_harder: true,
+    try_denoise: true,
+    max_number_of_symbols: MAX_SYMBOLS,
+};
+
+pub(super) fn has_valid_payload(detections: &[Detection]) -> bool {
+    detections
+        .iter()
+        .any(|detection| detection.payload.is_some())
+}
+
+/// 快速扫描：只跑默认二值化器与浅难度配置，适合常规帧和清晰码。
+pub(super) fn decode_fast(prepared: &Prepared, formats: &Formats) -> Vec<Detection> {
     if formats.is_empty() {
         return Vec::new();
     }
+    let Some(view) = image_view(prepared) else {
+        return Vec::new();
+    };
+    merge_detections(scan(
+        prepared,
+        &view,
+        formats.as_slice(),
+        Binarizer::LocalAverage,
+        FAST_SCAN,
+    ))
+}
 
-    let width = prepared.width();
-    let height = prepared.height();
-    let Ok(view) = ImageView::from_slice(
-        prepared.luma(),
-        width as i32,
-        height as i32,
-        ImageFormat::Lum,
-    ) else {
+/// 完整高召回扫描。
+///
+/// `exhaustive == false`（常规完整扫描）：
+/// 先扫描局部平均二值化器；有有效解码直接返回，连候选都没有也直接返回；
+/// 只有检测到候选却全部解码失败时，才依次尝试全局直方图和固定阈值，
+/// 遇到第一个有效解码即返回，否则保留候选更多的一组。
+///
+/// `exhaustive == true`（周期性深度扫描）：
+/// 局部平均、全局直方图和固定阈值三个二值化器全部运行，并用
+/// [`merge_detections`] 合并去重，保证只在替代二值化器下可见的码/候选也能保留。
+pub(super) fn decode_full(
+    prepared: &Prepared,
+    formats: &Formats,
+    exhaustive: bool,
+) -> Vec<Detection> {
+    if formats.is_empty() {
+        return Vec::new();
+    }
+    let Some(view) = image_view(prepared) else {
         return Vec::new();
     };
 
-    let mut best = scan(prepared, &view, &formats, Binarizer::LocalAverage);
-    if best.iter().any(|detection| detection.payload.is_some()) {
+    let mut scan_binarizer =
+        |binarizer| scan(prepared, &view, formats.as_slice(), binarizer, FULL_SCAN);
+    decode_full_with(exhaustive, &mut scan_binarizer)
+}
+
+/// [`decode_full`] 的二值化器调度与结果合并逻辑；把扫描器作为参数便于测试。
+fn decode_full_with(
+    exhaustive: bool,
+    scan_binarizer: &mut impl FnMut(Binarizer) -> Vec<Detection>,
+) -> Vec<Detection> {
+    let best = scan_binarizer(Binarizer::LocalAverage);
+    if exhaustive {
+        let mut all = best;
+        for binarizer in [Binarizer::GlobalHistogram, Binarizer::FixedThreshold] {
+            all.extend(scan_binarizer(binarizer));
+        }
+        return merge_detections(all);
+    }
+
+    if has_valid_payload(&best) {
         return merge_detections(best);
     }
 
     // 一个候选都没有时，普通帧直接返回，避免每台相机在空场景下始终跑三遍；
     // 周期性深度扫描会继续尝试其他二值化器，照顾低对比度等极端场景。
-    if best.is_empty() && !exhaustive {
+    if best.is_empty() {
         return Vec::new();
     }
 
     // 检测到候选却解不出内容：换其他二值化器再试，尽量把内容读出来。
+    let mut best = best;
     for binarizer in [Binarizer::GlobalHistogram, Binarizer::FixedThreshold] {
-        let alternative = scan(prepared, &view, &formats, binarizer);
-        if alternative
-            .iter()
-            .any(|detection| detection.payload.is_some())
-        {
+        let alternative = scan_binarizer(binarizer);
+        if has_valid_payload(&alternative) {
             return merge_detections(alternative);
         }
         if alternative.len() > best.len() {
@@ -74,6 +156,18 @@ pub(super) fn decode(
     }
 
     merge_detections(best)
+}
+
+fn image_view(prepared: &Prepared) -> Option<ImageView<'_>> {
+    let width = prepared.width();
+    let height = prepared.height();
+    ImageView::from_slice(
+        prepared.luma(),
+        width as i32,
+        height as i32,
+        ImageFormat::Lum,
+    )
+    .ok()
 }
 
 /// 合并重叠的检测结果。
@@ -85,7 +179,7 @@ pub(super) fn decode(
 ///
 /// 这里优先保留已解码、面积更大的框，丢弃与其重叠的候选/重复框；
 /// 互不重叠的多个条码仍会全部保留。
-fn merge_detections(mut detections: Vec<Detection>) -> Vec<Detection> {
+pub(super) fn merge_detections(mut detections: Vec<Detection>) -> Vec<Detection> {
     detections.sort_by(|left, right| {
         right
             .payload
@@ -174,22 +268,23 @@ fn scan(
     view: &ImageView<'_>,
     formats: &[BarcodeFormat],
     binarizer: Binarizer,
+    config: ScanConfig,
 ) -> Vec<Detection> {
     let width = prepared.width();
     let height = prepared.height();
     let reader = read()
         .formats(formats)
         .binarizer(binarizer)
-        .try_harder(true)
+        .try_harder(config.try_harder)
         .try_rotate(true)
         .try_invert(true)
         .try_downscale(true)
-        .try_denoise(true)
+        .try_denoise(config.try_denoise)
         .ean_add_on_symbol(EanAddOnSymbol::Read)
         .return_errors(true)
         // demo 优先保证小/远一维码也能读出来；单行结果仍要通过码制校验。
         .min_line_count(1)
-        .max_number_of_symbols(MAX_SYMBOLS);
+        .max_number_of_symbols(config.max_number_of_symbols);
 
     let Ok(barcodes) = reader.from(view) else {
         return Vec::new();
@@ -284,9 +379,10 @@ fn normalize_point(point: PointI, width: u32, height: u32) -> NormalizedPoint {
     )
 }
 
-/// 把选中的码制转换成 zxing-cpp 的格式列表。
+/// 把选中的码制转换成 zxing-cpp 的格式列表（测试辅助；运行时使用 [`Formats`] 避免分配）。
+#[cfg(test)]
 fn formats_for(formats: ScanFormats) -> Vec<BarcodeFormat> {
-    formats.iter().map(to_zxing).collect()
+    Formats::new(formats).as_slice().to_vec()
 }
 
 fn to_zxing(format: ScanFormat) -> BarcodeFormat {
@@ -485,5 +581,124 @@ mod tests {
         let merged = merge_detections(vec![left, right]);
 
         assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn exhaustive_scan_runs_all_binarizers_and_merges_unique_results() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let merged = decode_full_with(true, &mut |binarizer| {
+            calls.borrow_mut().push(binarizer);
+            match binarizer {
+                Binarizer::LocalAverage => vec![
+                    detection(0.05, 0.05, 0.2, 0.2, Some("LOCAL")),
+                    detection(0.4, 0.4, 0.2, 0.2, None),
+                ],
+                Binarizer::GlobalHistogram => vec![
+                    detection(0.05, 0.05, 0.2, 0.2, Some("LOCAL")),
+                    detection(0.6, 0.05, 0.2, 0.2, Some("HIST")),
+                ],
+                Binarizer::FixedThreshold => {
+                    vec![detection(0.05, 0.6, 0.2, 0.2, Some("FIXED"))]
+                }
+                Binarizer::BoolCast => Vec::new(),
+            }
+        });
+
+        assert_eq!(
+            *calls.borrow(),
+            vec![
+                Binarizer::LocalAverage,
+                Binarizer::GlobalHistogram,
+                Binarizer::FixedThreshold,
+            ],
+            "exhaustive scan must try every binarizer even when LocalAverage decodes"
+        );
+        assert_eq!(
+            merged.len(),
+            4,
+            "duplicate LOCAL box must be deduplicated: {merged:?}"
+        );
+        let payloads: Vec<_> = merged.iter().filter_map(|d| d.payload.as_deref()).collect();
+        assert!(payloads.contains(&"LOCAL"));
+        assert!(payloads.contains(&"HIST"));
+        assert!(payloads.contains(&"FIXED"));
+        assert!(
+            merged
+                .iter()
+                .any(|d| d.payload.is_none() && (d.rect.x - 0.4).abs() < 1e-6),
+            "candidate only visible under LocalAverage must be retained: {merged:?}"
+        );
+    }
+
+    #[test]
+    fn non_exhaustive_scan_stops_early_on_local_average_payload_or_empty() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let decoded = decode_full_with(false, &mut |binarizer| {
+            calls.borrow_mut().push(binarizer);
+            vec![detection(0.05, 0.05, 0.2, 0.2, Some("LOCAL"))]
+        });
+        assert_eq!(*calls.borrow(), vec![Binarizer::LocalAverage]);
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].payload.as_deref(), Some("LOCAL"));
+
+        let calls = std::cell::RefCell::new(Vec::new());
+        let empty = decode_full_with(false, &mut |binarizer| {
+            calls.borrow_mut().push(binarizer);
+            Vec::new()
+        });
+        assert!(empty.is_empty());
+        assert_eq!(*calls.borrow(), vec![Binarizer::LocalAverage]);
+    }
+
+    #[test]
+    fn non_exhaustive_scan_retries_candidates_and_keeps_richer_results() {
+        // 局部平均只有候选（解码失败），全局直方图解出内容：遇到第一个有效结果即返回。
+        let calls = std::cell::RefCell::new(Vec::new());
+        let decoded = decode_full_with(false, &mut |binarizer| {
+            calls.borrow_mut().push(binarizer);
+            match binarizer {
+                Binarizer::LocalAverage => vec![detection(0.4, 0.4, 0.2, 0.2, None)],
+                Binarizer::GlobalHistogram => vec![detection(0.05, 0.05, 0.2, 0.2, Some("HIST"))],
+                Binarizer::FixedThreshold => vec![detection(0.6, 0.6, 0.2, 0.2, Some("FIXED"))],
+                Binarizer::BoolCast => Vec::new(),
+            }
+        });
+        assert_eq!(
+            *calls.borrow(),
+            vec![Binarizer::LocalAverage, Binarizer::GlobalHistogram],
+            "non-exhaustive scan should stop at the first valid alternative"
+        );
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].payload.as_deref(), Some("HIST"));
+
+        // 所有二值化器都只有候选：全部尝试，并保留候选更多的结果。
+        let calls = std::cell::RefCell::new(Vec::new());
+        let candidates = decode_full_with(false, &mut |binarizer| {
+            calls.borrow_mut().push(binarizer);
+            match binarizer {
+                Binarizer::LocalAverage => vec![detection(0.05, 0.05, 0.2, 0.2, None)],
+                Binarizer::GlobalHistogram => vec![
+                    detection(0.05, 0.05, 0.2, 0.2, None),
+                    detection(0.6, 0.6, 0.2, 0.2, None),
+                ],
+                Binarizer::FixedThreshold => vec![detection(0.3, 0.3, 0.1, 0.1, None)],
+                Binarizer::BoolCast => Vec::new(),
+            }
+        });
+        assert_eq!(
+            *calls.borrow(),
+            vec![
+                Binarizer::LocalAverage,
+                Binarizer::GlobalHistogram,
+                Binarizer::FixedThreshold,
+            ]
+        );
+        assert_eq!(candidates.len(), 2);
+        assert!(
+            candidates
+                .iter()
+                .any(|d| (d.rect.x - 0.6).abs() < 1e-6 && (d.rect.y - 0.6).abs() < 1e-6),
+            "richer candidate set should be kept: {candidates:?}"
+        );
     }
 }

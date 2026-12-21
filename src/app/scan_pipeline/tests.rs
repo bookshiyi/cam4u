@@ -132,12 +132,7 @@ fn gray_frame(width: u32, height: u32) -> Frame {
     for pixel in chunks {
         pixel.copy_from_slice(&[120, 130, 140, 255]);
     }
-    Frame {
-        width,
-        height,
-        pixels,
-        capture_fps: 30.0,
-    }
+    Frame::from_bgra(width, height, pixels, 30.0)
 }
 
 fn wait_webhook_idle(pipeline: &ScanPipeline) {

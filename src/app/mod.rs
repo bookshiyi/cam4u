@@ -25,8 +25,8 @@ mod update;
 mod view;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Local;
@@ -56,6 +56,143 @@ use rust_i18n::t;
 
 /// 等待采集会话真正关闭的上限；超时后解除 `reaping` 锁定并提示用户。
 const REAP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 预览/UI 刷新的最小间隔（约 60Hz），用于合并高频快照通知。
+const SNAPSHOT_RENDER_INTERVAL: Duration = Duration::from_millis(16);
+
+/// 预览纹理上传/创建失败后的延迟重试间隔；与快照刷新节流保持同一量级。
+const PREVIEW_RETRY_INTERVAL: Duration = Duration::from_millis(16);
+
+/// 相机采集邮箱的独立句柄。
+///
+/// 采集会话被移除（例如设备掉线或用户关闭相机）后，后台采集线程仍可能
+/// 写入最后的错误/录像收尾结果。唤醒任务持有这个句柄，脏条目也随集合
+/// 持有它，因此 UI 取走脏条目时不再依赖 `sessions` 或磁贴仍然存在。
+///
+/// `generation` 对应创建该会话时分配的单调递增代数；旧会话迟到的唤醒
+/// 仍可交付 issues / 录像收尾结果，但不能把旧帧或旧状态写到新会话磁贴上。
+#[derive(Clone)]
+struct SnapshotMailbox {
+    generation: u64,
+    take: Arc<dyn Fn() -> CameraSnapshot + Send + Sync>,
+}
+
+impl SnapshotMailbox {
+    fn new<M>(
+        generation: u64,
+        mailbox: Arc<M>,
+        take: impl Fn(&M) -> CameraSnapshot + Send + Sync + 'static,
+    ) -> Self
+    where
+        M: Send + Sync + 'static,
+    {
+        Self {
+            generation,
+            take: Arc::new(move || take(mailbox.as_ref())),
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn take(&self) -> CameraSnapshot {
+        (self.take)()
+    }
+}
+
+/// 多个相机任务共享的脏相机集合与单槽唤醒通道。
+///
+/// 每个相机采集唤醒把 `(id, 代数, 邮箱句柄)` 记入集合（同一会话重复唤醒
+/// 会合并，不同代数分别保留以免旧会话最后的 issues / 录像结果被新会话
+/// 的唤醒覆盖），并尝试唤醒 UI 一次；UI 批量取走所有脏条目的最新快照并
+/// 统一通知一次，即使相机会话或磁贴已经移除，也不丢失其中的诊断和录像
+/// 收尾结果。旧代数条目不会覆盖新代数条目。
+struct SnapshotWake {
+    dirty: Mutex<BTreeMap<(CameraId, u64), SnapshotMailbox>>,
+    wake: async_channel::Sender<()>,
+}
+
+impl SnapshotWake {
+    fn new(wake: async_channel::Sender<()>) -> Self {
+        Self {
+            dirty: Mutex::new(BTreeMap::new()),
+            wake,
+        }
+    }
+
+    fn mark(&self, id: CameraId, mailbox: SnapshotMailbox) {
+        {
+            let mut dirty = self.dirty.lock().unwrap_or_else(|error| error.into_inner());
+            let key = (id, mailbox.generation());
+            // 同一代重复唤醒合并；若同键已有更新（防御性检查），旧代数也不能覆盖。
+            let should_replace = dirty
+                .get(&key)
+                .is_none_or(|existing| existing.generation() <= mailbox.generation());
+            if should_replace {
+                dirty.insert(key, mailbox);
+            }
+        }
+        // 容量为 1：已有待处理唤醒时直接合并，UI 稍后会读取完整脏集合。
+        let _ = self.wake.try_send(());
+    }
+
+    fn take_dirty(&self) -> Vec<(CameraId, SnapshotMailbox)> {
+        let mut dirty = self.dirty.lock().unwrap_or_else(|error| error.into_inner());
+        std::mem::take(&mut *dirty)
+            .into_iter()
+            .map(|((id, _generation), mailbox)| (id, mailbox))
+            .collect()
+    }
+}
+
+/// 预览上传失败后的延迟重试槽位。
+///
+/// 同一时刻只安排一个后台定时器，多个相机同时失败或反复渲染时不会叠加
+/// 定时任务；定时器到点释放槽位并触发下一次渲染，失败时再重新申请。
+#[derive(Default)]
+struct PreviewRetry {
+    scheduled: bool,
+}
+
+impl PreviewRetry {
+    fn claim(&mut self) -> bool {
+        if self.scheduled {
+            return false;
+        }
+        self.scheduled = true;
+        true
+    }
+
+    fn complete(&mut self) {
+        self.scheduled = false;
+    }
+
+    #[cfg(test)]
+    fn is_scheduled(&self) -> bool {
+        self.scheduled
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SnapshotNotify {
+    Now,
+    Schedule(Duration),
+}
+
+fn snapshot_notify_action(last: Option<Instant>, now: Instant) -> SnapshotNotify {
+    match last {
+        None => SnapshotNotify::Now,
+        Some(last) => {
+            let elapsed = now.saturating_duration_since(last);
+            if elapsed >= SNAPSHOT_RENDER_INTERVAL {
+                SnapshotNotify::Now
+            } else {
+                SnapshotNotify::Schedule(SNAPSHOT_RENDER_INTERVAL - elapsed)
+            }
+        }
+    }
+}
 
 pub struct Cam4uApp {
     pub(crate) cameras: Vec<CameraTile>,
@@ -125,6 +262,18 @@ pub struct Cam4uApp {
     pub(crate) snapshot_in_flight: bool,
     /// 上一次设备枚举是否失败；只在状态变化时提示，避免每 2 秒重复弹出。
     enumeration_failed: bool,
+    /// 相机快照合并唤醒：后台相机任务标记脏相机，UI 单任务批量应用。
+    snapshot_wake: Arc<SnapshotWake>,
+    /// 各 CameraId 当前活跃会话的相机快照代数。
+    session_generations: BTreeMap<CameraId, u64>,
+    /// 单调递增的会话代数分配器；每次成功启动新会话都会获得新值。
+    next_session_generation: u64,
+    /// 上次因快照更新触发通知的时间；用于按显示刷新率节流。
+    last_snapshot_notify: Option<Instant>,
+    /// 是否已经安排了延迟通知任务，避免节流期间重复 spawn。
+    snapshot_notify_scheduled: bool,
+    /// 预览纹理上传失败后的延迟重试调度状态。
+    preview_retry: PreviewRetry,
 }
 
 impl Cam4uApp {
@@ -136,6 +285,8 @@ impl Cam4uApp {
             settings.webhook_enabled,
             settings.include_scan_image,
         );
+        let (snapshot_wake_tx, snapshot_wake_rx) = async_channel::bounded(1);
+        let snapshot_wake = Arc::new(SnapshotWake::new(snapshot_wake_tx));
         let mut app = Self {
             cameras: Vec::new(),
             sessions: BTreeMap::new(),
@@ -168,6 +319,12 @@ impl Cam4uApp {
             recording_saved: RecordingSavedTotals::default(),
             snapshot_in_flight: false,
             enumeration_failed: false,
+            snapshot_wake,
+            session_generations: BTreeMap::new(),
+            next_session_generation: 0,
+            last_snapshot_notify: None,
+            snapshot_notify_scheduled: false,
+            preview_retry: PreviewRetry::default(),
         };
         if let Some(error) = webhook_start_error {
             app.pending_notices.push_back(Issue::warning(
@@ -267,10 +424,30 @@ impl Cam4uApp {
             }
         }
 
+        // 所有相机的快照唤醒合并到这一条 UI 任务：每次批量取走脏相机的最新快照，
+        // 统一应用并最多触发一次通知/渲染。
+        cx.spawn(async move |this, cx| {
+            while snapshot_wake_rx.recv().await.is_ok() {
+                if this
+                    .update(cx, |app, cx| app.drain_camera_snapshots(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            log::debug!("camera snapshot task stopped");
+        })
+        .detach();
+
         // 启动后延迟检查更新；debug 构建默认跳过，避免开发时覆盖本地二进制。
         app.start_update_check(false, cx);
 
         app
+    }
+
+    fn allocate_session_generation(&mut self) -> u64 {
+        self.next_session_generation = self.next_session_generation.wrapping_add(1).max(1);
+        self.next_session_generation
     }
 
     fn start_camera(&mut self, info: CameraInfo, cx: &mut Context<Self>) {
@@ -298,29 +475,28 @@ impl Cam4uApp {
             self.preferred_formats.get(&info.id).copied(),
         ) {
             Ok((session, wake_rx)) => {
-                let mailbox = session.mailbox().clone();
                 let metrics = session.metrics().clone();
                 let id = info.id.clone();
                 if self.preferred_formats.contains_key(&id) {
                     // 启动时先不做修正；等会话真正出流并发布能力后再对齐一次。
                     self.preference_fix_pending.insert(id.clone());
                 }
+                let generation = self.allocate_session_generation();
+                self.session_generations.insert(id.clone(), generation);
+                let snapshot_mailbox =
+                    SnapshotMailbox::new(generation, Arc::clone(session.mailbox()), |mailbox| {
+                        mailbox.take()
+                    });
                 self.sessions.insert(id.clone(), session);
                 self.cameras.push(CameraTile::new(info, Some(metrics)));
 
-                // 每个相机一个轻量任务：被唤醒后取走邮箱里的最新一帧。
+                // 每个相机一个轻量任务：持有邮箱句柄，只标记脏相机并合并唤醒 UI；
+                // 真正读取邮箱、应用快照与观察扫码事件由 UI 单任务统一批量完成。
                 // 通道在会话 Drop、采集线程退出后自动关闭，任务随之结束。
-                cx.spawn(async move |this, cx| {
+                let snapshot_wake = Arc::clone(&self.snapshot_wake);
+                cx.spawn(async move |_this, _cx| {
                     while wake_rx.recv().await.is_ok() {
-                        let snapshot = mailbox.take();
-                        if this
-                            .update(cx, |app, cx| {
-                                app.apply_snapshot(&id, &mailbox, snapshot, cx)
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
+                        snapshot_wake.mark(id.clone(), snapshot_mailbox.clone());
                     }
                 })
                 .detach();
@@ -328,47 +504,129 @@ impl Cam4uApp {
             Err(error) => {
                 let issue = error.issue();
                 issue.log();
+                // 失败会话没有可接收快照的活跃代数，确保旧代数不会被误用。
+                self.session_generations.remove(&info.id);
                 // 致命错误只显示在磁贴内，避免和通知面板重复展示同一条错误。
                 self.cameras.push(CameraTile::failed(info, issue));
             }
         }
         // 新相机可能作为焦点布局的次要画面加入。
-        self.sync_thumbnail_modes(cx);
+        self.sync_thumbnail_modes();
     }
 
-    fn apply_snapshot(
+    /// 批量取走当前所有脏相机的最新快照并统一应用。
+    ///
+    /// 每个脏条目自带邮箱句柄：即使对应的会话/磁贴已被移除，也会先取出
+    /// 快照并消费其中的 issues 和录像收尾结果，避免后台最后的通知丢失。
+    /// 所有条目的结果合并成一次渲染通知请求（仍按约 60Hz 节流）。
+    fn drain_camera_snapshots(&mut self, cx: &mut Context<Self>) {
+        let dirty = self.snapshot_wake.take_dirty();
+        if dirty.is_empty() {
+            return;
+        }
+        let needs_render = self.drain_snapshot_batch(dirty, |app, id, snapshot| {
+            app.apply_snapshot(id, snapshot, cx)
+        });
+        if needs_render {
+            self.request_snapshot_render(cx);
+        }
+    }
+
+    /// 消费一批脏快照：任何代数都先交付 issues / 录像收尾结果，只有代数与
+    /// 当前活跃会话一致且磁贴仍存在的快照才交给 `apply` 更新磁贴。
+    ///
+    /// 返回值表示本批是否产生了需要重新渲染的状态变化；抽成不依赖 GPUI
+    /// `Context` 的辅助函数，便于测试完整走一遍生产 drain 路径。
+    fn drain_snapshot_batch<F>(
         &mut self,
-        id: &CameraId,
-        mailbox: &Arc<CameraMailbox>,
-        mut snapshot: CameraSnapshot,
-        cx: &mut Context<Self>,
-    ) {
-        // 采集线程已经记录过这些日志，这里只负责交给 UI。即使相机会话已经被
-        // 移除，也要先取出这些一次性消息（尤其退出收尾的录像结果），再决定
-        // 是否把快照状态写入当前磁贴。
-        let had_issues = !snapshot.issues.is_empty();
+        dirty: Vec<(CameraId, SnapshotMailbox)>,
+        mut apply: F,
+    ) -> bool
+    where
+        F: FnMut(&mut Self, &CameraId, CameraSnapshot) -> bool,
+    {
+        let mut needs_render = false;
+        for (id, mailbox) in dirty {
+            let mut snapshot = mailbox.take();
+            needs_render |= self.apply_snapshot_pending(&mut snapshot);
+            let active_generation = self.session_generations.get(&id).copied();
+            if active_generation == Some(mailbox.generation()) && self.tile_index(&id).is_some() {
+                needs_render |= apply(self, &id, snapshot);
+            }
+        }
+        needs_render
+    }
+
+    /// 预览纹理上传/创建失败后安排一次延迟重渲染，保证没有新快照到达时也能
+    /// 重试暂存字节或源帧；同一槽位已占用时合并，避免反复渲染叠加定时任务。
+    pub(crate) fn schedule_preview_retry(&mut self, cx: &mut Context<Self>) {
+        if !self.preview_retry.claim() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PREVIEW_RETRY_INTERVAL).await;
+            let _ = this.update(cx, |app, cx| {
+                app.preview_retry.complete();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 先消费快照里的诊断与录像收尾结果；与磁贴是否存在无关。
+    fn apply_snapshot_pending(&mut self, snapshot: &mut CameraSnapshot) -> bool {
+        let mut needs_render = false;
+        // 采集线程已经记录过这些日志，这里只负责交给 UI。
         for issue in std::mem::take(&mut snapshot.issues) {
             self.show_issue(issue);
+            needs_render = true;
         }
         if !snapshot.recording_reports.is_empty() {
             self.pending_recording_reports
                 .extend(std::mem::take(&mut snapshot.recording_reports));
             // 磁贴可能刚好被移除；仍要触发一次渲染来展示已经保存的录像。
-            cx.notify();
+            needs_render = true;
         }
-        if had_issues {
-            cx.notify();
-        }
+        needs_render
+    }
 
-        // 旧会话的快照任务可能在新会话启动后才被调度；只接受当前会话邮箱的
-        // 其余状态，避免覆盖新磁贴。
-        if !is_current_mailbox(self.sessions.get(id).map(CaptureSession::mailbox), mailbox) {
-            log::debug!("camera {}: ignored stale session state", id);
-            return;
+    /// 按约 60Hz 节流快照驱动的渲染通知；节流期间安排一次延迟通知，
+    /// 保证最后一帧状态与通知不会丢失。
+    fn request_snapshot_render(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        match snapshot_notify_action(self.last_snapshot_notify, now) {
+            SnapshotNotify::Now => {
+                self.last_snapshot_notify = Some(now);
+                cx.notify();
+            }
+            SnapshotNotify::Schedule(delay) => {
+                if self.snapshot_notify_scheduled {
+                    return;
+                }
+                self.snapshot_notify_scheduled = true;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(delay).await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.snapshot_notify_scheduled = false;
+                        app.last_snapshot_notify = Some(Instant::now());
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
         }
+    }
 
+    /// 把快照应用到仍存在的磁贴并观察扫码事件；issues/录像收尾结果已由
+    /// [`Self::apply_snapshot_pending`] 在磁贴存在性检查之前消费。
+    fn apply_snapshot(
+        &mut self,
+        id: &CameraId,
+        snapshot: CameraSnapshot,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(index) = self.tile_index(id) else {
-            return;
+            return false;
         };
 
         // 预览采集的识别结果由 ScanPipeline 内单一生产者跟踪（含黄框 ROI），
@@ -415,7 +673,7 @@ impl Cam4uApp {
             }
         }
 
-        let applied = self.cameras[index].apply(snapshot, cx);
+        let applied = self.cameras[index].apply(snapshot);
         if let Some(issue) = applied.issue {
             self.report_issue(issue);
         }
@@ -428,7 +686,7 @@ impl Cam4uApp {
             && actions::consume_pending_retry(&status, &mut self.pending_retries, id)
         {
             self.retry_camera(id, cx);
-            return;
+            return true;
         }
 
         // 会话真正出流并拿到能力后，用实际打开的格式修正用户偏好，避免下次
@@ -451,7 +709,7 @@ impl Cam4uApp {
             let capabilities = self.tile(id).and_then(CameraTile::capabilities).cloned();
             self.control_sliders.sync(id, capabilities.as_deref(), cx);
         }
-        cx.notify();
+        true
     }
 
     pub(crate) fn tile(&self, device: &CameraId) -> Option<&CameraTile> {
@@ -575,11 +833,12 @@ impl Cam4uApp {
         self.control_sliders.remove_camera(device);
         self.pending_retries.remove(device);
         self.preference_fix_pending.remove(device);
+        self.session_generations.remove(device);
         self.scan.remove_camera(device);
 
         if let Some(index) = self.tile_index(device) {
             let mut tile = self.cameras.remove(index);
-            tile.release(cx);
+            tile.release();
         }
 
         if self.focused.as_ref() == Some(device) {
@@ -624,18 +883,18 @@ impl Cam4uApp {
         self.layout_previous_focus = self.focused.take();
         self.focused = focused;
         self.layout_animation = self.layout_animation.wrapping_add(1);
-        self.sync_thumbnail_modes(cx);
+        self.sync_thumbnail_modes();
         cx.notify();
     }
 
     /// 把“当前哪些相机是次要缩略画面”同步给磁贴。
     ///
-    /// 缩略图只在焦点布局下生成；回到网格时释放，避免常驻小图。
-    fn sync_thumbnail_modes(&mut self, cx: &mut Context<Self>) {
+    /// 缩略图只在焦点布局下生成；回到网格时恢复按网格显示尺寸上传。
+    fn sync_thumbnail_modes(&mut self) {
         let focused = self.focused.clone();
         for tile in &mut self.cameras {
             let secondary = focused.as_ref().is_some_and(|id| id != &tile.info.id);
-            tile.set_thumbnail_mode(secondary, cx);
+            tile.set_thumbnail_mode(secondary);
         }
     }
 
@@ -975,11 +1234,6 @@ fn observes_snapshot(snapshot: &CameraSnapshot, observing: bool) -> bool {
     observing && snapshot.frame.is_some()
 }
 
-/// 快照是否来自当前仍在应用的采集会话。
-fn is_current_mailbox(current: Option<&Arc<CameraMailbox>>, expected: &Arc<CameraMailbox>) -> bool {
-    current.is_some_and(|current| Arc::ptr_eq(current, expected))
-}
-
 /// 仅当设备当前登记的回收令牌与回调携带的令牌一致时才消费它。
 fn take_reap_token(
     reaping: &mut BTreeMap<CameraId, Arc<CameraMailbox>>,
@@ -994,42 +1248,276 @@ fn take_reap_token(
     }
     matches
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::domain::frame::Frame;
+    use crate::domain::recording::RecordingState;
 
-    fn snapshot(frame: Option<Frame>) -> CameraSnapshot {
+    fn snapshot_mailbox_with(generation: u64, snapshot: CameraSnapshot) -> SnapshotMailbox {
+        let slot = Arc::new(Mutex::new(Some(snapshot)));
+        SnapshotMailbox::new(generation, slot, |slot| {
+            slot.lock()
+                .unwrap()
+                .take()
+                .expect("snapshot mailbox drained once")
+        })
+    }
+
+    fn empty_snapshot() -> CameraSnapshot {
         CameraSnapshot {
-            status: CameraStatus::Streaming,
-            frame,
+            status: CameraStatus::Connecting,
+            frame: None,
             detections: crate::domain::detection::empty_detections(),
-            recording: crate::domain::recording::RecordingState::Idle,
+            recording: RecordingState::Idle,
             capabilities: None,
             issues: Vec::new(),
             recording_reports: Vec::new(),
         }
     }
 
-    fn frame() -> Frame {
-        Frame::from_bgra(1, 1, vec![0; 4], 30.0)
+    fn test_app() -> Cam4uApp {
+        let (scan, webhook_error) = ScanPipeline::new(
+            std::env::temp_dir().join(format!("cam4u-app-test-{}.log", std::process::id())),
+            "",
+            false,
+            false,
+        );
+        assert!(webhook_error.is_none());
+        let (wake_tx, _wake_rx) = async_channel::bounded(1);
+        Cam4uApp {
+            cameras: Vec::new(),
+            sessions: BTreeMap::new(),
+            reaping: BTreeMap::new(),
+            preferred_formats: BTreeMap::new(),
+            pending_retries: BTreeSet::new(),
+            preference_fix_pending: BTreeSet::new(),
+            registry: CameraRegistry::new(),
+            focused: None,
+            layout_previous_focus: None,
+            layout_animation: 0,
+            settings: None,
+            scan_formats: ScanFormats::default(),
+            scan,
+            scan_log_error_reported: false,
+            test_service: None,
+            app_settings_window: None,
+            app_settings_opening: false,
+            main_window_handle: None,
+            frames: Arc::new(AtomicU64::new(0)),
+            summary_history: MetricsHistory::new(),
+            fps_monitor: None,
+            sidebar_width: None,
+            sidebar_scale: None,
+            control_sliders: ControlSliders::default(),
+            update: update::UpdateModel::new(None),
+            pending_notices: VecDeque::new(),
+            pending_snapshot_reports: VecDeque::new(),
+            pending_recording_reports: VecDeque::new(),
+            recording_saved: RecordingSavedTotals::default(),
+            snapshot_in_flight: false,
+            enumeration_failed: false,
+            snapshot_wake: Arc::new(SnapshotWake::new(wake_tx)),
+            session_generations: BTreeMap::new(),
+            next_session_generation: 0,
+            last_snapshot_notify: None,
+            snapshot_notify_scheduled: false,
+            preview_retry: PreviewRetry::default(),
+        }
+    }
+
+    #[test]
+    fn snapshot_wake_coalesces_duplicate_cameras_and_drains_all_dirty_ids() {
+        let (tx, rx) = async_channel::bounded(1);
+        let wake = SnapshotWake::new(tx);
+        let first = CameraId::from("cam0");
+        let second = CameraId::from("cam1");
+
+        wake.mark(first.clone(), snapshot_mailbox_with(1, empty_snapshot()));
+        wake.mark(first.clone(), snapshot_mailbox_with(1, empty_snapshot()));
+        wake.mark(second.clone(), snapshot_mailbox_with(1, empty_snapshot()));
+
+        // 容量 1 的唤醒通道只保留一个待处理信号，但脏映射保留所有相机。
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+        let drained = wake.take_dirty();
+        assert_eq!(
+            drained.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            vec![&first, &second]
+        );
+        assert!(wake.take_dirty().is_empty());
+
+        // 清空后可以再次唤醒。
+        wake.mark(first, snapshot_mailbox_with(1, empty_snapshot()));
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn snapshot_wake_keeps_old_generation_pending_without_overwriting_newer() {
+        let (tx, _rx) = async_channel::bounded(1);
+        let wake = SnapshotWake::new(tx);
+        let id = CameraId::from("cam0");
+
+        let mut newer = empty_snapshot();
+        newer.status = CameraStatus::Streaming;
+        let mut older = empty_snapshot();
+        older.status = CameraStatus::Error(Issue::error("old session", "stopped"));
+
+        // 新会话先唤醒，随后旧会话迟到唤醒：两者都保留，以便消费旧会话的
+        // issues / 录像结果，但旧代数不能覆盖新代数的脏条目。
+        wake.mark(id.clone(), snapshot_mailbox_with(2, newer));
+        wake.mark(id.clone(), snapshot_mailbox_with(1, older));
+
+        let drained = wake.take_dirty();
+        assert_eq!(drained.len(), 2);
+        let snapshots: BTreeMap<u64, CameraStatus> = drained
+            .into_iter()
+            .map(|(drained_id, mailbox)| {
+                assert_eq!(drained_id, id);
+                (mailbox.generation(), mailbox.take().status)
+            })
+            .collect();
+        assert_eq!(
+            snapshots.get(&1),
+            Some(&CameraStatus::Error(Issue::error("old session", "stopped")))
+        );
+        assert_eq!(snapshots.get(&2), Some(&CameraStatus::Streaming));
+    }
+
+    #[test]
+    fn removed_camera_still_delivers_pending_issues_and_recording_reports() {
+        let mut app = test_app();
+        let id = CameraId::from("cam0");
+        let mut snapshot = empty_snapshot();
+        snapshot.issues.push(Issue::warning(
+            "camera removed while reporting",
+            "late issue detail",
+        ));
+        snapshot.recording_reports.push(RecordingSummary {
+            path: std::env::temp_dir().join("cam4u-late-recording.mkv"),
+            frames: 42,
+            dropped: 0,
+            duration: Duration::from_secs(2),
+            bytes: 4096,
+        });
+
+        // 只有唤醒任务/脏条目持有邮箱：会话与磁贴都已移除。
+        app.snapshot_wake
+            .mark(id.clone(), snapshot_mailbox_with(7, snapshot));
+        assert!(app.sessions.is_empty());
+        assert!(app.tile(&id).is_none());
+
+        let dirty = app.snapshot_wake.take_dirty();
+        assert_eq!(dirty.len(), 1);
+        let needs_render = app.drain_snapshot_batch(dirty, |_, _, _| {
+            panic!("missing tile must not receive a snapshot")
+        });
+        assert!(needs_render);
+        assert_eq!(app.pending_notices.len(), 1);
+        assert_eq!(app.pending_recording_reports.len(), 1);
+        assert_eq!(app.pending_recording_reports[0].frames, 42);
+    }
+
+    #[test]
+    fn stale_generation_delivers_pending_but_never_applies_to_a_new_tile() {
+        let mut app = test_app();
+        let id = CameraId::from("cam0");
+        let info = CameraInfo::new(id.clone(), 0, "Test", "description", "", "index:0");
+        app.cameras.push(CameraTile::new(info, None));
+        app.session_generations.insert(id.clone(), 2);
+
+        let mut stale = empty_snapshot();
+        stale.status = CameraStatus::Error(Issue::error("old session", "stale"));
+        stale.frame = Some(Frame::from_bgra(2, 2, vec![1u8; 2 * 2 * 4], 30.0));
+        stale
+            .issues
+            .push(Issue::warning("stale session issue", "must still be shown"));
+        stale.recording_reports.push(RecordingSummary {
+            path: std::env::temp_dir().join("cam4u-stale-recording.mkv"),
+            frames: 9,
+            dropped: 0,
+            duration: Duration::from_secs(1),
+            bytes: 1024,
+        });
+
+        // 旧会话迟到唤醒：当前磁贴已属于新会话代数。
+        app.snapshot_wake
+            .mark(id.clone(), snapshot_mailbox_with(1, stale));
+        let dirty = app.snapshot_wake.take_dirty();
+        let needs_render = app.drain_snapshot_batch(dirty, |app, id, snapshot| {
+            let index = app.tile_index(id).expect("active tile exists");
+            app.cameras[index].apply(snapshot);
+            true
+        });
+        assert!(
+            needs_render,
+            "pending issues and reports still need a render"
+        );
+        assert_eq!(app.pending_notices.len(), 1);
+        assert_eq!(app.pending_recording_reports.len(), 1);
+        assert_eq!(app.pending_recording_reports[0].frames, 9);
+        let tile = app.tile(&id).expect("new session tile");
+        assert_eq!(tile.status(), &CameraStatus::Connecting);
+        assert!(!tile.has_image(), "old frame must not be applied");
+
+        // 新会话代数的快照正常应用到磁贴。
+        let mut fresh = empty_snapshot();
+        fresh.status = CameraStatus::Streaming;
+        fresh.frame = Some(Frame::from_bgra(3, 2, vec![2u8; 3 * 2 * 4], 30.0));
+        app.snapshot_wake
+            .mark(id.clone(), snapshot_mailbox_with(2, fresh));
+        let dirty = app.snapshot_wake.take_dirty();
+        let needs_render = app.drain_snapshot_batch(dirty, |app, id, snapshot| {
+            let index = app.tile_index(id).expect("active tile exists");
+            app.cameras[index].apply(snapshot);
+            true
+        });
+        assert!(needs_render);
+        let tile = app.tile(&id).expect("new session tile");
+        assert_eq!(tile.status(), &CameraStatus::Streaming);
+        let frame = tile.latest_frame().expect("new frame applied");
+        assert_eq!((frame.width, frame.height), (3, 2));
+    }
+
+    #[test]
+    fn preview_retry_slot_coalesces_and_reopens_after_timer_fires() {
+        let mut retry = PreviewRetry::default();
+        assert!(retry.claim());
+        assert!(retry.is_scheduled());
+        assert!(!retry.claim(), "a pending timer must coalesce retries");
+        retry.complete();
+        assert!(!retry.is_scheduled());
+        assert!(retry.claim());
+    }
+
+    #[test]
+    fn snapshot_notify_is_throttled_to_display_interval() {
+        let base = Instant::now();
+        assert_eq!(snapshot_notify_action(None, base), SnapshotNotify::Now);
+        assert_eq!(
+            snapshot_notify_action(Some(base), base + Duration::from_millis(4)),
+            SnapshotNotify::Schedule(Duration::from_millis(12))
+        );
+        assert_eq!(
+            snapshot_notify_action(Some(base), base + SNAPSHOT_RENDER_INTERVAL),
+            SnapshotNotify::Now
+        );
+        assert_eq!(
+            snapshot_notify_action(Some(base), base + Duration::from_millis(100)),
+            SnapshotNotify::Now
+        );
     }
 
     #[test]
     fn stale_detections_without_a_new_frame_are_not_observed() {
-        assert!(!observes_snapshot(&snapshot(None), true));
-        assert!(observes_snapshot(&snapshot(Some(frame())), true));
-        assert!(!observes_snapshot(&snapshot(Some(frame())), false));
-    }
-
-    #[test]
-    fn only_the_current_session_mailbox_is_accepted() {
-        let first = Arc::new(CameraMailbox::new());
-        let second = Arc::new(CameraMailbox::new());
-        assert!(is_current_mailbox(Some(&first), &first));
-        assert!(!is_current_mailbox(Some(&first), &second));
-        assert!(!is_current_mailbox(None, &first));
+        let with_frame = {
+            let mut snapshot = empty_snapshot();
+            snapshot.frame = Some(Frame::from_bgra(1, 1, vec![0; 4], 30.0));
+            snapshot
+        };
+        assert!(!observes_snapshot(&empty_snapshot(), true));
+        assert!(observes_snapshot(&with_frame, true));
+        assert!(!observes_snapshot(&with_frame, false));
     }
 
     #[test]

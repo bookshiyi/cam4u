@@ -365,12 +365,7 @@ mod tests {
     use crate::domain::control::{ControlId, ControlInfo, ControlKind, ControlValue};
 
     fn frame(value: u8) -> Frame {
-        Frame {
-            width: 1,
-            height: 1,
-            pixels: vec![value; 4],
-            capture_fps: 30.0,
-        }
+        Frame::from_bgra(1, 1, vec![value; 4], 30.0)
     }
 
     fn empty_detections() -> Arc<Vec<Detection>> {

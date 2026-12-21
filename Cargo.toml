@@ -79,7 +79,7 @@ sysinfo = { version = "0.40", default-features = false, features = [
 thiserror = "2"
 tracking-allocator = { version = "0.4", default-features = false }
 yuvutils-rs = "0.8"
-zune-jpeg = "0.5.15"
+zune-jpeg = "0.5.17"
 # 设置文件原子写入（同目录临时文件 + persist）与测试临时目录。
 tempfile = "3"
 
@@ -142,3 +142,6 @@ debug = false
 # 所以以内联补丁维护，说明见 vendor/nokhwa/README.cam4u.md。
 [patch.crates-io]
 nokhwa = { path = "vendor/nokhwa" }
+# nokhwa-bindings-linux 0.1.4 的 frame()/frame_raw() 未按 V4L2 bytesused 截断，
+# 修复与说明见 vendor/nokhwa-bindings-linux/README.cam4u.md。
+nokhwa-bindings-linux = { path = "vendor/nokhwa-bindings-linux" }
