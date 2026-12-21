@@ -323,6 +323,7 @@ impl Render for Cam4uApp {
         self.flush_snapshot_reports(window, cx);
         self.flush_recording_reports(window, cx);
         self.flush_notices(window, cx);
+        self.flush_update_prompt(window, cx);
 
         // 侧栏宽度跟随最长的设备名，并给勾选框、内边距和操作按钮留出余量。
         // 结果缓存到 Cam4uApp，设备集合或 DPI 变化时失效，避免每帧重新排版文本。
@@ -373,10 +374,6 @@ impl Render for Cam4uApp {
         let settings_sidebar =
             settings_tile.map(|tile| settings_view(tile, &self.control_sliders, cx));
         let selector = (!infos.is_empty()).then(|| camera_selector(&infos, &self.registry, cx));
-        let update_overlay = self
-            .update
-            .dialog_open
-            .then(|| update::update_dialog(&self.update, cx));
         let recording_count = self.recording_count();
         let actions = sidebar_actions(
             SidebarStats {
@@ -481,6 +478,5 @@ impl Render for Cam4uApp {
                 element.child(settings)
             })
             .child(fps_hud)
-            .when_some(update_overlay, |element, overlay| element.child(overlay))
     }
 }

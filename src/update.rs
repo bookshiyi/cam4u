@@ -188,7 +188,6 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
 #[derive(Clone, Debug)]
 pub(crate) struct AvailableUpdate {
     pub version: String,
-    pub date: Option<String>,
     pub notes_url: Option<String>,
 }
 
@@ -365,7 +364,6 @@ pub(crate) fn spawn_check(tx: Sender<UpdateEvent>, channel: UpdateChannel, manua
 
         Ok(UpdateEvent::Available(AvailableUpdate {
             version: version.to_string(),
-            date: (!release.date().is_empty()).then(|| release.date().to_string()),
             notes_url: release.release_notes_url().map(str::to_string),
         }))
     });

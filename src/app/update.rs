@@ -1,23 +1,24 @@
-//! 应用内更新：GPUI 状态、左下角入口和详情对话框。
+//! 应用内更新：GPUI 状态、左下角入口与系统原生提示框。
 //!
 //! 清单获取、下载、校验、替换在 [`crate::update`]。
+//! 提示框使用 GPUI 的平台提示 API：macOS / Windows 调用系统原生弹窗，
+//! Linux 由 GPUI 的窗口内兜底渲染，避免自己维护一套更新对话框。
 
 use std::time::Duration;
 
 use async_channel::Receiver;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{Disableable, Sizable};
-use gpui_kit::{AnyElement, Context, SharedString, div, prelude::*, px, rgba};
+use gpui_kit::{
+    AnyElement, App, Context, PromptButton, PromptLevel, WeakEntity, Window, div, prelude::*,
+};
 
 use super::Cam4uApp;
 use crate::settings::UpdateChannel;
-use crate::ui::theme;
 use crate::update::{
     AvailableUpdate, UpdateEvent, app_version, build_channel, restart, spawn_check, spawn_install,
     updates_enabled,
 };
-use crate::util::format_bytes;
 use rust_i18n::t;
 
 /// 替换完成后留一点时间让界面显示“正在重启”。
@@ -35,17 +36,51 @@ pub(crate) enum UpdateStatus {
         total: Option<u64>,
     },
     Installed,
-    CheckFailed(String),
-    InstallFailed(String),
+    CheckFailed,
+    InstallFailed,
+}
+
+/// 用户在系统提示框里选中的动作。
+#[derive(Clone, Debug)]
+enum PromptAction {
+    Dismiss,
+    Install,
+    Recheck,
+    OpenUrl(String),
+}
+
+/// 一次待展示的系统提示框。
+struct UpdatePrompt {
+    level: PromptLevel,
+    message: String,
+    detail: Option<String>,
+    answers: Vec<(PromptButton, PromptAction)>,
+}
+
+impl UpdatePrompt {
+    fn notice(level: PromptLevel, message: String, detail: Option<String>) -> Self {
+        Self {
+            level,
+            message,
+            detail,
+            answers: vec![(
+                PromptButton::ok(t!("update.close").to_string()),
+                PromptAction::Dismiss,
+            )],
+        }
+    }
 }
 
 pub(crate) struct UpdateModel {
     pub status: UpdateStatus,
     pub info: Option<AvailableUpdate>,
-    pub dialog_open: bool,
     /// 用户选择的更新渠道；随应用设置持久化到 `settings.json`。
     pub channel: UpdateChannel,
     manual_check: bool,
+    /// 下一次渲染后要展示的系统提示框，由事件处理或按钮点击入队。
+    pending_prompt: Option<UpdatePrompt>,
+    /// 系统提示框正在显示；避免重复弹出或覆盖当前交互。
+    prompt_open: bool,
 }
 
 impl UpdateModel {
@@ -53,9 +88,10 @@ impl UpdateModel {
         Self {
             status: UpdateStatus::default(),
             info: None,
-            dialog_open: false,
             channel: saved_channel.unwrap_or_else(build_channel),
             manual_check: false,
+            pending_prompt: None,
+            prompt_open: false,
         }
     }
 
@@ -68,14 +104,6 @@ impl UpdateModel {
 
     fn has_known_update(&self) -> bool {
         self.info.is_some() && !self.is_busy()
-    }
-
-    /// 下载/安装期间不允许关闭对话框，避免用户误以为可以中断替换。
-    fn dialog_locked(&self) -> bool {
-        matches!(
-            self.status,
-            UpdateStatus::Downloading { .. } | UpdateStatus::Installed
-        )
     }
 }
 
@@ -91,18 +119,17 @@ impl Cam4uApp {
             if manual {
                 let message = t!("update.dev_skip").to_string();
                 log::warn!("update check skipped: {message}");
-                self.update.status = UpdateStatus::CheckFailed(message);
-                self.update.dialog_open = true;
-                cx.notify();
+                self.update.status = UpdateStatus::CheckFailed;
+                self.request_update_prompt(
+                    UpdatePrompt::notice(PromptLevel::Warning, message, None),
+                    cx,
+                );
             }
             return;
         }
 
         self.update.manual_check = manual;
         self.update.status = UpdateStatus::Checking;
-        if manual {
-            self.update.dialog_open = true;
-        }
         cx.notify();
 
         let (tx, rx) = async_channel::bounded(64);
@@ -136,33 +163,59 @@ impl Cam4uApp {
                 log::info!("update available: v{}", info.version);
                 self.update.info = Some(info);
                 self.update.status = UpdateStatus::Available;
-                if self.update.manual_check {
-                    self.update.dialog_open = true;
+                let manual = std::mem::take(&mut self.update.manual_check);
+                if manual {
+                    self.open_update_prompt(cx);
                 }
-                self.update.manual_check = false;
             }
             UpdateEvent::UpToDate => {
                 // 已经是最新版本时，之前缓存的可用版本信息就过期了。
                 self.update.info = None;
-                if self.update.manual_check {
+                if std::mem::take(&mut self.update.manual_check) {
                     self.update.status = UpdateStatus::UpToDate;
-                    self.update.dialog_open = true;
+                    self.request_update_prompt(
+                        UpdatePrompt::notice(
+                            PromptLevel::Info,
+                            t!("update.up_to_date", version = app_version()).to_string(),
+                            None,
+                        ),
+                        cx,
+                    );
                 } else {
                     self.update.status = UpdateStatus::Idle;
                 }
-                self.update.manual_check = false;
             }
             UpdateEvent::CheckFailed(error) => {
                 // 手动检查也要进日志，用户反馈问题时能看到完整原因。
                 log::warn!("update check failed: {error}");
-                if self.update.manual_check {
-                    self.update.status = UpdateStatus::CheckFailed(error);
-                    self.update.dialog_open = true;
+                if std::mem::take(&mut self.update.manual_check) {
+                    self.update.status = UpdateStatus::CheckFailed;
+                    let prompt = UpdatePrompt {
+                        level: PromptLevel::Warning,
+                        message: t!("update.check_failed").to_string(),
+                        detail: Some(error),
+                        answers: vec![
+                            (
+                                PromptButton::ok(t!("update.recheck").to_string()),
+                                PromptAction::Recheck,
+                            ),
+                            (
+                                PromptButton::new(t!("update.open_release_page").to_string()),
+                                PromptAction::OpenUrl(
+                                    self.update.channel.release_page_url().to_string(),
+                                ),
+                            ),
+                            (
+                                PromptButton::cancel(t!("update.close").to_string()),
+                                PromptAction::Dismiss,
+                            ),
+                        ],
+                    };
+                    self.request_update_prompt(prompt, cx);
                 } else {
                     // 自动检查失败不打扰用户，下次启动再试。
                     self.update.status = UpdateStatus::Idle;
                 }
-                self.update.manual_check = false;
             }
             UpdateEvent::Progress { downloaded, total } => {
                 self.update.status = UpdateStatus::Downloading { downloaded, total };
@@ -170,7 +223,6 @@ impl Cam4uApp {
             UpdateEvent::Installed => {
                 log::info!("update installed; restarting cam4u");
                 self.update.status = UpdateStatus::Installed;
-                self.update.dialog_open = true;
                 cx.notify();
 
                 cx.spawn(async move |this, cx| {
@@ -179,11 +231,17 @@ impl Cam4uApp {
                     // 因此能走到这里的只有错误分支。
                     if let Err(error) = restart() {
                         log::error!("failed to restart after update: {error}");
+                        let detail = t!("update.restart_failed", error = error).to_string();
                         let _ = this.update(cx, |app, cx| {
-                            app.update.status = UpdateStatus::InstallFailed(
-                                t!("update.restart_failed", error = error).to_string(),
+                            app.update.status = UpdateStatus::InstallFailed;
+                            app.request_update_prompt(
+                                UpdatePrompt::notice(
+                                    PromptLevel::Critical,
+                                    t!("update.restart_failed_title").to_string(),
+                                    Some(detail),
+                                ),
+                                cx,
                             );
-                            cx.notify();
                         });
                     }
                 })
@@ -192,30 +250,64 @@ impl Cam4uApp {
             }
             UpdateEvent::InstallFailed(error) => {
                 log::error!("update install failed: {error}");
-                self.update.status = UpdateStatus::InstallFailed(error);
-                self.update.dialog_open = true;
+                self.update.status = UpdateStatus::InstallFailed;
+                self.request_update_prompt(install_failed_prompt(self, error), cx);
             }
         }
 
         cx.notify();
     }
 
-    pub(crate) fn open_update_dialog(&mut self, cx: &mut Context<Self>) {
-        if self.update.info.is_some() {
-            self.update.dialog_open = true;
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn close_update_dialog(&mut self, cx: &mut Context<Self>) {
-        if self.update.dialog_locked() {
+    /// 打开“发现新版本”的确认提示框。
+    pub(crate) fn open_update_prompt(&mut self, cx: &mut Context<Self>) {
+        if self.update.is_busy() {
             return;
         }
-        self.update.dialog_open = false;
+        let Some(info) = self.update.info.as_ref() else {
+            return;
+        };
+        let switching = self.update.channel != build_channel();
+        let prompt = available_prompt(info, switching, self.update.channel);
+        self.request_update_prompt(prompt, cx);
+    }
+
+    fn request_update_prompt(&mut self, prompt: UpdatePrompt, cx: &mut Context<Self>) {
+        if self.update.prompt_open {
+            return;
+        }
+        self.update.pending_prompt = Some(prompt);
         cx.notify();
     }
 
-    pub(crate) fn install_update(&mut self, cx: &mut Context<Self>) {
+    /// 在渲染后把排队的更新提示交给平台弹窗。
+    ///
+    /// 使用 `Window::defer`，避免在 `Render::render` 期间进入原生模态事件循环。
+    pub(crate) fn flush_update_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update.prompt_open {
+            return;
+        }
+        let Some(prompt) = self.update.pending_prompt.take() else {
+            return;
+        };
+        self.update.prompt_open = true;
+        let app = cx.weak_entity();
+        window.defer(cx, move |window, cx| {
+            present_update_prompt(app, prompt, window, cx);
+        });
+    }
+
+    fn finish_update_prompt(&mut self, action: PromptAction, cx: &mut Context<Self>) {
+        self.update.prompt_open = false;
+        match action {
+            PromptAction::Dismiss => {}
+            PromptAction::Install => self.install_update(cx),
+            PromptAction::Recheck => self.start_update_check(true, cx),
+            PromptAction::OpenUrl(url) => cx.open_url(&url),
+        }
+        cx.notify();
+    }
+
+    fn install_update(&mut self, cx: &mut Context<Self>) {
         if self.update.is_busy() {
             return;
         }
@@ -225,10 +317,14 @@ impl Cam4uApp {
 
         // 更新会重启应用，先让用户停止录像，避免丢帧或文件损坏。
         if self.recording_count() > 0 {
-            self.update.status =
-                UpdateStatus::InstallFailed(t!("update.stop_recording_first").to_string());
-            self.update.dialog_open = true;
-            cx.notify();
+            self.request_update_prompt(
+                UpdatePrompt::notice(
+                    PromptLevel::Warning,
+                    t!("update.cannot_update").to_string(),
+                    Some(t!("update.stop_recording_first").to_string()),
+                ),
+                cx,
+            );
             return;
         }
 
@@ -236,7 +332,6 @@ impl Cam4uApp {
             downloaded: 0,
             total: None,
         };
-        self.update.dialog_open = true;
         cx.notify();
 
         // 精确安装用户看到的版本：跨渠道降级也走同一条路径，
@@ -247,6 +342,120 @@ impl Cam4uApp {
     }
 }
 
+fn available_prompt(
+    info: &AvailableUpdate,
+    switching: bool,
+    channel: UpdateChannel,
+) -> UpdatePrompt {
+    let (message, detail) = if switching {
+        (
+            t!("update.channel_switch", channel = channel.label()).to_string(),
+            t!(
+                "update.channel_switch_detail",
+                current = app_version(),
+                latest = info.version
+            )
+            .to_string(),
+        )
+    } else {
+        (
+            t!("update.available", latest = info.version).to_string(),
+            t!("update.current_version", current = app_version()).to_string(),
+        )
+    };
+
+    let mut answers = vec![
+        (
+            PromptButton::ok(
+                if switching {
+                    t!("update.switch_and_update")
+                } else {
+                    t!("update.download_and_update")
+                }
+                .to_string(),
+            ),
+            PromptAction::Install,
+        ),
+        (
+            PromptButton::cancel(t!("update.later").to_string()),
+            PromptAction::Dismiss,
+        ),
+    ];
+    // 更新说明仍指向该版本的 Release 页面，不额外维护 notes 文件。
+    if let Some(url) = info.notes_url.clone() {
+        answers.insert(
+            1,
+            (
+                PromptButton::new(t!("update.view_changes").to_string()),
+                PromptAction::OpenUrl(url),
+            ),
+        );
+    }
+
+    UpdatePrompt {
+        level: PromptLevel::Info,
+        message,
+        detail: Some(detail),
+        answers,
+    }
+}
+
+fn install_failed_prompt(app: &Cam4uApp, error: String) -> UpdatePrompt {
+    UpdatePrompt {
+        level: PromptLevel::Critical,
+        message: t!("update.failed").to_string(),
+        detail: Some(error),
+        answers: vec![
+            (
+                PromptButton::ok(t!("update.retry").to_string()),
+                PromptAction::Install,
+            ),
+            (
+                PromptButton::new(t!("update.open_release_page").to_string()),
+                PromptAction::OpenUrl(app.update.channel.release_page_url().to_string()),
+            ),
+            (
+                PromptButton::cancel(t!("update.close").to_string()),
+                PromptAction::Dismiss,
+            ),
+        ],
+    }
+}
+
+fn present_update_prompt(
+    app: WeakEntity<Cam4uApp>,
+    prompt: UpdatePrompt,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let labels: Vec<PromptButton> = prompt
+        .answers
+        .iter()
+        .map(|(button, _)| button.clone())
+        .collect();
+    let actions: Vec<PromptAction> = prompt
+        .answers
+        .into_iter()
+        .map(|(_, action)| action)
+        .collect();
+    let response = window.prompt(
+        prompt.level,
+        &prompt.message,
+        prompt.detail.as_deref(),
+        &labels,
+        cx,
+    );
+    cx.spawn(async move |cx| {
+        let action = response
+            .await
+            .ok()
+            .and_then(|index| actions.get(index).cloned())
+            .unwrap_or(PromptAction::Dismiss);
+        let _ = app.update(cx, |app, cx| app.finish_update_prompt(action, cx));
+    })
+    .detach();
+}
+
 /// 侧栏左下角：版本号（手动检查）和检测到新版本时出现的更新按钮。
 pub(crate) fn sidebar_update_controls(
     model: &UpdateModel,
@@ -254,7 +463,15 @@ pub(crate) fn sidebar_update_controls(
 ) -> AnyElement {
     let version_label = match &model.status {
         UpdateStatus::Checking => t!("update.checking").to_string(),
-        UpdateStatus::Downloading { .. } => t!("update.updating").to_string(),
+        UpdateStatus::Downloading { downloaded, total } => total
+            .filter(|total| *total > 0)
+            .map(|total| {
+                let percent = ((*downloaded as f64 / total as f64) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u32;
+                t!("update.updating_percent", percent = percent).to_string()
+            })
+            .unwrap_or_else(|| t!("update.updating").to_string()),
         UpdateStatus::Installed => t!("update.restarting").to_string(),
         _ => format!("v{}", app_version()),
     };
@@ -285,7 +502,7 @@ pub(crate) fn sidebar_update_controls(
         .disabled(model.is_busy())
         .on_click(cx.listener(|app, _, _, cx| {
             if app.update.has_known_update() {
-                app.open_update_dialog(cx);
+                app.open_update_prompt(cx);
             } else {
                 app.start_update_check(true, cx);
             }
@@ -305,7 +522,7 @@ pub(crate) fn sidebar_update_controls(
                     t!("update.update_button")
                 })
                 .tooltip(t!("update.update_to", version = info.version))
-                .on_click(cx.listener(|app, _, _, cx| app.open_update_dialog(cx)))
+                .on_click(cx.listener(|app, _, _, cx| app.open_update_prompt(cx)))
                 .into_any_element()
         });
 
@@ -315,234 +532,5 @@ pub(crate) fn sidebar_update_controls(
         .gap_2()
         .child(version_button)
         .when_some(update_button, |row, button| row.child(button))
-        .into_any_element()
-}
-
-/// 更新对话框：查看版本信息、打开 Release 页面、确认下载、显示进度。
-pub(crate) fn update_dialog(model: &UpdateModel, cx: &mut Context<Cam4uApp>) -> AnyElement {
-    let info = model.info.as_ref();
-    let version = info.map(|info| info.version.as_str()).unwrap_or_default();
-    let date = info.and_then(|info| info.date.as_deref());
-    let notes_url = info.and_then(|info| info.notes_url.clone());
-    // 跨渠道安装时版本可能降低或不变，文案和行为都要按“切换”处理。
-    let switching = model.channel != build_channel();
-
-    let mut body = div().flex().flex_col().gap_2().min_w_0();
-    let mut footer = div().flex().items_center().justify_end().gap_2();
-
-    // 更新说明直接打开该版本的 Release 页面，不额外维护 notes 文件。
-    if let Some(url) = notes_url.clone() {
-        footer = footer.child(
-            Button::new("update-notes")
-                .xsmall()
-                .label(t!("update.view_changes"))
-                .on_click(cx.listener(move |_app, _, _, cx| cx.open_url(&url))),
-        );
-    }
-
-    match &model.status {
-        UpdateStatus::Checking => {
-            body = body
-                .child(Progress::new("update-progress").loading(true).w_full())
-                .child(muted_text(&t!("update.checking_long")));
-            footer = footer.child(close_button(cx));
-        }
-        UpdateStatus::Available => {
-            body = body
-                .child(body_text(&if switching {
-                    t!(
-                        "update.channel_switch",
-                        current = app_version(),
-                        latest = version,
-                        channel = model.channel.label()
-                    )
-                    .to_string()
-                } else {
-                    t!(
-                        "update.available",
-                        current = app_version(),
-                        latest = version
-                    )
-                    .to_string()
-                }))
-                .when_some(date, |element, date| {
-                    element.child(muted_text(&t!("update.published_at", date = date)))
-                })
-                .child(muted_text(&if switching {
-                    t!("update.channel_switch_hint").to_string()
-                } else {
-                    t!("update.release_hint").to_string()
-                }));
-            footer = footer.child(close_button(cx)).child(
-                Button::new("update-install")
-                    .xsmall()
-                    .primary()
-                    .label(if switching {
-                        t!("update.switch_and_update").to_string()
-                    } else {
-                        t!("update.download_and_update").to_string()
-                    })
-                    .on_click(cx.listener(|app, _, _, cx| app.install_update(cx))),
-            );
-        }
-        UpdateStatus::Downloading { downloaded, total } => {
-            let percent = total
-                .filter(|total| *total > 0)
-                .map(|total| (*downloaded as f32 / total as f32) * 100.0)
-                .unwrap_or(0.0);
-            let progress_text = match total {
-                Some(total) => t!(
-                    "update.downloaded_of",
-                    done = format_bytes(*downloaded),
-                    total = format_bytes(*total)
-                )
-                .to_string(),
-                None => t!("update.downloaded", done = format_bytes(*downloaded)).to_string(),
-            };
-            let finished = total.is_some_and(|total| *downloaded >= total);
-            let status_text = if finished {
-                t!("update.download_done").to_string()
-            } else {
-                progress_text
-            };
-
-            body = body
-                .child(if total.is_some() {
-                    Progress::new("update-progress").value(percent).w_full()
-                } else {
-                    Progress::new("update-progress").loading(true).w_full()
-                })
-                .child(body_text(&status_text))
-                .child(muted_text(&t!("update.download_hint")));
-        }
-        UpdateStatus::Installed => {
-            body = body
-                .child(Progress::new("update-progress").loading(true).w_full())
-                .child(body_text(&t!("update.updated_restarting")));
-        }
-        UpdateStatus::CheckFailed(error) => {
-            body = body
-                .child(body_text(&t!("update.check_failed")))
-                .child(muted_text(error))
-                .child(muted_text(&t!(
-                    "update.current_channel",
-                    channel = model.channel.label()
-                )))
-                .child(muted_text(&t!("update.check_failed_hint")));
-            if notes_url.is_none() {
-                footer = footer.child(release_page_button(model.channel, cx));
-            }
-            footer = footer.child(close_button(cx)).child(
-                Button::new("update-recheck")
-                    .xsmall()
-                    .primary()
-                    .label(t!("update.recheck"))
-                    .on_click(cx.listener(|app, _, _, cx| app.start_update_check(true, cx))),
-            );
-        }
-        UpdateStatus::InstallFailed(error) => {
-            body = body
-                .child(body_text(&t!("update.failed")))
-                .child(muted_text(error))
-                .child(muted_text(&t!("update.failed_hint")));
-            if notes_url.is_none() {
-                footer = footer.child(release_page_button(model.channel, cx));
-            }
-            footer = footer.child(close_button(cx)).child(
-                Button::new("update-retry")
-                    .xsmall()
-                    .primary()
-                    .label(t!("update.retry"))
-                    .on_click(cx.listener(|app, _, _, cx| app.install_update(cx))),
-            );
-        }
-        UpdateStatus::UpToDate | UpdateStatus::Idle => {
-            body = body.child(body_text(&t!("update.up_to_date", version = app_version())));
-            footer = footer.child(close_button(cx));
-        }
-    }
-
-    let card = div()
-        .w(px(560.0))
-        .max_w_full()
-        .flex()
-        .flex_col()
-        .gap_4()
-        .p_5()
-        .rounded(px(theme::RADIUS))
-        .border_1()
-        .border_color(theme::border())
-        .bg(theme::surface())
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .min_w_0()
-                .gap_2()
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .child(t!("update.title").to_string()),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(muted_text(&format!("cam4u {}", app_version())))
-                        .child(muted_text(&t!(
-                            "update.current_channel",
-                            channel = model.channel.label()
-                        ))),
-                ),
-        )
-        .child(body)
-        .child(footer);
-
-    div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .bg(rgba(0x000000AA))
-        .occlude()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(card)
-        .into_any_element()
-}
-
-fn release_page_button(channel: UpdateChannel, cx: &mut Context<Cam4uApp>) -> AnyElement {
-    let url = channel.release_page_url();
-    Button::new("update-release-page")
-        .xsmall()
-        .label(t!("update.open_release_page"))
-        .on_click(cx.listener(move |_app, _, _, cx| cx.open_url(url)))
-        .into_any_element()
-}
-
-fn close_button(cx: &mut Context<Cam4uApp>) -> AnyElement {
-    Button::new("update-close")
-        .xsmall()
-        .label(t!("update.close"))
-        .on_click(cx.listener(|app, _, _, cx| app.close_update_dialog(cx)))
-        .into_any_element()
-}
-
-fn body_text(value: &str) -> AnyElement {
-    div()
-        .text_sm()
-        .child(SharedString::from(value.to_string()))
-        .into_any_element()
-}
-
-fn muted_text(value: &str) -> AnyElement {
-    div()
-        .text_xs()
-        .text_color(theme::muted())
-        .child(SharedString::from(value.to_string()))
         .into_any_element()
 }
