@@ -122,6 +122,25 @@ fn layout_rects(ids: &[&CameraId], focus: Option<&CameraId>, body: LayoutSize) -
         .collect()
 }
 
+/// 计算每台相机磁贴当前目标布局下的内部显示区域（减去磁贴间距留白）。
+///
+/// 用于按实际显示尺寸选择预览纹理分辨率；动画过渡期间仍按目标布局尺寸，
+/// 避免过渡过程反复重建纹理。
+pub(super) fn tile_display_areas(
+    ids: &[&CameraId],
+    focus: Option<&CameraId>,
+    body: LayoutSize,
+) -> Vec<LayoutSize> {
+    let gap = theme::TILE_GAP;
+    layout_rects(ids, focus, body)
+        .into_iter()
+        .map(|rect| LayoutSize {
+            width: (rect.width - gap).max(1.0),
+            height: (rect.height - gap).max(1.0),
+        })
+        .collect()
+}
+
 /// 用绝对坐标绘制相机；切换布局时每个画面从旧矩形插值到新矩形。
 pub(super) fn animated_camera_layout(
     cameras: &[CameraTile],
@@ -254,5 +273,23 @@ mod tests {
         let rects = rects(&ids, Some(&ids[0]), body(800.0, 600.0));
 
         assert_rect(rects[0], 0.0, 0.0, 800.0, 600.0);
+    }
+
+    #[test]
+    fn display_areas_track_grid_and_focus_layouts() {
+        let ids = ids(&["a", "b", "c"]);
+        let body = body(1_000.0, 700.0);
+        let refs: Vec<&CameraId> = ids.iter().collect();
+
+        let grid = tile_display_areas(&refs, None, body);
+        assert_eq!(grid.len(), 3);
+        assert!((grid[0].width - (500.0 - theme::TILE_GAP)).abs() < 0.01);
+        assert!((grid[0].height - (350.0 - theme::TILE_GAP)).abs() < 0.01);
+
+        let focus = tile_display_areas(&refs, Some(&ids[1]), body);
+        assert!((focus[1].width - (1_000.0 - theme::TILE_GAP)).abs() < 0.01);
+        assert!((focus[1].height - (540.0 - theme::TILE_GAP)).abs() < 0.01);
+        assert!((focus[0].width - (220.0 - theme::TILE_GAP)).abs() < 0.01);
+        assert!((focus[0].height - (160.0 - theme::TILE_GAP)).abs() < 0.01);
     }
 }

@@ -73,7 +73,7 @@ fn save_overlay(
     detections: &[cam4u::domain::detection::Detection],
     path: &std::path::Path,
 ) -> Result<()> {
-    let mut pixels = frame.pixels.clone();
+    let mut pixels = frame.pixels.as_slice().to_vec();
     swap_red_blue(&mut pixels);
     let mut image = RgbaImage::from_raw(frame.width, frame.height, pixels)
         .ok_or_else(|| anyhow!("invalid frame buffer"))?;

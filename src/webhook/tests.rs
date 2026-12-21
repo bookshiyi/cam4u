@@ -288,12 +288,7 @@ fn gray_frame(width: u32, height: u32) -> Frame {
     for pixel in pixel_chunks {
         pixel.copy_from_slice(&[128, 128, 128, 255]);
     }
-    Frame {
-        width,
-        height,
-        pixels,
-        capture_fps: 30.0,
-    }
+    Frame::from_bgra(width, height, pixels, 30.0)
 }
 
 #[test]
@@ -466,7 +461,7 @@ fn invalid_frame_is_omitted_but_event_is_still_sent() {
     let frame = Frame {
         width: 2,
         height: 2,
-        pixels: vec![0; 4],
+        pixels: Arc::new(vec![0; 4]),
         capture_fps: 30.0,
     };
 

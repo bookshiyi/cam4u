@@ -1,6 +1,6 @@
 //! 相机画面、检测框和识别标签的绘制。
 //!
-//! 这一层只处理 `RenderImage` 与归一化检测坐标到屏幕坐标的映射，
+//! 这一层把 `DynamicTexture` 画面与归一化检测坐标映射到屏幕坐标，
 //! 不持有相机状态；磁贴生命周期仍由 [`super::camera_tile::CameraTile`] 管理。
 
 use std::cell::Cell;
@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    AnyElement, Bounds, ClipboardItem, ContentMask, Corners, CursorStyle, DispatchPhase, Hitbox,
-    HitboxBehavior, Hsla, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, ObjectFit,
-    PathBuilder, Pixels, RenderImage, Window, canvas, point, prelude::*, px, quad, size,
+    AnyElement, Bounds, ClipboardItem, ContentMask, CursorStyle, DevicePixels, DispatchPhase,
+    DynamicTexture, Hitbox, HitboxBehavior, Hsla, MouseButton, MouseDownEvent, MouseExitEvent,
+    MouseMoveEvent, ObjectFit, PathBuilder, Pixels, Size, Window, canvas, point, prelude::*, px,
+    quad, size,
 };
 use rust_i18n::t;
 
@@ -54,12 +55,13 @@ fn label_at<'a>(
 /// 也不注册复制命中框，避免和遮罩上的按钮冲突。`copy_clicked` 是磁贴与识别标签
 /// 覆盖层共享的“这次点击已用于复制”标记，磁贴据此跳过自己的聚焦点击。
 pub(super) fn render_surface(
-    image: Option<Arc<RenderImage>>,
+    preview: Option<DynamicTexture>,
+    source_size: Size<DevicePixels>,
     detections: Arc<Vec<Detection>>,
     interactive: bool,
     copy_clicked: Rc<Cell<bool>>,
 ) -> AnyElement {
-    let paint_image = image.clone();
+    let paint_preview = preview;
     let paint_detections = Arc::clone(&detections);
     let paint_copy_clicked = Rc::clone(&copy_clicked);
 
@@ -68,12 +70,15 @@ pub(super) fn render_surface(
             if !interactive {
                 return OverlayRender::default();
             }
-            let Some(image) = image.as_ref() else {
+            if preview.is_none() {
+                return OverlayRender::default();
+            }
+            let Some(image_bounds) = frame_bounds(bounds, source_size) else {
                 return OverlayRender::default();
             };
 
             // 画面按比例居中，叠加框使用同一组坐标，避免 letterbox 偏移。
-            let image_bounds = ObjectFit::Contain.get_bounds(bounds, image.size(0));
+            // 这里始终用全分辨率源帧的宽高比，保证预览降采样不会改变检测框位置。
             let detection_quads: Vec<_> = detections
                 .iter()
                 .filter_map(|detection| {
@@ -126,20 +131,16 @@ pub(super) fn render_surface(
                 }
             });
 
-            let Some(image) = paint_image.as_ref() else {
+            let Some(texture) = paint_preview else {
                 return;
             };
-
-            let image_bounds = ObjectFit::Contain.get_bounds(bounds, image.size(0));
+            let Some(image_bounds) = frame_bounds(bounds, source_size) else {
+                return;
+            };
             log_detection_coordinates(bounds, image_bounds, paint_detections.as_slice());
-            if let Err(error) = window.paint_image(
-                bounds,
-                image_bounds,
-                Corners::default(),
-                image.clone(),
-                0,
-                false,
-            ) {
+            // 直接绘制动态纹理，但 bounds 仍由全分辨率源帧尺寸按 ObjectFit::Contain
+            // 计算，预览降采样不会改变 letterbox 比例和检测框映射。
+            if let Err(error) = window.paint_dynamic_texture(image_bounds, texture) {
                 static PAINT_ERROR: Once = Once::new();
                 PAINT_ERROR.call_once(|| {
                     log::error!("failed to paint camera frame: {error:#}");
@@ -292,6 +293,13 @@ fn log_detection_coordinates(
         })
         .collect();
     log::info!("overlay debug: canvas={canvas:?} image={image:?} detections={entries:?}");
+}
+
+fn frame_bounds(bounds: Bounds<Pixels>, source_size: Size<DevicePixels>) -> Option<Bounds<Pixels>> {
+    if source_size.width.0 <= 0 || source_size.height.0 <= 0 {
+        return None;
+    }
+    Some(ObjectFit::Contain.get_bounds(bounds, source_size))
 }
 
 fn image_point(normalized: NormalizedPoint, frame: Bounds<Pixels>) -> gpui_kit::Point<Pixels> {

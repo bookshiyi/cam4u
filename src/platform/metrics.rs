@@ -135,7 +135,7 @@ impl CameraMetrics {
 
     /// 采样仍然新鲜时的 CPU 占用率；超过 3 秒没有新采样则返回 0。
     ///
-    /// 采集线程阻塞在 `camera.frame()` 或已退出时，避免 UI 永远显示旧值。
+    /// 采集线程阻塞在 `camera.frame()`/`camera.frame_raw()` 或已退出时，避免 UI 永远显示旧值。
     pub fn cpu_percent_fresh(&self) -> f32 {
         let fresh = self
             .last_cpu_at

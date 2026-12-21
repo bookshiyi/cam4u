@@ -7,14 +7,14 @@ use std::sync::mpsc::Receiver as CommandReceiver;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
-use nokhwa::Buffer;
-use nokhwa::pixel_format::RgbAFormat;
 use nokhwa::utils::{FrameFormat, Resolution};
 
 use super::CameraCommand;
 use super::decode;
 use super::fps::FpsMeter;
 use super::frame_size::expected_frame_size;
+#[cfg(target_os = "linux")]
+use super::nokhwa::to_frame_format;
 use super::nokhwa::{
     exact_request, from_camera_control, from_camera_format, open_camera, probe_capabilities,
     read_capabilities, to_camera_format, to_control_setter, to_known_control,
@@ -27,7 +27,7 @@ use crate::domain::camera::{
 };
 use crate::domain::detection::{ScanFormats, empty_detections};
 use crate::domain::error::{CaptureError, Issue};
-use crate::domain::frame::{Frame, swap_red_blue};
+use crate::domain::frame::Frame;
 use crate::domain::recording::RecordingState;
 use crate::platform::CameraMetrics;
 use crate::util::{env_flag, format_bytes, panic_message};
@@ -287,16 +287,40 @@ fn report_bad_frame(
     report(publisher, issue);
 }
 
-/// 把一帧设备缓冲解码成 BGRA。
+/// Linux `frame_raw` 路径的定长格式长度校验，独立出来便于跨平台单测。
+#[cfg(any(target_os = "linux", test))]
+fn validate_frame_length(
+    frame_format: FrameFormat,
+    data_len: usize,
+    width: u32,
+    height: u32,
+) -> Result<()> {
+    if let Some(expected) = expected_frame_size(frame_format, width, height)
+        && data_len != expected
+    {
+        return Err(anyhow!(
+            "unexpected {frame_format} frame size: got {data_len}, expected {expected}"
+        ));
+    }
+    Ok(())
+}
+
+/// 把一帧采集数据解码成 BGRA。
 ///
-/// MJPEG / YUYV 走本项目的高速路径；其他格式由 nokhwa 通用解码器处理。
-/// 调用方负责决定解码失败时是跳过还是结束采集。
+/// 所有支持的采集格式都有专用路径（直接输出 BGRA），不再经过 nokhwa 的
+/// 通用 RGBA 解码 + 红蓝交换。Linux 下 `frame_raw` 不带逐帧格式/分辨率元数据，
+/// 定长格式会在这里按 `format` 状态的期望字节数严格校验，长度不匹配直接报错，
+/// 而不是静默截断后继续解码。调用方负责决定解码失败时是跳过还是结束采集。
 fn decode_frame(
     frame_format: FrameFormat,
-    buffer: &Buffer,
+    data: &[u8],
     mjpeg_payload: Option<&[u8]>,
     resolution: Resolution,
 ) -> Result<decode::DecodedFrame> {
+    let width = resolution.width_x;
+    let height = resolution.height_y;
+    #[cfg(target_os = "linux")]
+    validate_frame_length(frame_format, data.len(), width, height)?;
     match frame_format {
         FrameFormat::MJPEG => {
             let Some(payload) = mjpeg_payload else {
@@ -304,26 +328,11 @@ fn decode_frame(
             };
             decode::decode_mjpeg(payload)
         }
-        FrameFormat::YUYV => {
-            decode::decode_yuyv(buffer.buffer(), resolution.width_x, resolution.height_y)
-        }
-        _ => {
-            let data = buffer.buffer();
-            let needed = expected_frame_size(frame_format, resolution.width_x, resolution.height_y)
-                .map_or(data.len(), |expected| expected.min(data.len()));
-            let normalized = Buffer::new(resolution, &data[..needed], frame_format);
-            let image = normalized
-                .decode_image::<RgbAFormat>()
-                .map_err(|error| anyhow!("decode {frame_format}: {error}"))?;
-            let (width, height) = image.dimensions();
-            let mut pixels = image.into_raw();
-            swap_red_blue(&mut pixels);
-            Ok(decode::DecodedFrame {
-                width,
-                height,
-                pixels,
-            })
-        }
+        FrameFormat::YUYV => decode::decode_yuyv(data, width, height),
+        FrameFormat::NV12 => decode::decode_nv12(data, width, height),
+        FrameFormat::GRAY => decode::decode_gray(data, width, height),
+        FrameFormat::RAWRGB => decode::decode_raw_rgb(data, width, height),
+        FrameFormat::RAWBGR => decode::decode_raw_bgr(data, width, height),
     }
 }
 
@@ -671,6 +680,29 @@ fn capture_loop(
         }
 
         let capture_started = Instant::now();
+        // Linux 下 v4l mmap 缓冲在下一帧取帧前一直有效：`frame_raw` 直接借用
+        // 按 `bytesused` 截断后的当前帧，避免 nokhwa `Buffer` 整块容量拷贝。
+        // 采集循环在本次迭代结束前不会再次调用相机方法。
+        // `format` 是唯一的逐帧元数据来源：它在 `open_camera` 时由驱动刷新，并在
+        // 每次 `SetFormat` 成功切换后更新；驱动不会在采集途中偷偷改格式。
+        #[cfg(target_os = "linux")]
+        let raw_frame = match camera.frame_raw() {
+            Ok(data) => data,
+            Err(error) => {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                return Err(anyhow!("read frame: {error}"));
+            }
+        };
+        #[cfg(target_os = "linux")]
+        let (frame_data, resolution, frame_format) = (
+            raw_frame.as_ref(),
+            Resolution::new(format.width, format.height),
+            to_frame_format(format.pixel_format),
+        );
+        // 其他平台保留 nokhwa 的 Buffer 路径；解码仍走同一套 BGRA 快路径。
+        #[cfg(not(target_os = "linux"))]
         let buffer = match camera.frame() {
             Ok(buffer) => buffer,
             Err(error) => {
@@ -680,14 +712,27 @@ fn capture_loop(
                 return Err(anyhow!("read frame: {error}"));
             }
         };
+        #[cfg(not(target_os = "linux"))]
+        let (frame_data, resolution, frame_format) = (
+            buffer.buffer(),
+            buffer.resolution(),
+            buffer.source_frame_format(),
+        );
         let capture_wait = capture_started.elapsed();
 
+        // 非 Linux 后端保留 nokhwa 的 `Buffer` 元数据，并按期望大小截断定长格式
+        // 尾部的设备缓冲 padding。Linux 的 `frame_raw` 已由 vendor bindings 按
+        // `bytesused` 截断，长度校验放在 `decode_frame` 里。
+        #[cfg(not(target_os = "linux"))]
+        let frame_data = expected_frame_size(frame_format, resolution.width_x, resolution.height_y)
+            .map_or(frame_data, |expected| {
+                &frame_data[..expected.min(frame_data.len())]
+            });
+
         let decode_started = Instant::now();
-        let resolution = buffer.resolution();
-        let frame_format = buffer.source_frame_format();
         // MJPEG 的 buffer 可能带尾部填充：只截断一次，解码和录像复用同一段数据。
         let mjpeg_payload =
-            (frame_format == FrameFormat::MJPEG).then(|| decode::mjpeg_payload(buffer.buffer()));
+            (frame_format == FrameFormat::MJPEG).then(|| decode::mjpeg_payload(frame_data));
 
         // 空 MJPEG 帧是设备用来补齐上报帧率的占位数据，不是坏帧：
         // 跳过即可，既不发布画面，也不计入帧率。没有输入信号时采集卡会一直
@@ -707,7 +752,7 @@ fn capture_loop(
             continue;
         }
 
-        let decoded = match decode_frame(frame_format, &buffer, mjpeg_payload, resolution) {
+        let decoded = match decode_frame(frame_format, frame_data, mjpeg_payload, resolution) {
             Ok(decoded) => {
                 frame_health.on_valid();
                 decoded
@@ -751,8 +796,8 @@ fn capture_loop(
 
         if let Some(active) = runtime.recorder.as_mut()
             && let Err(error) = active.push_frame(
-                mjpeg_payload.unwrap_or_else(|| buffer.buffer()),
-                &frame.pixels,
+                mjpeg_payload.unwrap_or(frame_data),
+                Arc::clone(&frame.pixels),
             )
         {
             report(
@@ -769,8 +814,8 @@ fn capture_loop(
             publisher.set_recording(RecordingState::Error);
         }
 
-        // 分析走独立线程，队列容量为 1；采集线程按 10Hz 提交，工作线程忙时直接
-        // 跳过准备，保证尽量用最新画面识别，同时不拖慢取帧。
+        // 分析走独立线程，队列容量为 1；采集线程只按 10Hz 提交共享帧句柄，
+        // 灰度化/缩放/zxing 条码识别都在工作线程完成，并保证尽量用最新画面识别。
         let vision_started = Instant::now();
         let detections = if let Some(vision) = &vision
             && !runtime.scan_formats.is_empty()
@@ -1121,6 +1166,65 @@ mod tests {
                 .on_decode_failure(start + Duration::from_secs(300))
                 .fatal
         );
+    }
+
+    const FIXED_SIZE_FORMATS: [(FrameFormat, usize); 5] = [
+        (FrameFormat::YUYV, 8),
+        (FrameFormat::NV12, 6),
+        (FrameFormat::GRAY, 4),
+        (FrameFormat::RAWRGB, 12),
+        (FrameFormat::RAWBGR, 12),
+    ];
+
+    #[test]
+    fn fixed_size_frame_length_validation_covers_all_formats() {
+        for (format, expected) in FIXED_SIZE_FORMATS {
+            validate_frame_length(format, expected, 2, 2)
+                .unwrap_or_else(|error| panic!("{format} valid size rejected: {error}"));
+            for bad_len in [expected - 1, expected + 1] {
+                let error = validate_frame_length(format, bad_len, 2, 2)
+                    .expect_err("mismatched fixed-size frame must be rejected");
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("unexpected {format} frame size")),
+                    "{format} len {bad_len}: {error}"
+                );
+            }
+            assert!(
+                validate_frame_length(format, 2 * expected, 2, 2).is_err(),
+                "{format} must reject padded buffers"
+            );
+        }
+        for len in [0, 1, 123] {
+            assert!(
+                validate_frame_length(FrameFormat::MJPEG, len, 2, 2).is_ok(),
+                "MJPEG is variable length"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_fixed_size_frame_length_is_validated() {
+        let resolution = Resolution::new(2, 2);
+        for (format, expected) in FIXED_SIZE_FORMATS {
+            let valid = vec![0_u8; expected];
+            let decoded = decode_frame(format, &valid, None, resolution)
+                .unwrap_or_else(|error| panic!("{format} valid frame failed: {error}"));
+            assert_eq!(decoded.pixels.len(), 16, "{format}");
+
+            for bad_len in [expected - 1, expected + 1] {
+                let data = vec![0_u8; bad_len];
+                let error = decode_frame(format, &data, None, resolution).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("unexpected {format} frame size")),
+                    "{format} len {bad_len}: {error}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -245,12 +245,7 @@ mod tests {
                 }
             }
         }
-        Frame {
-            width,
-            height,
-            pixels,
-            capture_fps: 30.0,
-        }
+        Frame::from_bgra(width, height, pixels, 30.0)
     }
 
     #[test]
@@ -273,7 +268,7 @@ mod tests {
     #[test]
     fn sampling_outside_the_image_uses_the_edge_pixel() {
         let mut frame = striped_frame();
-        let pixel = &mut frame.pixels[0..4];
+        let pixel = &mut std::sync::Arc::make_mut(&mut frame.pixels)[0..4];
         pixel.copy_from_slice(&[0, 0, 0, 255]);
         let prepared = Prepared::from_frame(&frame).expect("prepared frame");
         assert_eq!(sample_luma(&prepared, (-20.0, -20.0)), 0);

@@ -1,7 +1,7 @@
 //! 分析前的图像准备：BGRA → 灰度，并限制分析尺寸。
 
 use crate::domain::frame::Frame;
-use crate::util::fit_within;
+use crate::util::{ResizeScratch, fit_within, resize_gray};
 
 /// 分析用图像的最长边。
 ///
@@ -9,54 +9,87 @@ use crate::util::fit_within;
 /// 2560 长边，尽量保留小条码细节，而不是直接压到 1080p。
 pub const MAX_ANALYSIS_DIM: u32 = 2560;
 
+/// 视觉准备阶段可跨帧复用的缓冲。
+///
+/// 工作线程在分析结束后通过 [`PrepareBuffers::recycle`] 归还输出 luma，
+/// 下一次准备继续复用同一块容量；缩放路径的源灰度图和水平/垂直临时缓冲
+/// 也一直留在本结构里，避免每次 4K 提交重新分配大块内存。
+#[derive(Debug, Default)]
+pub(crate) struct PrepareBuffers {
+    /// 分析用的输出灰度图（无缩放时是源分辨率，缩放时是目标分辨率）。
+    luma: Vec<u8>,
+    /// 需要缩放时保存 BGRA 转灰度后的完整源分辨率缓冲。
+    source_luma: Vec<u8>,
+    resize: ResizeScratch,
+}
+
+impl PrepareBuffers {
+    /// 分析结束后回收输出 luma 缓冲，供下一帧继续使用。
+    pub(crate) fn recycle(&mut self, prepared: Prepared) {
+        self.luma = prepared.into_luma();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn luma_buffer(&self) -> &[u8] {
+        &self.luma
+    }
+}
+
 #[derive(Debug)]
 pub struct Prepared {
     width: u32,
     height: u32,
     luma: Vec<u8>,
-    /// 没有缩放时，`luma` 就是源分辨率缓冲，可以回收到下一帧继续使用。
-    reusable: bool,
 }
 
 impl Prepared {
     pub fn from_frame(frame: &Frame) -> Option<Self> {
-        Self::from_frame_with(frame, None)
+        let mut buffers = PrepareBuffers::default();
+        Self::from_frame_with(frame, &mut buffers)
     }
 
-    /// 用可选的回收缓冲准备一帧。
+    /// 用跨帧复用的缓冲准备一帧。
     ///
-    /// 仅当分析尺寸与源尺寸一致时才复用该缓冲；4K 降采样会产生新的缩放输出，
-    /// 源缓冲在 `resize` 中被消费，不能直接留给下一帧。
-    pub(crate) fn from_frame_with(frame: &Frame, recycled: Option<Vec<u8>>) -> Option<Self> {
+    /// 无缩放时直接复用 `buffers.luma`；需要缩放时先在可复用的
+    /// `buffers.source_luma` 上做 BGRA→灰度，再用快速定点缩放到输出 luma
+    /// （复用 `buffers.luma` 和 `buffers.resize`），不再经过 f32 中间图。
+    pub(crate) fn from_frame_with(frame: &Frame, buffers: &mut PrepareBuffers) -> Option<Self> {
         if frame.width == 0 || frame.height == 0 || !frame.has_valid_pixels() {
             return None;
         }
 
         let (width, height) = fit_within(frame.width, frame.height, MAX_ANALYSIS_DIM);
+        let mut luma = std::mem::take(&mut buffers.luma);
+        let pixels = frame.pixels.as_slice();
+
         if width == frame.width && height == frame.height {
-            let mut luma = recycled.unwrap_or_default();
-            bgra_to_luma_into(&frame.pixels, &mut luma);
+            bgra_to_luma_into(pixels, &mut luma);
             return Some(Self {
                 width,
                 height,
                 luma,
-                reusable: true,
             });
         }
 
-        // 需要缩小时由 `resize` 消费 luma 缓冲，避免再复制一整帧。
-        let luma = resize(
-            bgra_to_luma(&frame.pixels),
+        bgra_to_luma_into(pixels, &mut buffers.source_luma);
+        if resize_gray(
+            &buffers.source_luma,
             frame.width,
             frame.height,
             width,
             height,
-        )?;
+            &mut luma,
+            &mut buffers.resize,
+        )
+        .is_none()
+        {
+            buffers.luma = luma;
+            return None;
+        }
         Some(Self {
             width,
             height,
             luma,
-            reusable: false,
         })
     }
 
@@ -72,27 +105,20 @@ impl Prepared {
         &self.luma
     }
 
-    pub fn is_reusable(&self) -> bool {
-        self.reusable
-    }
-
     pub fn into_luma(self) -> Vec<u8> {
         self.luma
     }
 }
 
-/// BGRA8 → 灰度。使用 Rec.601 权重，与大多数条形码检测器一致。
-pub fn bgra_to_luma(pixels: &[u8]) -> Vec<u8> {
-    let mut luma = Vec::new();
-    bgra_to_luma_into(pixels, &mut luma);
-    luma
-}
-
-/// 写入已有缓冲区，复用容量；调用方负责保证 `pixels` 长度是 4 的倍数。
+/// BGRA8 → 灰度，使用 Rec.601 权重，与大多数条形码检测器一致。
 ///
-/// 这里先 `resize` 再按下标写入，而不是逐像素 `push`：`push` 每次都带容量检查
-/// 和长度更新，LLVM 无法向量化；4K 单帧实测可差 3 倍以上。多出来的清零开销
-/// 远小于省下的分支/边界检查。
+/// 写入已有 `luma` 缓冲区并复用其容量；输出长度固定为 `pixels.len() / 4`，
+/// 末尾不足 4 字节的残余字节会被忽略。正常调用方传入完整 BGRA 像素，
+/// 长度是 4 的倍数（`Frame::has_valid_pixels` 已校验）。
+///
+/// 实现上先 `resize` 再通过 zip 迭代写入，而不是逐像素 `push`：`push` 每次都带
+/// 容量检查和长度更新，LLVM 无法向量化；4K 单帧实测可差 3 倍以上。`resize`
+/// 多出来的清零开销远小于省下的分支/边界检查。
 fn bgra_to_luma_into(pixels: &[u8], luma: &mut Vec<u8>) {
     let expected = pixels.len() / 4;
     luma.resize(expected, 0);
@@ -104,40 +130,16 @@ fn bgra_to_luma_into(pixels: &[u8], luma: &mut Vec<u8>) {
     }
 }
 
-/// 双线性缩放。目标尺寸与源尺寸相同时直接返回原缓冲，避免一次整帧拷贝。
-pub fn resize(
-    src: Vec<u8>,
-    src_width: u32,
-    src_height: u32,
-    dst_width: u32,
-    dst_height: u32,
-) -> Option<Vec<u8>> {
-    if src_width == dst_width && src_height == dst_height {
-        return Some(src);
-    }
-    let image = image::GrayImage::from_raw(src_width, src_height, src)?;
-    Some(
-        image::imageops::resize(
-            &image,
-            dst_width,
-            dst_height,
-            image::imageops::FilterType::Triangle,
-        )
-        .into_raw(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::frame::Frame;
 
     #[test]
     fn rejects_a_frame_with_an_invalid_pixel_buffer() {
         let frame = Frame {
             width: 2,
             height: 2,
-            pixels: vec![0; 15],
+            pixels: std::sync::Arc::new(vec![0; 15]),
             capture_fps: 30.0,
         };
         assert!(Prepared::from_frame(&frame).is_none());
@@ -146,33 +148,70 @@ mod tests {
     #[test]
     fn reuses_the_recycled_luma_buffer_when_no_resize_is_needed() {
         let frame = Frame::from_rgba(2, 2, vec![255; 16], 30.0);
-        let recycled = Vec::with_capacity(4);
-        let pointer = recycled.as_ptr();
+        let mut buffers = PrepareBuffers {
+            luma: Vec::with_capacity(4),
+            ..Default::default()
+        };
+        let pointer = buffers.luma.as_ptr();
 
-        let prepared = Prepared::from_frame_with(&frame, Some(recycled)).expect("prepared frame");
-        assert!(prepared.is_reusable());
+        let prepared = Prepared::from_frame_with(&frame, &mut buffers).expect("prepared frame");
         assert_eq!(prepared.luma().len(), 4);
         assert_eq!(prepared.luma().as_ptr(), pointer);
-        assert_eq!(prepared.into_luma().capacity(), 4);
+        buffers.recycle(prepared);
+        assert_eq!(buffers.luma.as_ptr(), pointer);
+        assert!(buffers.luma.capacity() >= 4);
+    }
+
+    #[test]
+    fn reuses_buffers_across_resized_preparations() {
+        // 3000 宽超过 MAX_ANALYSIS_DIM，会走缩放路径。
+        let width = 3000u32;
+        let height = 4u32;
+        let pixels = vec![200u8; width as usize * height as usize * 4];
+        let frame = Frame::from_bgra(width, height, pixels, 30.0);
+
+        let mut buffers = PrepareBuffers::default();
+        let first = Prepared::from_frame_with(&frame, &mut buffers).expect("prepared frame");
+        assert_eq!((first.width(), first.height()), (2560, 3));
+        assert_eq!(first.luma().len(), 2560 * 3);
+        let luma_pointer = first.luma().as_ptr();
+        let source_pointer = buffers.source_luma.as_ptr();
+        let source_capacity = buffers.source_luma.capacity();
+        buffers.recycle(first);
+
+        let second = Prepared::from_frame_with(&frame, &mut buffers).expect("prepared frame");
+        assert_eq!(second.luma().as_ptr(), luma_pointer);
+        assert_eq!(buffers.source_luma.as_ptr(), source_pointer);
+        assert_eq!(buffers.source_luma.capacity(), source_capacity);
     }
 
     #[test]
     fn luma_conversion_uses_rec601_weights() {
-        assert_eq!(bgra_to_luma(&[255, 255, 255, 255]), vec![255]);
-        assert_eq!(bgra_to_luma(&[0, 0, 0, 255]), vec![0]);
-        assert!(bgra_to_luma(&[0, 255, 0, 255])[0] > bgra_to_luma(&[0, 0, 255, 255])[0]);
+        let mut luma = Vec::new();
+        bgra_to_luma_into(&[255, 255, 255, 255], &mut luma);
+        assert_eq!(luma, vec![255]);
+        bgra_to_luma_into(&[0, 0, 0, 255], &mut luma);
+        assert_eq!(luma, vec![0]);
+        bgra_to_luma_into(&[0, 255, 0, 255], &mut luma);
+        let green = luma[0];
+        bgra_to_luma_into(&[0, 0, 255, 255], &mut luma);
+        assert!(green > luma[0]);
     }
 
     #[test]
-    fn resize_keeps_expected_length() {
-        let src = [0u8, 100, 200, 255];
-        let out = resize(src.to_vec(), 2, 2, 3, 3).expect("valid source buffer");
-        assert_eq!(out.len(), 9);
-        assert!(out.iter().any(|v| *v > 0));
+    fn luma_conversion_ignores_trailing_partial_pixel_bytes() {
+        let mut luma = Vec::new();
+        bgra_to_luma_into(&[255, 255, 255, 255, 0, 0, 0], &mut luma);
+        assert_eq!(luma, vec![255], "only complete 4-byte pixels are converted");
     }
 
     #[test]
-    fn resize_rejects_an_invalid_source_buffer() {
-        assert!(resize(vec![0; 3], 2, 2, 3, 3).is_none());
+    fn resized_frame_keeps_expected_dimensions_and_luma() {
+        // 2x2 -> 3x3 的缩放等价由 util 测试覆盖；这里验证准备路径的输出尺寸。
+        let frame = Frame::from_bgra(3000, 4, vec![100; 3000 * 4 * 4], 30.0);
+        let prepared = Prepared::from_frame(&frame).expect("prepared");
+        assert_eq!(prepared.width(), 2560);
+        assert_eq!(prepared.height(), 3);
+        assert!(prepared.luma().iter().all(|&value| value == 100));
     }
 }

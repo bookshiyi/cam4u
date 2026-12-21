@@ -150,6 +150,50 @@ fn decodes_small_barcode_inside_a_large_frame() {
 }
 
 #[test]
+fn decodes_barcode_after_fast_downscale() {
+    let barcode = image::open(fixture("code128.png"))
+        .expect("fixture image")
+        .to_rgba8();
+    let large = image::imageops::resize(&barcode, 700, 280, image::imageops::FilterType::Nearest);
+
+    // 宽 3000 超过 MAX_ANALYSIS_DIM，分析前会走快速缩放路径。
+    let mut canvas = image::RgbaImage::from_pixel(3000, 1000, image::Rgba([245, 245, 245, 255]));
+    image::imageops::replace(&mut canvas, &large, 900, 320);
+    let frame = frame_from_rgba(3000, 1000, canvas.into_raw());
+
+    let detections = analyze(&frame);
+    assert!(
+        detections.iter().any(|detection| {
+            detection.kind == DetectionKind::Barcode
+                && detection.payload.as_deref() == Some("CAM4U-123456")
+        }),
+        "no decoded barcode after downscale in {detections:?}"
+    );
+}
+
+#[test]
+fn decodes_qr_after_fast_downscale() {
+    let qr = image::open(fixture("qr.png"))
+        .expect("qr fixture")
+        .to_rgba8();
+    let large = image::imageops::resize(&qr, 700, 700, image::imageops::FilterType::Nearest);
+
+    // 宽 3000 超过 MAX_ANALYSIS_DIM，分析前会走快速缩放路径。
+    let mut canvas = image::RgbaImage::from_pixel(3000, 1000, image::Rgba([245, 245, 245, 255]));
+    image::imageops::replace(&mut canvas, &large, 1150, 150);
+    let frame = frame_from_rgba(3000, 1000, canvas.into_raw());
+
+    let detections = analyze(&frame);
+    assert!(
+        detections.iter().any(|detection| {
+            detection.kind == DetectionKind::QrCode
+                && detection.payload.as_deref() == Some("CAM4U-QR")
+        }),
+        "no decoded QR after downscale in {detections:?}"
+    );
+}
+
+#[test]
 fn scan_formats_filter_barcode_and_qr() {
     let barcode = image::open(fixture("code128.png"))
         .expect("fixture image")

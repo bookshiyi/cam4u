@@ -3,6 +3,9 @@
 //! These are fitness functions for invariants that are otherwise only documented:
 //! - `locales/en/` and `locales/zh-CN/` expose the same key tree;
 //! - every literal `t!("...")` key used by the code exists in the locale files;
+//! - test fixtures referenced by the suite exist on disk;
+//! - every literal `CAM4U_*` environment variable name used in production `src/`
+//!   code (including compile-time `option_env!` names) is documented in `README.md`;
 //! - `README.md`'s architecture section lists every top-level module in `src/lib.rs`;
 //! - module dependencies follow the layering documented in `src/lib.rs`.
 //!
@@ -307,6 +310,196 @@ fn skip_char_literal(bytes: &[u8], index: usize) -> Option<usize> {
         return Some(cursor + 2);
     }
     None
+}
+
+/// Skip a normal `"..."` string starting at `quote`; returns the byte after it.
+fn skip_normal_string(bytes: &[u8], quote: usize) -> usize {
+    let mut cursor = quote + 1;
+    while cursor < bytes.len() {
+        match bytes[cursor] {
+            b'\\' => cursor = (cursor + 2).min(bytes.len()),
+            b'"' => return cursor + 1,
+            _ => cursor += 1,
+        }
+    }
+    bytes.len()
+}
+
+/// Skip a brace-balanced block starting at `open`, respecting comments and literals.
+fn skip_rust_block(bytes: &[u8], open: usize) -> usize {
+    let mut depth = 0usize;
+    let mut index = open;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                index += 2;
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                index += 2;
+                let mut comment_depth = 1usize;
+                while index < bytes.len() && comment_depth > 0 {
+                    if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
+                        comment_depth += 1;
+                        index += 2;
+                    } else if bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/') {
+                        comment_depth -= 1;
+                        index += 2;
+                    } else {
+                        index += 1;
+                    }
+                }
+            }
+            b'r' | b'b' => {
+                if let Some(next) = skip_raw_string(bytes, index) {
+                    index = next;
+                } else if bytes[index] == b'b' && bytes.get(index + 1) == Some(&b'"') {
+                    index = skip_normal_string(bytes, index + 1);
+                } else {
+                    index += 1;
+                }
+            }
+            b'\'' => {
+                if let Some(next) = skip_char_literal(bytes, index) {
+                    index = next;
+                } else {
+                    index += 1;
+                }
+            }
+            b'"' => index = skip_normal_string(bytes, index),
+            b'{' => {
+                depth += 1;
+                index += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                index += 1;
+                if depth == 0 {
+                    return index;
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    bytes.len()
+}
+
+/// Remove `#[cfg(test)]` items so test-only env vars are not required in README.
+fn strip_cfg_test_items(source: &str) -> String {
+    const MARKER: &str = "#[cfg(test)]";
+    let bytes = source.as_bytes();
+    let mut output = String::with_capacity(source.len());
+    let mut index = 0;
+    while let Some(offset) = source[index..].find(MARKER) {
+        let marker_start = index + offset;
+        output.push_str(&source[index..marker_start]);
+        let after = marker_start + MARKER.len();
+        let mut cursor = after;
+        let mut end = bytes.len();
+        while cursor < bytes.len() {
+            match bytes[cursor] {
+                b'{' => {
+                    end = skip_rust_block(bytes, cursor);
+                    break;
+                }
+                b';' => {
+                    end = cursor + 1;
+                    break;
+                }
+                _ => cursor += 1,
+            }
+        }
+        output.push(' ');
+        index = end;
+    }
+    output.push_str(&source[index..]);
+    output
+}
+
+/// Collect `CAM4U_*` tokens from a text fragment into `names`.
+fn collect_cam4u_names(text: &str, names: &mut BTreeSet<String>) {
+    let bytes = text.as_bytes();
+    let token_char = |byte: u8| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_';
+    let mut search = 0;
+    while let Some(offset) = text[search..].find("CAM4U_") {
+        let start = search + offset;
+        let before_ok = start == 0 || !token_char(bytes[start - 1]);
+        let mut end = start + "CAM4U_".len();
+        while end < bytes.len() && token_char(bytes[end]) {
+            end += 1;
+        }
+        let after_ok = end == bytes.len() || !token_char(bytes[end]);
+        if before_ok && after_ok && end > start + "CAM4U_".len() {
+            names.insert(text[start..end].to_string());
+        }
+        search = end.max(start + 1);
+    }
+}
+
+/// Collect `CAM4U_*` names appearing inside string literals, skipping comments,
+/// raw strings and character literals.
+fn literal_cam4u_env_names(source: &str) -> BTreeSet<String> {
+    let bytes = source.as_bytes();
+    let mut names = BTreeSet::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                index += 2;
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                index += 2;
+                let mut depth = 1usize;
+                while index < bytes.len() && depth > 0 {
+                    if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
+                        depth += 1;
+                        index += 2;
+                    } else if bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/') {
+                        depth -= 1;
+                        index += 2;
+                    } else {
+                        index += 1;
+                    }
+                }
+            }
+            b'r' | b'b' => {
+                if let Some(next) = skip_raw_string(bytes, index) {
+                    index = next;
+                } else if bytes[index] == b'b' && bytes.get(index + 1) == Some(&b'"') {
+                    let start = index + 2;
+                    let end = skip_normal_string(bytes, index + 1);
+                    if end > start && bytes.get(end - 1) == Some(&b'"') {
+                        collect_cam4u_names(&source[start..end - 1], &mut names);
+                    }
+                    index = end;
+                } else {
+                    index += 1;
+                }
+            }
+            b'\'' => {
+                if let Some(next) = skip_char_literal(bytes, index) {
+                    index = next;
+                } else {
+                    index += 1;
+                }
+            }
+            b'"' => {
+                let start = index + 1;
+                let end = skip_normal_string(bytes, index);
+                if end > start && bytes.get(end - 1) == Some(&b'"') {
+                    collect_cam4u_names(&source[start..end - 1], &mut names);
+                }
+                index = end;
+            }
+            _ => index += 1,
+        }
+    }
+    names
 }
 
 fn rust_files(directory: &Path, output: &mut Vec<PathBuf>) {
@@ -630,6 +823,83 @@ fn literal_key_scanner_skips_raw_strings_chars_and_comments() {
     "###;
 
     assert_eq!(literal_t_keys(source), vec!["scan.all"]);
+}
+
+#[test]
+fn referenced_test_fixtures_exist() {
+    let root = repo_root();
+    for relative in [
+        "tests/fixtures/code128.png",
+        "tests/fixtures/qr.png",
+        "tests/fixtures/red_16x16.jpg",
+    ] {
+        let path = root.join(relative);
+        let metadata = fs::metadata(&path)
+            .unwrap_or_else(|error| panic!("missing test fixture {}: {error}", path.display()));
+        assert!(metadata.is_file(), "{} must be a file", path.display());
+        assert!(metadata.len() > 0, "{} must not be empty", path.display());
+    }
+}
+
+#[test]
+fn cam4u_env_scanner_ignores_comments_and_test_only_code() {
+    let source = r##"
+        // "CAM4U_COMMENT_ONLY"
+        const A: &str = "CAM4U_RUNTIME";
+        const B: Option<&str> = option_env!("CAM4U_COMPILE_TIME");
+        #[cfg(test)]
+        mod tests {
+            fn test() { let _ = std::env::var("CAM4U_TEST_ONLY"); }
+        }
+        #[cfg(test)]
+        fn cfg_test_fn() { let _ = "CAM4U_TEST_FN"; }
+        fn helper() { let _ = "x CAM4U_RUNTIME"; }
+    "##;
+    let production = strip_cfg_test_items(source);
+    let names = literal_cam4u_env_names(&production);
+    assert_eq!(
+        names,
+        ["CAM4U_COMPILE_TIME", "CAM4U_RUNTIME"]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    );
+}
+
+#[test]
+fn literal_cam4u_env_names_are_documented_in_readme() {
+    let root = repo_root();
+    let readme = fs::read_to_string(root.join("README.md")).expect("read README.md");
+    let mut documented = BTreeSet::new();
+    collect_cam4u_names(&readme, &mut documented);
+
+    let mut files = Vec::new();
+    rust_files(&root.join("src"), &mut files);
+    let mut used = BTreeSet::new();
+    for file in files {
+        let relative = file
+            .strip_prefix(&root)
+            .expect("source file under repo root")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if relative.ends_with("/tests.rs") || relative.contains("/tests/") {
+            continue;
+        }
+        let source = fs::read_to_string(&file)
+            .unwrap_or_else(|error| panic!("read {}: {error}", file.display()));
+        let production = strip_cfg_test_items(&source);
+        used.extend(literal_cam4u_env_names(&production));
+    }
+
+    assert!(
+        !used.is_empty(),
+        "expected literal CAM4U_* env vars in src/"
+    );
+    let missing: Vec<_> = used.difference(&documented).cloned().collect();
+    assert!(
+        missing.is_empty(),
+        "CAM4U_* env vars used in src/ but missing from README.md: {missing:?}"
+    );
 }
 
 #[test]

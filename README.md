@@ -43,12 +43,13 @@ macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app
 - 通过 nokhwa 枚举设备真实支持的格式，再逐个 `Exact` 尝试，优先 `MJPEG`；不依赖 `Closest`，解决只支持 640×480 YUYV 的 UVC 相机打不开的问题
 - 容忍采集卡异常帧：空 MJPEG 帧（例如 MS2109 在 1080p@60 下隔帧发送 `FF D8 FF D9`）按“无画面”跳过且永不因此停流，单帧解码失败只丢帧，持续解码失败才停止采集
 - 相机打不开时仍会读取并显示真实的分辨率 / 帧率 / 格式下拉框；选择后按所选格式自动重连，带宽不足时可以先降分辨率再恢复，不需要反复点击重试
-- 每相机独立采集线程，MJPEG / YUYV / NV12 等格式解码为 RGBA 或直接输出 BGRA（YUYV SIMD 路径），并在采集线程统一为 BGRA（GPUI `RenderImage` 的内部字节序）
+- 每相机独立采集线程：Linux 下通过 V4L2 `frame_raw` 按 `bytesused` 借用当前帧（不再整块 mmap 容量复制）；MJPEG 使用 zune-jpeg 0.5.17 直接输出 BGRA，YUYV / NV12 使用 yuvutils-rs 的 SIMD 转换，GRAY / RAWRGB / RAWBGR 各有专用 BGRA 快路径；帧像素以 `Arc` 共享给预览、识别和录像，避免整帧复制
 - 「只保留最新一帧」的邮箱机制，UI 卡顿时自动丢帧，不累积延迟
 - 响应式网格布局（1 / 2 / 3 列）
 - 单击画面把该相机放大为主画面、其余相机缩到底部边缘作为次要画面；再次点击主画面回到等分网格；点击预览区空白处会先关闭右侧设置面板，没有打开设置面板时回到等分网格
 - 主次画面切换使用真实的位移/缩放过渡：每台相机从原网格位置平滑移动到新位置；底部次要画面保持固定的最大尺寸并居中排列，空间不足时自动缩小，不会横向拉满
-  - 焦点模式下次要画面使用低分辨率缩略图（约 10Hz 刷新），避免为 220×160 的画面重复上传全分辨率纹理
+  - 预览统一使用持久 GPU `DynamicTexture`：按磁贴显示尺寸与 DPI 下采样上传（不上采样，`MAX_PREVIEW_LONG_EDGE=2560` 对所有分支生效；缩略图上限 480 最长边、约 10Hz 内容刷新但仍响应布局/DPI 几何变化），避免每帧创建/销毁独立纹理和为 220×160 的画面反复上传全分辨率纹理；创建/更新失败时记录错误并保留上一帧纹理（若尚无纹理则留空），不推进版本号，复用暂存字节重试并合并调度约 16ms 的重渲染，不按渲染帧率重复缩放整帧；不提供 `RenderImage` 回退
+  - 多相机快照通过单槽唤醒合并到 UI 批量应用，按会话 generation 过滤旧快照（旧会话仍消费 issues/录像完成报告，但不会覆盖新会话磁贴），渲染通知按约 60Hz 节流；即使相机刚被移除，也会先取走邮箱中的待发错误和录像完成报告。磁贴仍保留完整分辨率源帧，截图/Webhook 图片不受预览降采样影响
 - 每个相机信息条提供分辨率 / 帧率 / 格式 三个下拉框（共享相机真实 capabilities 约束）；信息条不再单独显示 FPS 文本，FPS 并入右侧指标面板；下拉框右侧的设置图标用于展开/收起设置面板，设置面板从右侧以与左侧栏一致的整列容器弹出；打开面板时该相机会自动成为主画面
 - 每相机 CPU / GPU / 内存占用统计：最近一分钟 FPS / CPU / GPU / RAM 历史曲线（基于 gpui-kit 的 `LineChart`；每相机 CPU 采样目前仅在 Linux 实现）
   - 始终显示在相机信息条右侧，不再提供 Stats 隐藏/展开按钮
@@ -71,6 +72,7 @@ macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app
   - 预览页信息条的分辨率 / 格式 / FPS 下拉框共享相机真实 capabilities；切换分辨率/格式时自动选择合法 FPS，不会产生相机不支持的组合
 - 截图：保存当前画面为 PNG
 - 录像：通过 ffmpeg 写成 MKV（MJPEG 直接 copy，其他格式编码为 H.264），不自己实现封装；
+  非 MJPEG 帧通过共享 `Arc` 零拷贝进入录像队列，MJPEG 只复制截断后的 payload；非 MJPEG 默认使用 `libx264`（`-preset veryfast`），可用 `CAM4U_FFMPEG_ENCODER` 显式指定硬件编码器（`nvenc` / `qsv` / `vaapi` / `videotoolbox` / `mf` 或完整编码器名，不自动探测、不静默回退）；开始录像时会统一校验该变量（包括 MJPEG，非 UTF-8 或未知值直接报错）；
   相机掉线或采集线程退出时会先收尾并提示文件是否保存成功，快速开始/停止导致没有写入任何帧时
   会删除空文件并提示「录像没有写入任何帧」
 - 自动 ROI + 条形码/二维码识别：使用 [zxing-cpp](https://crates.io/crates/zxing-cpp) 的上游检测器，后台 vision 线程异步分析
@@ -78,14 +80,14 @@ macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app
   - 识别成功后，内容字符串与底色框一起平行于条码长边（读取方向）旋转，贴着长边的上方或下方显示；长文本按当前画面可用宽度自动换行（最多 6 行，超出以省略号结尾），文字在图标左侧的文字列内居中；标签与检测框保持固定间距，空间不足时宁可被画面裁剪或跳过标签，也不会覆盖框线
   - 识别标签右侧带复制图标，和文字一起随标签旋转；点击标签任意位置即可把当前识别结果的原文写入剪贴板，并弹出一条「已复制识别结果」通知；悬停整块标签时光标变成手型并显示「点击复制识别结果」提示，预览画面本身不再显示手型光标（点击画面仍进入主画面）
   - 低清晰度时上游可能返回「检测到但解码失败」的位置；找不到则返回空，不再手搓覆盖大半画面的假 ROI
-  - 分析线程与采集线程解耦，队列容量 1；默认最多 10Hz 提交（`CAM4U_VISION_INTERVAL_MS` 可调），分析线程忙时跳过准备，避免逐帧 luma 转换拖慢采集
-  - 面向多相机 demo 做高召回：默认开启更努力的检测、旋转、反色、多尺度和去噪；检测到候选但解码失败时，会依次换用全局直方图和固定阈值二值化器重试
-  - 4K 相机最多降到 2560 长边分析，保留小条码细节；EAN/UPC 附加码也会尝试读取
+  - 分析线程与采集线程解耦，队列容量 1；采集线程默认最多 10Hz 提交（`CAM4U_VISION_INTERVAL_MS` 可调）共享帧句柄，灰度化、快速缩放和 zxing 分析都在工作线程完成，工作线程忙时跳过提交，避免拖慢采集
+  - 分阶段扫描：常规帧先走快速路径（`max_symbols=1`、`try_harder=false`、`try_denoise=false`，保留旋转/反色/适度缩放）；检测到候选但解码失败、周期到期（`CAM4U_VISION_FULL_SCAN_MS`，默认 250ms）或深度扫描（固定 2s，按相机标签错峰）时走完整高召回路径（TryHarder / TryRotate / TryInvert / TryDownscale / TryDenoise / 多符号）；普通完整扫描在 LocalAverage 无有效内容时依次尝试 GlobalHistogram/FixedThreshold，深度扫描会运行全部三个二值化器并合并去重结果，保留多码、小码、旋转/反色/低对比度识别；两次完整扫描之间的快速帧会合并最近一次完整扫描结果，保留多码/候选框并避免闪烁（额外符号/候选的刷新延迟最多约 250ms，深度扫描的额外二值化器每 2s 一次）
+  - 4K 相机最多降到 2560 长边分析，使用可复用的可分离定点三角/双线性快速缩放与缓冲池（不再经过 `image` 的 f32 中间图），保留小条码细节；EAN/UPC 附加码也会尝试读取
   - 左侧栏相机列表下方的扫码设置面板可以逐个勾选码制，并提供全部 / 一维码 / 二维码 / 关闭快捷项；选择会实时同步到所有相机的分析线程，取消全部勾选时只停止识别与绿框绘制
   - 扫码结果由单一生产者按「相机 + 物理目标」跟踪去重：同一目标持续可见（包括框移动、短暂无法解码退化成黄框 ROI 或短暂丢框）时只记一条，离开至少 2 秒后再次出现才记新的一条；本机日志与 Webhook 共享同一份事件与时间戳。扫码日志以 JSON Lines 追加到系统本地数据目录的 `cam4u/scan-events.jsonl`，可用 `CAM4U_SCAN_LOG` 覆盖路径。打开/重新打开扫码日志时，会在该相机下一次快照观察时把仍活跃的已解码目标重放写入一次（时间戳记录为打开时刻；若相机无新快照或目标已离开窗口则不重放），且不影响 Webhook 的去重状态
   - 侧栏底部的「应用设置」按钮打开独立的原生设置窗口；Webhook 区域提供总开关、URL 输入框与「测试」按钮，应用后写入系统本地数据目录的 `cam4u/settings.json`（可用 `CAM4U_SETTINGS` 覆盖路径）；关闭总开关时保留 URL 但不再推送。出现新的已解码扫码结果时，后台线程向该 URL 发送 `POST`，未开启完整画面时请求体与扫码日志 JSON 相同并带 `X-Cam4u-Event: scan`；不重试、不保证事件不丢，网络失败只记日志且不阻塞预览。开启开关/切换 URL 成功或发送线程从失败状态恢复时，会在该相机下一次快照观察时把仍活跃的已解码目标重放给 Webhook（时间戳记录为切换/恢复时刻；若相机无新快照或目标已离开窗口则不重放），不重复写入日志
   - 设置窗口里的「测试」按钮会在本机启动仅限回环地址的测试接收器（优先 `127.0.0.1:8765`，占用时顺延 8766~8775）、把 `/hook` 地址填入输入框并在浏览器打开调试页；调试页展示简单解析后的扫码字段与缩略图（限制最大显示尺寸，点击可打开大图 lightbox），`GET /events` 返回事件摘要 JSON，图片按需从 `/events/<id>/image` 加载
-  - 设置窗口里的「推送完整画面」开关（默认关闭）开启后，新扫码事件的 JSON 会额外附带 `image: { mime: "image/png", width, height, data_base64 }`，内容为当时该相机完整画面叠加 ROI 框（已解码绿框、候选黄框）和扫码结果标签；同一快照的多个检测共享一份画面（同批只复制/渲染/编码一次），其原始像素只计一次，并计入整个待发送队列共享的 128MB 图片预算（预算不足时该批降级为无图事件），像素复制仅在开启且有新事件时在 UI 线程执行一次，叠加渲染/PNG 编码/base64 与截图保存都在后台线程完成
+  - 设置窗口里的「推送完整画面」开关（默认关闭）开启后，新扫码事件的 JSON 会额外附带 `image: { mime: "image/png", width, height, data_base64 }`，内容为当时该相机完整画面叠加 ROI 框（已解码绿框、候选黄框）和扫码结果标签；同一快照的多个检测共享一份画面（同批只复制/渲染/编码一次），其原始像素只计一次，并计入整个待发送队列共享的 128MB 图片预算（预算不足时该批降级为无图事件）；UI 线程只克隆共享帧 `Arc`（不做像素复制），整帧像素复制、叠加渲染、PNG 编码与 base64 都在后台线程完成
   - 截图（拍照）与 Webhook 图片共用同一套叠加渲染，保存的画面包含与预览一致的 ROI 框和识别结果标签，便于定位
 - UI 使用 [gpui-kit](https://github.com/longbridge/gpui-kit) 的 `Button` / `Tag` / `Empty` / `Checkbox` / `Popover` / `Slider` / `Switch` / `RadioGroup` 组件
 - 界面文案跟随系统语言自动切换：中文系统用简体中文，其他语言回退英文；文案按语言/领域拆分在 `locales/<locale>/*.yml`，启动时用 `sys-locale` 检测一次，`gpui-kit` / `gpui-component` 自带的组件文案也会一起切换；驱动报告的相机控制项名称会映射到 `control.*`，macOS/Linux 的专有名称同样有中文文案；码制名称、`ffmpeg` / `PATH` / `Release` 等专有名词保持原样，不强行翻译
@@ -93,9 +95,10 @@ macOS 首次运行需要授予相机权限。发布产物会打包成 `cam4u.app
 ## 快速开始
 
 Linux 需要 V4L2、Vulkan，以及 Wayland 或 X11；macOS / Windows 通过 nokhwa 使用系统相机后端。
-录像需要系统安装 `ffmpeg`（5.0+，非 MJPEG 录像用到 `-fps_mode`）。程序会依次在 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`/usr/bin` 与 `PATH` 中查找（Windows 只查 `PATH`）；也可用 `CAM4U_FFMPEG` 指定路径。显式指定的路径不可执行时不会回退到其他 ffmpeg，而是直接报错。
+录像需要系统安装 `ffmpeg`（5.0+，非 MJPEG 录像用到 `-fps_mode`）。程序会依次在 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`/usr/bin` 与 `PATH` 中查找（Windows 只查 `PATH`）；也可用 `CAM4U_FFMPEG` 指定路径。显式指定的路径不可执行时不会回退到其他 ffmpeg，而是直接报错。非 MJPEG 录像默认使用 `libx264`；如需硬件编码，可用 `CAM4U_FFMPEG_ENCODER` 显式指定 `nvenc` / `qsv` / `vaapi` / `videotoolbox` / `mf`（或完整编码器名 `h264_nvenc` 等）。不会自动探测或静默回退到 `libx264`：非 UTF-8 或未知值在开始录像时直接报错（含 MJPEG，MJPEG 仍走 copy），硬件编码器不可用时由 ffmpeg 在录像创建/写入阶段报错；VAAPI 固定使用 `/dev/dri/renderD128`。
 Rust 版本要求 1.100+。
 条形码检测使用 `zxing-cpp` 的 bundled 构建，首次编译会同时编译 C++ 源码，时间会比之前长。
+Linux 下对 `nokhwa-bindings-linux 0.1.4` 做了内联补丁（`vendor/nokhwa-bindings-linux`），让 V4L2 `frame()` / `frame_raw()` 按 `bytesused` 截断，避免复制整块 mmap 容量和尾部残留脏数据；`nokhwa` 本身的 macOS 格式过滤补丁仍维护在 `vendor/nokhwa`。
 
 ```bash
 # 开发验证：编译速度优先
@@ -175,6 +178,7 @@ Linux / Windows 按 `ctrl-shift-i`，macOS 按 `cmd-alt-i` 开关。
 `$env:CAM4U_PROFILE=1` 这类写法。
 `CAM4U_PROFILE` / `CAM4U_DISABLE_VISION` / `CAM4U_DEBUG_DETECTIONS` / `CAM4U_UPDATE_DEV`
 接受 `1/true/yes/on` 作为开启值，`0/false/no/off` 视为关闭。
+其他常用配置：`CAM4U_VISION_INTERVAL_MS`（视觉提交间隔，默认 100ms）、`CAM4U_VISION_FULL_SCAN_MS`（完整高召回扫描周期，默认 250ms）、`CAM4U_FFMPEG_ENCODER`（默认 `libx264`；显式指定 `nvenc` / `qsv` / `vaapi` / `videotoolbox` / `mf` 或完整编码器名；非 UTF-8 或不支持的值会在开始录像时报错，包括 MJPEG 录像）。
 
 查看当前设备与支持格式：
 
@@ -469,9 +473,9 @@ src/
 │   ├── pipeline.rs         # 采集线程主循环 + vision worker 提交
 │   ├── profile.rs          # 可选预览分段计时
 │   ├── session.rs          # 会话生命周期 + 最新帧邮箱
-│   ├── decode.rs           # MJPEG / YUYV → BGRA（统一 GPUI 字节序）
-│   ├── recording.rs        # ffmpeg 子进程录像
-│   ├── ffmpeg.rs           # 定位 ffmpeg（固定目录优先，其次 PATH）
+│   ├── decode.rs           # MJPEG / YUYV / NV12 / GRAY / RAW → BGRA 专用快路径
+│   ├── recording.rs        # ffmpeg 子进程录像（共享帧零拷贝队列）
+│   ├── ffmpeg.rs           # 定位 ffmpeg、H.264 编码器显式选择（默认 libx264）
 │   ├── capabilities.rs     # 格式组合去重/排序/打开优先级
 │   ├── fps.rs              # 平滑帧率
 │   ├── frame_size.rs       # 原始帧期望长度
@@ -480,7 +484,7 @@ src/
 │   ├── mod.rs              # 模块声明与采样器导出
 │   ├── metrics.rs          # 每相机 CPU / 堆内存（tracking-allocator）
 │   └── app_metrics.rs      # 应用 FPS / CPU / GPU / RSS（Linux GPU 读 DRM fdinfo）
-├── util.rs                 # 跨层小工具：环境变量、数据路径、字节格式化、panic 文案
+├── util.rs                 # 跨层小工具：环境变量、数据路径、字节格式化、快速缩放、panic 文案
 ├── update.rs               # 更新服务：清单、渠道、下载、校验、替换（不依赖 GPUI）
 ├── settings.rs             # 应用设置持久化（webhook_enabled / webhook_url / include_scan_image / update_channel）+ URL 校验/脱敏
 ├── settings/
@@ -499,7 +503,7 @@ src/
 │   ├── actions.rs          # 截图、录像、重试
 │   ├── camera_layout.rs    # 主次布局计算 + 位移/缩放动画
 │   ├── view.rs             # 左侧栏、选择器、Render
-│   ├── camera_tile.rs      # 相机磁贴状态、工具条与布局外壳
+│   ├── camera_tile.rs      # 相机磁贴状态、DynamicTexture 预览、工具条与布局外壳
 │   ├── camera_overlay.rs   # 画面绘制、ROI 框与识别标签叠加
 │   ├── detection_label.rs  # 识别文字/底色随四角框旋转、画面内定位与复制命中/悬停提示
 │   ├── format_select.rs    # 生成格式下拉选项 + 菜单（缓存由 CameraTile 持有）
@@ -521,46 +525,47 @@ src/
 │   └── theme.rs            # 配色常量
 └── vision/                 # 条形码/二维码检测
     ├── mod.rs              # analyze 入口
-    ├── prepare.rs          # BGRA→灰度、缩放
-    ├── decode.rs           # zxing-cpp 检测/识别 + 四角坐标
+    ├── prepare.rs          # BGRA→灰度、快速定点缩放、缓冲复用
+    ├── decode.rs           # zxing-cpp 检测/识别 + 四角坐标（快速/完整分阶段）
     ├── refine.rs           # 拟合旋转矩形并扩展到完整条码高度
-    └── worker.rs           # 每相机分析线程 + 最新结果邮箱
+    └── worker.rs           # 每相机分析线程 + 共享帧准备 + 最新结果邮箱
 ```
 
 数据流：
 
 ```
-nokhwa 相机
-   │  Camera::frame()
+nokhwa / V4L2 相机
+   │  frame_raw()/frame()（Linux 按 bytesused 截断）
    ▼
-采集线程 ── 解码/转换 BGRA（YUYV 直出；其他路径 RGBA 后交换）→ 灰度化/缩放 ── 提交到容量 1 的 vision 队列
+采集线程 ── 解码直接输出 BGRA ── Frame { pixels: Arc<Vec<u8>> } 共享给邮箱与 vision 队列
    │                                             │
    │                                             ▼
-   │                                        zxing-cpp 检测/识别
-   │                                        → 四角框 + 文本 → 结果邮箱
+   │                                      vision worker：灰度 / 快速缩放 / zxing 分阶段识别
+   │                                      → 四角框 + 文本 → 结果邮箱
    │                                             │
    ▼                                             │
 邮箱保存最新一帧与状态（Mutex<MailboxState>）
    │
    ▼
-async-channel 唤醒（容量 1，合并通知）
+单槽合并唤醒（按会话 generation 过滤旧快照，批量取脏相机最新帧，约 60Hz 节流通知）
    │
    ▼
-GPUI 任务 ── 替换 RenderImage ── cx.notify()
-   │
+CameraTile ── 按显示尺寸降采样 ── DynamicTexture 上传/更新（失败保留旧纹理/空白并合并调度重试）
+   │                                             ▲
+   │                                             └─ Cam4uApp ── 节流后 cx.notify()
    ▼
 Canvas 绘制图像 + 绿色旋转框 + 随框旋转的识别文字
 ```
 
 关键设计点：
 
-- **采集与 UI 解耦**：采集线程不接触 GPUI，UI 只消费 `CameraSnapshot`。
-- **采集与分析解耦**：`vision::VisionWorker` 独立线程，队列容量 1；默认 10Hz 提交并在分析忙时跳过准备，识别慢时不会拖慢预览。
+- **采集与 UI 解耦**：采集线程不接触 GPUI，UI 只消费 `CameraSnapshot`；帧像素通过 `Arc` 共享，避免预览/识别/录像之间复制整帧。
+- **采集与分析解耦**：`vision::VisionWorker` 独立线程，队列容量 1；默认 10Hz 提交共享帧句柄，灰度化/缩放/识别都在工作线程完成，分析忙时直接跳过提交，识别慢时不会拖慢采集；常规帧快速路径与难码/多码完整路径自动切换。
 - **资源采样不阻塞 UI**：应用级 CPU / GPU / RSS 在独立线程每秒采样，每相机 CPU 在采集线程采样；UI 接收后台线程推送的应用级 `MetricsPoint`，每相机 CPU/RAM 读取采集线程写入的原子值。
-- **背压策略**：UI 永远只取最新帧，不会因为渲染慢而排队积压。
-- **上游检测**：使用 zxing-cpp 的 TryHarder / TryRotate / TryInvert / TryDownscale / TryDenoise / ReturnErrors，减少手写图像算法和误报。
-- **减少重复分配**：vision worker 回收未缩放的 luma 缓冲；识别标签按文本、可用宽度和 DPI 缓存换行/字形结果；打开相机时优先复用枚举用的 nokhwa `Camera`，失败后才重新创建设备。
-- **资源释放**：每帧替换 `RenderImage` 时调用 `App::drop_image`，释放旧的 sprite atlas 贴图。
+- **背压策略**：UI 永远只取最新帧，不会因为渲染慢而排队积压；多相机唤醒合并为单 UI 任务，预览纹理只在帧版本或显示尺寸变化时更新。
+- **上游检测**：使用 zxing-cpp 的 TryHarder / TryRotate / TryInvert / TryDownscale / TryDenoise / ReturnErrors，减少手写图像算法和误报；快速路径 `max_symbols=1` / `try_harder=false`，周期性/候选回退到完整多码高召回路径。
+- **减少重复分配**：Linux 采集零拷贝借用 mmap 帧；vision worker 跨帧复用 luma、源灰度和 resize 临时缓冲，并用可分离定点三角/双线性缩放替代 `image` 的 f32 中间图；预览复用降采样 staging/scratch；识别标签按文本、可用宽度和 DPI 缓存换行/字形结果；打开相机时优先复用枚举用的 nokhwa `Camera`，失败后才重新创建设备。
+- **资源释放**：每相机持有一块持久 `DynamicTexture`，尺寸变化/移除/销毁时释放；创建/更新失败保留上一帧纹理（若尚无纹理则留空），记录错误并安排有界重试，不维护 `RenderImage` 回退路径。
 - **设备占用**：`CaptureSession` Drop 时通知线程退出并 `join`；删除/禁用由后台 reaper 异步回收，重试会等待回收完成后再重新打开设备。
 
 ## 截图与录像
@@ -593,6 +598,8 @@ Canvas 绘制图像 + 绿色旋转框 + 随框旋转的识别文字
 - 把条码缩小后嵌入 1280×720 画面，验证小目标识别；
 - 旋转 90° 后验证返回四角框是倾斜的，而不是横平竖直；
 - 极小/模糊条码不产生覆盖大半画面的假 ROI；
+- 快速定点缩放下条码/二维码仍能解码（`tests/barcode_decode.rs` 覆盖 Code 128 与大于 2560 画面中的 QR）；
+- `src/capture/decode.rs` 覆盖 MJPEG BGRA 直出、YUYV/NV12/GRAY/RAWBGR/RAWRGB 通道顺序/零尺寸校验，以及损坏/空 MJPEG 帧处理；录像测试覆盖共享帧队列、MJPEG 缓冲回收与各编码器参数；预览测试覆盖 staging 复用/尺寸上限、缩略图几何刷新、降采样后截图仍为全分辨率、旧会话 generation 过滤与失败重试调度；worker 测试覆盖分阶段多码缓存、epoch 重置、深扫推进、panic 回收与环境变量解析；
 - `domain/camera.rs` 的单元测试覆盖格式组合规则，`domain/frame.rs` 覆盖帧布局校验，
   `domain/metrics.rs` 覆盖历史窗口；`tests/camera_registry.rs` 覆盖设备发现差量，不依赖硬件或 UI。
 - `tests/consistency.rs` 校验中英文文案 key 树、代码里的字面量 `t!` key、
@@ -604,7 +611,10 @@ Canvas 绘制图像 + 绿色旋转框 + 随框旋转的识别文字
 - 格式选择默认优先 MJPEG 与可用分辨率；切换格式时会先停止流再重新打开，部分驱动仍可能拒绝某些组合。
 - 相机控制项由 nokhwa/驱动决定；未暴露的曝光、对焦等参数无法调节。
 - macOS 发布包使用 `cam4u.app` + `Info.plist` 申请相机权限；未做 Developer ID 签名/notarization，首次打开可能需要在系统设置中手动允许。
-- 每帧在 CPU 上解码；相机数量很多或分辨率很高时可考虑 GPU 解码/上传。
+- 每帧仍在 CPU 上解码（Linux 采集已按 `bytesused` 零拷贝借用、MJPEG 直接 BGRA，但 4K MJPEG 仍占 CPU；解码后的最终帧缓冲每帧独立分配一次并由 `Arc` 共享）；相机数量很多或分辨率很高时可考虑 GPU 解码/上传。
+- 录像的 `CAM4U_FFMPEG_ENCODER` 只做显式选择并统一校验（非 UTF-8/未知值报错，包括 MJPEG 启动 copy 时），不探测 ffmpeg 是否支持；硬件编码器不可用时会在开始录像或写入阶段报错，不会自动回退 `libx264`；VAAPI 固定使用 `/dev/dri/renderD128`。
+- 预览只使用 gpui-fast `DynamicTexture`；创建/更新失败保留旧纹理（若有），仅在尚无纹理时留空，并调度约 16ms 重试；不提供 `RenderImage` 回退。分阶段识别的多码/候选结果以完整扫描周期（默认 250ms）刷新；深度扫描固定 2s，会运行全部三个二值化器并合并结果。
+- 测试基准中的“9~10ms”等数字来自单核合成画面实测，实际耗时随 CPU、分辨率和画面内容变化；debug 构建的依赖未优化，不具参考性。
 - 低分辨率/强模糊条码可能完全检测不到，或只能返回候选框；优先提高分辨率、曝光和对焦，而不是继续堆图像算法。
 
 ## 许可证
