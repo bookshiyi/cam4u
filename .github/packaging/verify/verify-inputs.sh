@@ -51,13 +51,13 @@ for dir in "$root/.github/workflows" "$root/.github/actions" "$root/.github/pack
 done
 
 # 1. shell 语法。发布链路的每一步都是脚本，一个引号错误就能让整条流水线
-#    停在最后。AUR 的 PKGBUILD 模板本身也是 shell 脚本，一起检查。
+#    停在最后。AUR 的 PKGBUILD 模板（含 Nightly 模板）本身也是 shell 脚本，一起检查。
 begin
 shell_count=0
 while IFS= read -r -d '' script; do
     bash -n "$script" || err "bash -n failed: ${script#"$root"/}"
     shell_count=$((shell_count + 1))
-done < <(find "$root/.github" \( -name '*.sh' -o -name 'PKGBUILD' \) -print0)
+done < <(find "$root/.github" \( -name '*.sh' -o -name 'PKGBUILD*' \) -print0)
 if [ "$shell_count" -eq 0 ]; then
     err "no shell scripts found under .github"
 fi
@@ -362,6 +362,7 @@ begin
 for static in \
     .github/packaging/templates/cam4u.desktop \
     .github/packaging/templates/aur/PKGBUILD \
+    .github/packaging/templates/aur/PKGBUILD-nightly \
     .github/packaging/templates/Info.plist \
     .github/packaging/templates/nfpm.yaml \
     .github/packaging/templates/msix/Package.appxmanifest \
@@ -371,6 +372,41 @@ for static in \
     [ -f "$root/$static" ] || err "missing static input: $static"
 done
 note "static inputs exist"
+
+begin
+# 14. AUR 模板契约。render-pkgbuild.sh 按 channel 选模板、替换占位符并显式断言
+#     pkgname/pkgver/sha256sums/source；这里提前保证模板里的包名、互斥声明和
+#     稳定版/滚动版语义不会写反。整行精确匹配是有意严格：这些字段是 AUR 包的发布
+#     契约，改动时应同步更新模板、门禁和渲染断言，而不是让 CI 静默放过。
+stable_template=.github/packaging/templates/aur/PKGBUILD
+nightly_template=.github/packaging/templates/aur/PKGBUILD-nightly
+grep -qxF 'pkgname=cam4u-bin' "$root/$stable_template" \
+    || err "stable AUR template must declare pkgname=cam4u-bin"
+grep -qxF 'pkgname=cam4u-nightly-bin' "$root/$nightly_template" \
+    || err "nightly AUR template must declare pkgname=cam4u-nightly-bin"
+for template in "$stable_template" "$nightly_template"; do
+    grep -qxF 'pkgver=@PKGVER@' "$root/$template" \
+        || err "$template is missing the pkgver placeholder"
+    grep -qxF 'url="https://github.com/@REPO@"' "$root/$template" \
+        || err "$template must declare url=\"https://github.com/@REPO@\""
+    grep -qE '^source=.*\$url/releases/download/' "$root/$template" \
+        || err "$template source line must depend on \$url"
+done
+grep -qxF "conflicts=('cam4u' 'cam4u-nightly-bin')" "$root/$stable_template" \
+    || err "stable AUR template must conflict with cam4u-nightly-bin"
+grep -qxF "conflicts=('cam4u' 'cam4u-bin')" "$root/$nightly_template" \
+    || err "nightly AUR template must conflict with cam4u-bin"
+grep -qxF "sha256sums=('@SHA256@')" "$root/$stable_template" \
+    || err "stable AUR template must use the sha256sums placeholder"
+grep -qxF "sha256sums=('SKIP')" "$root/$nightly_template" \
+    || err "nightly AUR template must use SKIP checksums for the rolling source"
+grep -qxF 'source=("$_pkgname-$pkgver-x86_64.tar.gz::$url/releases/download/v$pkgver/cam4u-x86_64-unknown-linux-gnu.tar.gz")' \
+    "$root/$stable_template" \
+    || err "stable AUR template source must point at /releases/download/v\$pkgver/cam4u-x86_64-unknown-linux-gnu.tar.gz"
+grep -qxF 'source=("$_pkgname-$pkgver-x86_64.tar.gz::$url/releases/download/nightly/cam4u-x86_64-unknown-linux-gnu.tar.gz")' \
+    "$root/$nightly_template" \
+    || err "nightly AUR template source must point at /releases/download/nightly/cam4u-x86_64-unknown-linux-gnu.tar.gz"
+note "AUR PKGBUILD templates match their channel contracts"
 
 if [ "$fail" -ne 0 ]; then
     echo "::error::repository inputs are not publishable" >&2

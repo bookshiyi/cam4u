@@ -12,7 +12,7 @@ CI 和发布相关的脚本、模板。运行时业务代码不依赖这里。
 | `archive/` | `package.yml` | 把二进制打成交付归档（tar.gz / zip / .app） |
 | `package/` | `package.yml` | 把二进制打成安装包（deb / rpm / AppImage / MSIX） |
 | `publish/` | `publish.yml`、`publish-nightly.yml`、`publish-aur.yml`、`publish-winget.yml`、`publish-msstore.yml` | 生成更新清单、创建 Release、渲染 PKGBUILD 等对外动作 |
-| `templates/` | 上面多个环节 | 静态输入：nfpm.yaml、desktop 文件、Info.plist、PKGBUILD、winget 清单模板、MSIX 清单模板 |
+| `templates/` | 上面多个环节 | 静态输入：nfpm.yaml、desktop 文件、Info.plist、PKGBUILD（正式版 / Nightly）、winget 清单模板、MSIX 清单模板 |
 
 ## targets.json 是唯一真源
 
@@ -34,8 +34,9 @@ CI 和发布相关的脚本、模板。运行时业务代码不依赖这里。
   `install-appimagetool.sh` 是 CI 专用（需要 sudo 和 `GITHUB_ENV`）。
 - MSIX 清单里的商店标识只来自环境变量，仓库里不存任何 Partner Center 的值。
 - **stdout 是数据，stderr 是日志**。需要给 workflow 传值的脚本（`verify-tag.sh`、
-  `verify-release-state.sh`、`is-latest.sh`、`resolve-publishers.sh`）只在 stdout
-  输出结果。
+  `verify-release-state.sh`、`is-latest.sh`、`resolve-publishers.sh`、
+  `render-pkgbuild.sh`）只在 stdout 输出结果；`render-pkgbuild.sh` 输出
+  `pkgname` / `version` / `sha256` / `commit_message` 供 workflow 写入 `$GITHUB_OUTPUT`。
 - `archive/` / `package/` 脚本只断言"至少拿到一个输入"；**确切的架构集合由
   `expected-assets.py` 按 `targets.json` 校验**，避免数量写在两处。`verify/`
   脚本会额外校验 tag、版本和发布状态等完整契约。
@@ -49,13 +50,13 @@ CI 和发布相关的脚本、模板。运行时业务代码不依赖这里。
 
 | 文件 | 用途 |
 | --- | --- |
-| `verify-inputs.sh` | PR 阶段就跑：脚本语法（含 PowerShell）、YAML 重复 key、plist 与图标资产、MSIX 清单渲染、targets.json 与其 MSIX 架构映射、workflow 与脚本引用、静态输入是否存在 |
+| `verify-inputs.sh` | PR 阶段就跑：脚本语法（含 PowerShell 与 AUR PKGBUILD 模板）、YAML 重复 key、plist 与图标资产、MSIX 清单渲染、targets.json 与其 MSIX 架构映射、AUR PKGBUILD 模板契约（包名、互斥 conflicts、占位符、source 与校验和）、workflow 与脚本引用、静态输入是否存在 |
 | `verify-tag.sh` | tag 形态、与 `Cargo.toml` 版本一致、必须来自 `main` 或 `release/*` |
 | `verify-release-state.sh` | 判定 `new` / `repair` / `complete`（含 draft、latest.json 内容），支持同一 tag 安全重跑 |
 | `is-latest.sh` | 判断某个 tag 是否仍是最新正式版；自动分发渠道用它防止回退旧版本 |
 | `verify-yaml.py` | 检测重复 key（`safe_load` 是 last-wins，而 Actions 会拒绝加载） |
 | `verify-pwsh.py` | 用 PowerShell 自己的 parser 检查 workflow 内联的 `shell: pwsh`（含 `defaults` 继承）和工作区里的 `.ps1` |
-| `resolve-publishers.sh` | 用 `vars.PUBLISH_AUR` / `PUBLISH_WINGET` / `PUBLISH_MSSTORE` 决定分发渠道是否启用（AUR/WinGet 未设置时按凭据自动判定，Store 必须显式设为 `true`） |
+| `resolve-publishers.sh` | 用 `vars.PUBLISH_AUR` / `vars.PUBLISH_AUR_NIGHTLY` / `PUBLISH_WINGET` / `PUBLISH_MSSTORE` 决定分发渠道是否启用（AUR/WinGet 未设置时按凭据自动判定，Store 必须显式设为 `true`）；可选参数 `nightly` 跳过“非最新正式版”提示并支持 `PUBLISH_AUR_NIGHTLY` 覆盖，第二个参数 `aur` 只评估 AUR |
 | `expected-assets.py` | 从 `targets.json` 推导期望资产集合，`list` 或 `check`；`--archives-only` 用于只发自更新归档的 Nightly |
 | `verify-release.sh` / `verify-manifest.py` | 发布后用线上地址回验 `latest.json` 和每个资产 |
 
@@ -91,7 +92,11 @@ CI 和发布相关的脚本、模板。运行时业务代码不依赖这里。
 | `create-release.sh` | 幂等地创建或修补 GitHub Release（重跑走 `upload --clobber`） |
 | `publish-nightly.sh` | 创建/更新滚动 `nightly` 预发布，资产和清单以 `--clobber` 覆盖 |
 | `gen-update-manifest.py` | 从 `dist/` 的最终归档生成 `latest.json` |
-| `render-pkgbuild.sh` | 下载归档、校验布局、算 SHA-256，渲染 AUR PKGBUILD |
+| `render-pkgbuild.sh` | 按 channel 渲染正式版 `cam4u-bin` 或 Nightly `cam4u-nightly-bin` 的 PKGBUILD：下载归档、校验布局、算 SHA-256；Nightly 额外核对 `nightly/latest.json` 的版本与资产摘要并对 CDN 陈旧做有限重试；模板字段契约由 `verify-inputs.sh` 检查，渲染后断言占位符替换、`pkgname` / `pkgver` / `sha256sums` / `source`；stdout 输出 `pkgname` / `version` / `sha256` / `commit_message` |
+
+`publish-aur.yml` 的并发按 channel 分组（稳定版与 Nightly 分开），同一包的推送串行，
+两个包互不阻塞。Nightly 推送前还会通过 GitHub Release API 确认发布已完成并带成功构建
+标记，再复核 CDN 清单的版本与归档摘要。
 
 ## 命名约定
 

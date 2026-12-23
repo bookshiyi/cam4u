@@ -1,15 +1,25 @@
 name: Publish AUR
 
-# 环节：publish-aur。把 cam4u-bin 推到 AUR。
-# 既能由 release.yml 在发布成功后调用，也能手动重跑（补发/修 AUR 包）。
+# 环节：publish-aur。把 cam4u-bin（正式版）或 cam4u-nightly-bin（Nightly）推到 AUR。
+# 既能由 release.yml / nightly.yml 在发布成功后调用，也能手动重跑（补发/修 AUR 包）。
 
 on:
   workflow_call:
     inputs:
+      channel:
+        description: "发布渠道：stable（cam4u-bin）或 nightly（cam4u-nightly-bin）"
+        required: false
+        type: string
+        default: stable
       tag:
-        description: "要发布到 AUR 的 release tag（例如 vX.Y.Z）"
+        description: "要发布到 AUR 的 release tag：stable 为 vX.Y.Z，nightly 固定为 nightly"
         required: true
         type: string
+      version:
+        description: "Nightly 版本号（X.Y.Z-nightly.YYYYMMDD.RUN）；留空时从已发布的 nightly/latest.json 读取"
+        required: false
+        type: string
+        default: ""
     secrets:
       AUR_USERNAME:
         required: true
@@ -19,17 +29,28 @@ on:
         required: true
   workflow_dispatch:
     inputs:
+      channel:
+        description: "发布渠道：stable 或 nightly"
+        required: false
+        type: string
+        default: stable
       tag:
-        description: "要发布到 AUR 的 release tag（例如 vX.Y.Z）"
+        description: "要发布到 AUR 的 release tag（stable 例如 vX.Y.Z；nightly 固定为 nightly）"
         required: true
         type: string
+      version:
+        description: "Nightly 版本号；留空时从已发布的 nightly/latest.json 读取"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
-# AUR 包名固定，并发会互相覆盖；放在环节自己身上比放在 release.yml 上更贴职责。
+# AUR 推送按渠道/包分别串行化：并发写同一个包仓库会互相覆盖，但稳定版和
+# Nightly 是两个独立仓库，不应互相顶掉 pending job。
 concurrency:
-  group: publish-aur
+  group: publish-aur-${{ inputs.channel || 'stable' }}
   cancel-in-progress: false
 
 jobs:
@@ -41,9 +62,10 @@ jobs:
       - uses: actions/checkout@v7
 
       # 分发时刻重新确认一遍：verify 算 latest 是在构建开始之前，中间可能又发了更高的版本。
-      # 读陈旧值会把 AUR/WinGet/Store 静默回退到旧版本。
+      # 读陈旧值会把 AUR/WinGet/Store 静默回退到旧版本。Nightly 是滚动预发布，不适用这个检查。
       - name: Check this tag is still the latest release
         id: latest
+        if: ${{ inputs.channel == 'stable' }}
         shell: bash
         env:
           TAG: ${{ inputs.tag }}
@@ -51,35 +73,144 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [ "$(bash .github/packaging/verify/is-latest.sh "$TAG" "$REPO")" != "true" ]; then
+          if ! latest="$(bash .github/packaging/verify/is-latest.sh "$TAG" "$REPO")"; then
+              echo "::error::cannot determine whether $TAG is the latest release" >&2
+              exit 1
+          fi
+          if [ "$latest" != "true" ]; then
               echo "::notice::$TAG is no longer the latest release; AUR will not be updated" >&2
               echo "skip=true" >> "$GITHUB_OUTPUT"
           else
               echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # 渲染时会把归档下载下来逐项校验布局、算出 sha256；任何不匹配都在
-      # 推送到 AUR 之前失败。
+      # 渲染时会把归档下载下来逐项校验布局、算出 sha256（Nightly 还会核对 latest.json
+      # 的版本与资产摘要）；任何不匹配都在推送到 AUR 之前失败。
       - name: Render PKGBUILD
-        if: steps.latest.outputs.skip != 'true'
+        id: render
+        if: ${{ inputs.channel == 'nightly' || steps.latest.outputs.skip != 'true' }}
         shell: bash
         env:
+          CHANNEL: ${{ inputs.channel }}
           TAG: ${{ inputs.tag }}
+          VERSION: ${{ inputs.version }}
           REPO: ${{ github.repository }}
-        run: bash .github/packaging/publish/render-pkgbuild.sh "$TAG" aur "$REPO"
+        run: |
+          bash .github/packaging/publish/render-pkgbuild.sh \
+              "$CHANNEL" "$TAG" aur "$REPO" "$VERSION" >> "$GITHUB_OUTPUT"
+
+      # 防止渲染期间又生成了更新的 Nightly：滚动 tag 的资产已经换了，旧 PKGBUILD 不能推上去。
+      # 先通过 Release API 确认发布已完成并写入 marker，再对 CDN 上的 version/digest 做有限重试，
+      # 避免只信任同一份可能陈旧的 CDN 清单。
+      - name: Verify nightly is still current
+        if: ${{ inputs.channel == 'nightly' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ steps.render.outputs.version }}
+          SHA256: ${{ steps.render.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          asset='cam4u-x86_64-unknown-linux-gnu.tar.gz'
+          if [ -z "$VERSION" ] || [[ ! "$SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::missing rendered version/sha256 for nightly AUR verification"
+              exit 1
+          fi
+
+          release_json="$(mktemp)"
+          trap 'rm -f "$release_json"' EXIT
+          if ! gh api "repos/$REPO/releases/tags/nightly" > "$release_json"; then
+              echo "::error::cannot read nightly release metadata"
+              exit 1
+          fi
+          release_version=""
+          if ! release_version="$(python3 - "$release_json" <<'PY'
+          import json, re, sys
+          release = json.load(open(sys.argv[1]))
+          if release.get("draft"):
+              sys.exit("nightly release is still a draft")
+          body = release.get("body") or ""
+          if not re.search(r"<!-- nightly-commit: [0-9a-f]{40} -->", body):
+              sys.exit("nightly release has no successful-build marker yet")
+          match = re.search(r"^- 版本：`([^`]+)`$", body, flags=re.MULTILINE)
+          if not match:
+              sys.exit("nightly release body has no version line")
+          print(match.group(1))
+          PY
+          )"; then
+              echo "::error::nightly release is not ready for AUR publishing"
+              exit 1
+          fi
+          if [ "$release_version" != "$VERSION" ]; then
+              echo "::error::rendered version $VERSION does not match nightly release version $release_version; re-run publish-aur"
+              exit 1
+          fi
+
+          expected_digest="sha256:${SHA256}"
+          last=""
+          for attempt in {1..12}; do
+              manifest="$(mktemp)"
+              parsed=""
+              fetch_error=""
+              if curl -fsSL --connect-timeout 15 --max-time 120 \
+                  --retry 3 --retry-all-errors --retry-delay 5 \
+                  -o "$manifest" \
+                  "https://github.com/$REPO/releases/download/nightly/latest.json"; then
+                  if ! parsed="$(python3 - "$manifest" "$asset" <<'PY'
+          import json, sys
+          m = json.load(open(sys.argv[1]))
+          release = m["releases"][0]
+          digest = next((a.get("digest", "") for a in release["assets"]
+                         if a.get("name") == sys.argv[2]), "")
+          print(release["version"])
+          print(digest)
+          PY
+                  )"; then
+                      parsed=""
+                      fetch_error="cannot parse nightly/latest.json"
+                  fi
+              else
+                  fetch_error="cannot download nightly/latest.json"
+              fi
+              rm -f "$manifest"
+              current=""
+              digest=""
+              if [ -n "$parsed" ]; then
+                  current="${parsed%%$'\n'*}"
+                  if [[ "$parsed" == *$'\n'* ]]; then
+                      digest="${parsed#*$'\n'}"
+                  fi
+              fi
+              if [ -n "$fetch_error" ]; then
+                  last="$fetch_error"
+              else
+                  last="version=$current digest=$digest"
+              fi
+              if [ "$current" = "$VERSION" ] && [ "$digest" = "$expected_digest" ]; then
+                  echo "nightly $VERSION still matches rendered $asset digest" >&2
+                  exit 0
+              fi
+              if [ "$attempt" -lt 12 ]; then
+                  echo "nightly manifest is not current (attempt $attempt/12: $last); retrying in 5s" >&2
+                  sleep 5
+              fi
+          done
+          echo "::error::nightly manifest does not match rendered PKGBUILD (expected version=$VERSION digest=$expected_digest, last seen $last); refusing stale AUR push"
+          exit 1
 
       - name: Publish AUR package
-        if: steps.latest.outputs.skip != 'true'
+        if: ${{ steps.render.outputs.pkgname != '' }}
         uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
         with:
-          pkgname: cam4u-bin
+          pkgname: ${{ steps.render.outputs.pkgname }}
           pkgbuild: ./aur/PKGBUILD
           # 不走 makepkg 构建：上面已逐项校验归档布局，-bin 包本身只做解包安装。
           test: false
-          # 同一 tag 重跑时 PKGBUILD 没变化，允许空提交，避免重跑必红。
+          # 同一版本重跑时 PKGBUILD 没变化，允许空提交，避免重跑必红。
           allow_empty_commits: true
           commit_username: ${{ secrets.AUR_USERNAME }}
           commit_email: ${{ secrets.AUR_EMAIL }}
           ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-          commit_message: Update to ${{ inputs.tag }}
+          commit_message: ${{ steps.render.outputs.commit_message }}
           ssh_keyscan_types: rsa,ecdsa,ed25519

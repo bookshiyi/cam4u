@@ -261,16 +261,33 @@ deb / rpm 的 `libc6` / `glibc` 依赖带版本下限，数值由 `package-deb-r
 
 ### AUR
 
-AUR 上是 `cam4u-bin`：直接安装 Release 里的预编译二进制，由
-`.github/workflows/publish-aur.yml` 在 tag 发布后渲染 PKGBUILD（版本号 + 资产 SHA-256）并推送。
-目前 PKGBUILD 只声明 `x86_64`；Linux arm64 请使用 Release 归档或 AppImage。
+AUR 上有两个包：
+
+- `cam4u-bin`：正式版，直接安装 Release 里的预编译二进制，由
+  `.github/workflows/publish-aur.yml` 在 tag 发布后渲染 PKGBUILD（版本号 + 资产 SHA-256）并推送。
+- `cam4u-nightly-bin`：Nightly，直接安装滚动 `nightly` Release 里的 Linux 归档，由
+  `nightly.yml` 在 Nightly 发布并回验成功后自动更新。两个包的 `conflicts` 都包含
+  `cam4u` 和另一个包（`cam4u-bin` ↔ `cam4u-nightly-bin`），同一时间只能装一个。
+
+`nightly` 资产每天会被覆盖，因此 Nightly PKGBUILD 的 `source` 指向固定地址、
+`sha256sums` 使用 `SKIP`。CI 渲染时会下载归档并与 `nightly/latest.json` 记录的
+SHA-256 对比，但用户以后从 AUR 重建/安装时可能拿到更新后的滚动归档，`pkgver` 记录
+可能与实际二进制版本不一致，这是滚动 tag 设计的已知取舍。`pkgver` 形如
+`0.2.8.nightly.20261223.42`，预发布号里的 `-` 会替换成 `.`，因为 PKGBUILD 的
+`pkgver` 不允许连字符。
+
+两个包都只声明 `x86_64`；Linux arm64 请使用 Release 归档或 AppImage。
 只提供 `-bin` 不违反 AUR 规则（规则只要求预编译包必须带 `-bin` 后缀）；Arch 是滚动
 发行版，glibc 始终比构建机新，所以不需要再维护源码包。
 
 自动发布需要三个**仓库 secret**。开关是**仓库变量** `PUBLISH_AUR`，三态：
-未设置时按凭据自动判定（配好 secret 就发，这就是老用法，不用额外操作）；显式设为
-`true` 则强制要求凭据齐全，缺失会在 `verify` 环节直接失败；设为 `false` 则即使凭据
-齐全也跳过。变量取值拼错（例如 `ture`）同样会在 `verify` 环节报错。
+未设置时按凭据自动判定（配好 secret 就发，这就是老用法，不用额外操作；注意这也会
+自动启用 Nightly 的 `cam4u-nightly-bin`，包括首次创建该 AUR 仓库）；显式设为
+`true` 则强制要求凭据齐全；设为 `false` 则即使凭据齐全也跳过。Nightly 还可以用
+`PUBLISH_AUR_NIGHTLY` 单独覆盖：未设置时沿用 `PUBLISH_AUR`，设为 `false` 只关闭
+Nightly 的 AUR 推送而保留稳定版自动发布。配置错误（显式 `true` 但缺凭据，或取值
+拼错例如 `ture`）的失败位置：正式版在 `verify` 环节报错；Nightly 每次调度都会在
+`nightly.yml` 的 gate（`Resolve AUR availability`）检查并报错，即使当天没有新提交。
 
 secret 入口：仓库 `Settings → Secrets and variables → Actions → New repository secret`，
 或者用 `gh`：
@@ -296,17 +313,39 @@ gh variable set PUBLISH_AUR --body true --repo bookshiyi/cam4u
 *My Account → SSH Public Key*（该字段支持多把公钥、换行分隔），然后把 `aur_ci` 私钥
 整份内容存进 secret。这样以后单独吊销 CI 的密钥即可。
 
-配好后不需要在本地做任何事：下一次 tag 发布会自动更新 `cam4u-bin`。想提前确认密钥是否配对，
-可以在任意有私钥的机器上跑 `ssh -i aur_ci aur@aur.archlinux.org help`，能打印 AUR 命令列表
-就说明认证通过（只读，不会推送）。
+配好后不需要在本地做任何事：下一次 tag 发布会自动更新 `cam4u-bin`，下一次 Nightly
+发布并回验成功后会尝试自动更新 `cam4u-nightly-bin`（两者都受 `PUBLISH_AUR` 开关控制；
+Nightly 的 AUR 推送失败需手动补发，见下）。想提前确认密钥是否配对，可以在任意有私钥的
+机器上跑 `ssh -i aur_ci aur@aur.archlinux.org help`，能打印 AUR 命令列表就说明认证通过
+（只读，不会推送）。
 
-首次推送时 AUR 上还没有 `cam4u-bin` 这个包仓库；`git clone ssh://aur@aur.archlinux.org/cam4u-bin.git`
-会在克隆时创建它（提示 "You appear to have cloned an empty repository" 属正常），
-发布 action 内部就是这么做的。之后 workflow 才能往这个包里推。
+首次推送时 AUR 上还没有对应包仓库；`git clone ssh://aur@aur.archlinux.org/<包名>.git`
+（例如 `cam4u-bin` 或 `cam4u-nightly-bin`）会在克隆时创建它（提示
+"You appear to have cloned an empty repository" 属正常），发布 action 内部就是这么做的。
+之后 workflow 才能往这个包里推。
 
-整条发布流水线只接受 `vX.Y.Z` 形式的正式版 tag（版本号会直接进 `pkgver`、`source` URL
+Nightly 的 AUR 推送发生在滚动 Release 线上回验成功并写入 `nightly-commit` 标记之后。
+如果 AUR 推送失败，下一次定时任务在没有新提交时不会再构建/重试 AUR，需要手动补发。
+手动触发 `publish-aur` workflow 属于手动覆盖：不会检查 `PUBLISH_AUR` /
+`PUBLISH_AUR_NIGHTLY` 开关，也不经过发布凭据预检，凭据缺失会在实际执行发布步骤时
+失败（stable 的非最新 tag 会先被 latest 检查跳过，不会走到凭据校验）。补发 Nightly
+时仍会核对 Release 已发布、带成功构建标记且 `latest.json` 的版本与摘要一致；如果
+CDN 尚未收敛或渲染期间 Nightly 又更新了，会让 workflow 失败，重新触发即可。`version`
+留空会读取当前 `nightly/latest.json` 的版本：
+
+```bash
+# 补发当前 Nightly 的 AUR 包
+gh workflow run publish-aur.yml \
+  -f channel=nightly -f tag=nightly --repo bookshiyi/cam4u
+
+# 也可以用 force=true 触发新一轮 Nightly（成功后再次尝试推送 AUR）
+gh workflow run nightly.yml -f force=true --repo bookshiyi/cam4u
+```
+
+整条正式发布流水线只接受 `vX.Y.Z` 形式的正式版 tag（版本号会直接进 `pkgver`、`source` URL
 和安装包文件名）。预发布 tag（`v0.3.0-rc.1`）会在 `verify` 环节被拒绝，且不会产出任何
-资产——`AUR`、`WinGet` 和 `latest.json` 当前都不使用预发布版本，等需要时再一起处理。
+资产；Nightly 的 `cam4u-nightly-bin` 是独立滚动包，不走预发布 tag。`WinGet`、`MSStore`
+和稳定版 `latest.json` 仍然只使用正式版。
 
 发布完成后，workflow 会先通过和该 tag 绑定的
 `releases/download/<tag>/latest.json` 拉一次清单，并逐个下载资产核对 SHA-256，
@@ -400,8 +439,10 @@ Windows 包管理器（winget）通过
 `force=true` 强制重跑。
 
 Nightly 复用正式发布的 `build.yml` / `package.yml`，但只生成自更新需要的
-tar.gz / zip，不发 deb / rpm / AppImage，也不推 AUR / WinGet / Store。产物发布到
-固定的预发布 tag `nightly`，资产每天被覆盖，下载地址保持不变：
+tar.gz / zip，不发 deb / rpm / AppImage，也不推 WinGet / Store；AUR 开启时会在
+滚动 Release 回验成功并写入标记后，把 Linux 归档更新到 `cam4u-nightly-bin`。
+AUR 推送失败不会触发下一次自动重试（标记已写入），需要按 AUR 小节手动补发。
+产物发布到固定的预发布 tag `nightly`，资产每天被覆盖，下载地址保持不变：
 
 ```text
 https://github.com/bookshiyi/cam4u/releases/download/nightly/latest.json

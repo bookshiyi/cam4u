@@ -2,6 +2,7 @@ name: Nightly
 
 # 每天检查一次 main：只有出现上次 Nightly 之后的新提交才重新编译。
 # 产物发布到固定的 `nightly` 预发布 tag，客户端通过 nightly 渠道更新。
+# AUR 开启时，发布回验成功后会尝试更新滚动包 cam4u-nightly-bin。
 #
 # 手动触发用于补跑或验证流水线；force=true 时即使没有新提交也重新构建。
 
@@ -34,6 +35,7 @@ jobs:
       build: ${{ steps.resolve.outputs.build }}
       version: ${{ steps.resolve.outputs.version }}
       sha: ${{ steps.resolve.outputs.sha }}
+      aur: ${{ steps.aur.outputs.aur }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -48,6 +50,23 @@ jobs:
           GH_REPO: ${{ github.repository }}
           FORCE: ${{ github.event.inputs.force || 'false' }}
         run: bash .github/packaging/nightly/resolve-nightly.sh "$FORCE"
+
+      # 总是检查配置，避免没有新提交时配置错误一直被绿色调度掩盖。Nightly 可用
+      # PUBLISH_AUR_NIGHTLY 单独覆盖开关；未设置时沿用 PUBLISH_AUR。
+      - name: Resolve AUR availability
+        id: aur
+        shell: bash
+        env:
+          MODE: release
+          PUBLISH_AUR: ${{ vars.PUBLISH_AUR }}
+          PUBLISH_AUR_NIGHTLY: ${{ vars.PUBLISH_AUR_NIGHTLY }}
+          AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+          AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          bash .github/packaging/verify/resolve-publishers.sh nightly aur \
+              | grep '^aur=' >> "$GITHUB_OUTPUT"
 
   # 只有判定需要新构建时才跑门禁与测试，确保 Nightly 不绕过正式版相同的检查。
   verify:
@@ -98,3 +117,24 @@ jobs:
     with:
       version: ${{ needs.gate.outputs.version }}
       sha: ${{ needs.gate.outputs.sha }}
+
+  # AUR 是可选分发渠道：只有 PUBLISH_AUR 开启、凭据齐全且滚动 Release
+  # 已经线上回验成功后才推送 cam4u-nightly-bin，失败可手动重跑 publish-aur.yml。
+  publish-aur:
+    name: publish-aur-nightly
+    needs: [gate, publish]
+    if: >-
+      ${{
+        needs.gate.outputs.build == 'true' &&
+        needs.gate.outputs.aur == 'enabled' &&
+        needs.publish.result == 'success'
+      }}
+    uses: ./.github/workflows/publish-aur.yml
+    with:
+      channel: nightly
+      tag: nightly
+      version: ${{ needs.gate.outputs.version }}
+    secrets:
+      AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+      AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
+      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}

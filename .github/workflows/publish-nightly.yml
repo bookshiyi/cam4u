@@ -1,7 +1,8 @@
 name: Publish Nightly
 
 # 环节：publish-nightly。把六平台归档变成滚动 `nightly` 预发布。
-# 只处理自更新需要的 tar.gz / zip，不发安装包，也不碰 AUR / WinGet / Store。
+# 只处理自更新需要的 tar.gz / zip，不发安装包，也不碰 AUR / WinGet / Store
+# （Nightly 的 AUR 推送由 nightly.yml 里后续的 publish-aur job 负责）。
 
 on:
   workflow_call:
