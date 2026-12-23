@@ -4,7 +4,7 @@
 # 用法：archive-linux.sh <bindir> <outdir>
 #   bindir 里应有两个 cam4u-*-unknown-linux-gnu（x86_64 + aarch64）
 #
-# 归档内容同时是自更新下载的那一份和 AUR cam4u-bin 的安装源，
+# 归档内容同时是自更新下载的那一份和 AUR cam4u-bin / cam4u-nightly-bin 的安装源，
 # 所以布局（./cam4u 可执行、./share/... 桌面文件）是硬契约。
 set -euo pipefail
 
@@ -35,8 +35,8 @@ for bin in "${bins[@]}"; do
     install -m755 "$bin" "$tmp/cam4u"
     cp "$root/README.md" "$root/LICENSE" "$tmp/"
 
-    # 桌面入口和图标一起进归档：AUR 的 cam4u-bin 只从 Release 资产装包，
-    # 这样它不需要再从仓库拉文件。
+    # 桌面入口和图标一起进归档：AUR 的 cam4u-bin / cam4u-nightly-bin 只从
+    # Release 资产装包，这样它们不需要再从仓库拉文件。
     mkdir -p "$tmp/share/applications" "$tmp/share/icons/hicolor/scalable/apps" \
         "$tmp/share/icons/hicolor/256x256/apps"
     cp "$root/.github/packaging/templates/cam4u.desktop" "$tmp/share/applications/"
