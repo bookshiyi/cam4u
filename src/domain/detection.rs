@@ -54,6 +54,19 @@ impl NormalizedRect {
         (width.max(0.0)) * (height.max(0.0))
     }
 
+    /// 交集面积 / 较小框面积。
+    ///
+    /// 用较小框做分母，可以识别“大框里套一条细扫描线”的包含关系；
+    /// 两个并排的独立目标交集很小，不会被误合并。
+    pub fn overlap_coefficient(self, other: Self) -> f32 {
+        let smaller = self.area().min(other.area());
+        if smaller <= f32::EPSILON {
+            0.0
+        } else {
+            self.intersection_area(other) / smaller
+        }
+    }
+
     /// 裁剪到画面范围内。
     pub fn clamped(self) -> Self {
         let x = self.x.clamp(0.0, 1.0);

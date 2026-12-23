@@ -213,25 +213,6 @@ impl ControlInfo {
         t!("control.driver_specific_desc", name = self.name).to_string()
     }
 
-    /// 当前值是否仍等于驱动默认值。
-    pub fn is_default(&self) -> bool {
-        self.kind.current_value() == self.default
-    }
-
-    pub fn value_label(&self) -> String {
-        match &self.kind {
-            ControlKind::Integer { value, .. } => self.integer_value_label(*value),
-            ControlKind::Boolean { value } => {
-                if *value {
-                    t!("control.on").to_string()
-                } else {
-                    t!("control.off").to_string()
-                }
-            }
-            ControlKind::Enum { value, .. } => self.enum_value_label(*value),
-        }
-    }
-
     /// 整数控制项的显示值；已知的菜单式控制项（如电源频率）显示名称。
     pub fn integer_value_label(&self, value: i64) -> String {
         if let Some("control.power_line_frequency") = self.label_key() {
@@ -441,7 +422,6 @@ mod tests {
             value: 1,
             possible: vec![0, 1, 2],
         };
-        assert_eq!(control.value_label(), t!("control.mode_on").to_string());
         assert_eq!(
             control.enum_value_label(2),
             t!("control.mode_auto").to_string()
@@ -454,15 +434,8 @@ mod tests {
 
     #[test]
     fn power_line_frequency_values_use_localized_names() {
-        let mut control = named_control(ControlId::Other(1), "Power Line Frequency");
-        control.kind = ControlKind::Integer {
-            min: 0,
-            max: 3,
-            step: 1,
-            value: 1,
-        };
+        let control = named_control(ControlId::Other(1), "Power Line Frequency");
 
-        assert_eq!(control.value_label(), t!("control.mode_50hz").to_string());
         assert_eq!(
             control.integer_value_label(0),
             t!("control.mode_disabled").to_string()
@@ -489,36 +462,20 @@ mod tests {
     }
 
     #[test]
-    fn boolean_value_label_is_localized() {
-        let control = ControlInfo {
-            id: ControlId::WhiteBalance,
-            name: "White balance".to_string(),
-            kind: ControlKind::Boolean { value: true },
-            default: ControlValue::Boolean(true),
-        };
-        assert_eq!(control.value_label(), t!("control.on").to_string());
-    }
+    fn current_value_matches_the_control_kind() {
+        let integer_control = integer(50, 0, 255, 1);
+        assert_eq!(
+            integer_control.kind.current_value(),
+            ControlValue::Integer(50)
+        );
 
-    #[test]
-    fn controls_report_whether_they_match_the_driver_default() {
-        let mut control = integer(50, 0, 255, 1);
-        assert_eq!(control.kind.current_value(), ControlValue::Integer(50));
-        assert!(!control.is_default());
+        let boolean_control = other_control("White balance");
+        assert_eq!(
+            boolean_control.kind.current_value(),
+            ControlValue::Boolean(true)
+        );
 
-        control.kind = ControlKind::Integer {
-            min: 0,
-            max: 255,
-            step: 1,
-            value: 100,
-        };
-        assert!(control.is_default());
-
-        let mut boolean = other_control("White balance");
-        assert!(boolean.is_default());
-        boolean.kind = ControlKind::Boolean { value: false };
-        assert!(!boolean.is_default());
-
-        let mut mode = ControlInfo {
+        let mode = ControlInfo {
             id: ControlId::Focus,
             name: "Focus Mode".to_string(),
             kind: ControlKind::Enum {
@@ -527,11 +484,6 @@ mod tests {
             },
             default: ControlValue::Enum(1),
         };
-        assert!(mode.is_default());
-        mode.kind = ControlKind::Enum {
-            value: 2,
-            possible: vec![0, 1, 2],
-        };
-        assert!(!mode.is_default());
+        assert_eq!(mode.kind.current_value(), ControlValue::Enum(1));
     }
 }

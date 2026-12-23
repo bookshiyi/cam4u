@@ -9,8 +9,7 @@ use zxingcpp::{BarcodeFormat, Binarizer, EanAddOnSymbol, ImageFormat, ImageView,
 
 use super::prepare::Prepared;
 use crate::domain::detection::{
-    Detection, DetectionKind, NormalizedPoint, NormalizedQuad, NormalizedRect, ScanFormat,
-    ScanFormats,
+    Detection, DetectionKind, NormalizedPoint, NormalizedQuad, ScanFormat, ScanFormats,
 };
 use crate::util::debug_detections;
 
@@ -204,7 +203,7 @@ pub(super) fn merge_detections(mut detections: Vec<Detection>) -> Vec<Detection>
 /// 只有四角框几乎重合时才合并（典型是 EAN-13 / UPC-A 重复解码）；
 /// 其余情况（候选框、同内容重复、普通重叠）沿用外接框重叠判断。
 fn should_merge(kept: &Detection, candidate: &Detection) -> bool {
-    let aabb_overlap = overlap_coefficient(kept.rect, candidate.rect);
+    let aabb_overlap = kept.rect.overlap_coefficient(candidate.rect);
     if aabb_overlap < 0.5 {
         // 候选框可能比解码框大很多，外接框重叠率不高，但中心落在对方框内；
         // 这种通常仍是同一个目标（例如同一二维码的虚假子码候选）。
@@ -248,19 +247,6 @@ fn quads_are_close(left: Option<NormalizedQuad>, right: Option<NormalizedQuad>) 
         .all(|(a, b)| {
             (a.x - b.x).abs() <= MAX_CORNER_DISTANCE && (a.y - b.y).abs() <= MAX_CORNER_DISTANCE
         })
-}
-
-/// 交集面积 / 较小框面积。
-///
-/// 用较小框做分母，可以识别“大框里套一条细扫描线”的包含关系；
-/// 两个并排的独立条码交集很小，不会被误合并。
-fn overlap_coefficient(left: NormalizedRect, right: NormalizedRect) -> f32 {
-    let smaller = left.area().min(right.area());
-    if smaller <= f32::EPSILON {
-        0.0
-    } else {
-        left.intersection_area(right) / smaller
-    }
 }
 
 fn scan(
@@ -438,6 +424,7 @@ fn is_qr(format: BarcodeFormat) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::detection::NormalizedRect;
 
     #[test]
     fn normalizes_pixels_to_frame() {

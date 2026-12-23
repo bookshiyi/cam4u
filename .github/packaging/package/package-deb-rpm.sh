@@ -28,9 +28,8 @@ out_dir="$(cd "$out_dir" && pwd)"
 declare -A arch_of=([x86_64]=amd64 [aarch64]=arm64)
 
 # 中间文件不放进 outdir（那里是要上传的内容），并在退出时清理。
-stage="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/cam4u-stage"
-rm -rf "$stage"
-trap 'rm -rf "$stage"' EXIT
+stage_root="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/cam4u-stage.XXXXXX")"
+trap 'rm -rf "$stage_root"' EXIT
 
 # 架构只信二进制本身：文件名和构建矩阵都可能张冠李戴。
 # 注意锚定 ", 机器名"：file 输出里的 interpreter 路径也可能带 x86-64。
@@ -80,8 +79,8 @@ for bin in "${bins[@]}"; do
         || { echo "::error::cannot read GLIBC symbol versions from $bin" >&2; exit 1; }
     export GLIBC_FLOOR
 
-    # nfpm.yaml 用 ${CAM4U_STAGE} 读取静态文件，这里按架构重铺一次。
-    rm -rf "$stage"
+    # nfpm.yaml 用 ${CAM4U_STAGE} 读取静态文件，这里按架构准备独立目录。
+    stage="$stage_root/$cpu"
     mkdir -p "$stage"
     export CAM4U_STAGE="$stage"
     install -m755 "$bin" "$stage/cam4u"

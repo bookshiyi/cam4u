@@ -99,7 +99,8 @@ fn service_events(service: &TestService) -> Vec<Value> {
 }
 
 fn wait_for_events(service: &TestService, expected: usize) -> Vec<Value> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // 并行测试下首次系统字体加载 + PNG 编码可能短暂排队，给后台发送线程留出余量。
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let events = service_events(service);
         if events.len() >= expected {

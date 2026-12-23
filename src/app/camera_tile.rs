@@ -620,25 +620,6 @@ impl CameraTile {
         }
     }
 
-    /// 释放贴图资源（移除相机或重试相机时调用）。
-    pub fn release(&mut self) {
-        if let Some(texture) = self.preview.texture.take() {
-            texture.remove();
-        }
-        self.preview.texture_size = None;
-        self.preview.uploaded_revision = None;
-        self.preview.staged = None;
-        self.preview.staging.clear();
-        self.preview.create_failure_logged = false;
-        self.preview.update_failure_logged = false;
-        self.source_frame = None;
-        self.frame_revision = 0;
-        self.thumbnail_mode = false;
-        self.last_thumbnail_at = None;
-        self.last_frame_at = None;
-        self.detections = empty_detections();
-    }
-
     pub fn render(&self, cx: &mut Context<Cam4uApp>) -> AnyElement {
         self.render_tile_shell(format!("surface-{}", self.info.id), None, false, cx)
             .child(self.render_footer(cx))

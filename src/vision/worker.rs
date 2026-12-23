@@ -169,7 +169,9 @@ fn analyze_staged(
     let now = Instant::now();
     if needs_full_scan(&fast, deep_due, *last_full_scan, now, full_interval) {
         let full = decode::decode_full(prepared, formats, deep_due);
-        *last_full_scan = Some(now);
+        // 从完成时刻开始计时：慢机器上完整扫描本身超过周期时，也不会把下一次
+        // 扫描排成“刚结束就已经过期”，导致连续背靠背全量扫描。
+        *last_full_scan = Some(Instant::now());
         *last_full = full.clone();
         merge_staged(fast, full)
     } else {
@@ -178,9 +180,9 @@ fn analyze_staged(
 }
 
 /// 只有真正对有效帧和有效码制跑过深度扫描才推进下一次。
-fn advance_deep_scan(next_deep_scan: &mut Instant, deep_due: bool, scan_now: Instant) {
+fn advance_deep_scan(next_deep_scan: &mut Instant, deep_due: bool) {
     if deep_due {
-        *next_deep_scan = scan_now + DEEP_SCAN_INTERVAL;
+        *next_deep_scan = Instant::now() + DEEP_SCAN_INTERVAL;
     }
 }
 
@@ -192,7 +194,6 @@ fn analyze_prepared_job(
     prepared: &Prepared,
     formats: ScanFormats,
     deep_due: bool,
-    scan_now: Instant,
     next_deep_scan: &mut Instant,
     staged: &mut StagedState,
     full_interval: Duration,
@@ -209,7 +210,7 @@ fn analyze_prepared_job(
         &mut staged.last_full,
         full_interval,
     );
-    advance_deep_scan(next_deep_scan, deep_due, scan_now);
+    advance_deep_scan(next_deep_scan, deep_due);
     detections
 }
 
@@ -346,8 +347,7 @@ impl VisionWorker {
                     // 切换码制/clear 后不能沿用上一代的完整扫描结果。
                     staged.sync_epoch(epoch);
                     let started = Instant::now();
-                    let scan_now = Instant::now();
-                    let deep_due = scan_now >= next_deep_scan;
+                    let deep_due = started >= next_deep_scan;
 
                     let prepared = match catch_unwind(AssertUnwindSafe(|| {
                         Prepared::from_frame_with(&frame, &mut buffers)
@@ -372,7 +372,6 @@ impl VisionWorker {
                                         prepared,
                                         formats,
                                         deep_due,
-                                        scan_now,
                                         &mut next_deep_scan,
                                         &mut staged,
                                         full_interval,
@@ -616,7 +615,6 @@ mod tests {
         let prepared = Prepared::from_frame(&frame).expect("prepared frame");
         let full_interval = Duration::from_secs(10);
         let initial_next = Instant::now() + Duration::from_secs(30);
-        let scan_now = initial_next;
         let mut next_deep_scan = initial_next;
         let mut staged = StagedState::default();
 
@@ -625,7 +623,6 @@ mod tests {
             &prepared,
             ScanFormats::NONE,
             true,
-            scan_now,
             &mut next_deep_scan,
             &mut staged,
             full_interval,
@@ -635,18 +632,20 @@ mod tests {
         assert!(staged.last_full_scan.is_none());
         assert!(staged.last_full.is_empty());
 
-        // 有效码制 + 深度扫描到期：实际执行后推进到 scan_now + 2s。
+        // 有效码制 + 深度扫描到期：实际执行后从完成时刻推进 2s。
+        let before = Instant::now();
         let detections = analyze_prepared_job(
             &prepared,
             ScanFormats::ALL,
             true,
-            scan_now,
             &mut next_deep_scan,
             &mut staged,
             full_interval,
         );
+        let after = Instant::now();
         assert!(detections.is_empty());
-        assert_eq!(next_deep_scan, scan_now + DEEP_SCAN_INTERVAL);
+        assert!(next_deep_scan >= before + DEEP_SCAN_INTERVAL);
+        assert!(next_deep_scan <= after + DEEP_SCAN_INTERVAL);
         assert!(staged.last_full_scan.is_some());
 
         // deep_due 为 false：即使跑了普通扫描也不推进深度扫描时钟。
@@ -655,7 +654,6 @@ mod tests {
             &prepared,
             ScanFormats::ALL,
             false,
-            scan_now + Duration::from_millis(1),
             &mut next_deep_scan,
             &mut staged,
             full_interval,

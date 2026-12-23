@@ -3,7 +3,6 @@
 //! 渲染使用 SVG + `resvg`：ROI 已解码用绿色、仅候选未解码用黄色；解码成功的
 //! payload 以深色标签贴近条码读取方向绘制，与预览里的视觉语义保持一致。
 
-use std::f32::consts::{FRAC_PI_2, PI};
 use std::sync::{Arc, OnceLock};
 
 use image::{ExtendedColorType, ImageEncoder as _, codecs::png::PngEncoder};
@@ -11,6 +10,7 @@ use resvg::usvg::{self, fontdb};
 
 use crate::domain::detection::Detection;
 use crate::domain::frame::{Frame, swap_red_blue};
+use crate::label_layout::{LabelArea, place_label};
 
 const MAX_LABEL_LINES: usize = 6;
 const SUCCESS_COLOR: &str = "#3ddc97";
@@ -193,14 +193,17 @@ fn build_overlay_svg(width: u32, height: u32, detections: &[Detection]) -> Strin
             .filter(|(other_index, _)| *other_index != index)
             .map(|(_, other)| *other)
             .collect();
-        let Some((center, angle)) = label_placement(
+        let Some(placement) = place_label(
             polygon,
-            frame_width,
-            frame_height,
+            LabelArea {
+                left: margin,
+                top: margin,
+                right: frame_width - margin,
+                bottom: frame_height - margin,
+            },
             label_width,
             label_height,
             gap,
-            margin,
             &other_polygons,
         ) else {
             // 上下两侧都会与检测框碰撞时跳过标签，与预览一致（只保留 ROI 框）。
@@ -209,9 +212,9 @@ fn build_overlay_svg(width: u32, height: u32, detections: &[Detection]) -> Strin
 
         svg.push_str(&format!(
             r#"<g transform="translate({:.2} {:.2}) rotate({:.2})">"#,
-            center.0,
-            center.1,
-            angle.to_degrees()
+            placement.center.0,
+            placement.center.1,
+            placement.angle.to_degrees()
         ));
         svg.push_str(&format!(
             r#"<rect x="{:.2}" y="{:.2}" width="{:.2}" height="{:.2}" rx="{:.2}" fill="{LABEL_BACKGROUND}" fill-opacity="0.9"/>"#,
@@ -307,157 +310,6 @@ fn quad_pixels(detection: &Detection, width: f32, height: f32) -> [(f32, f32); 4
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn label_placement(
-    polygon: &[(f32, f32); 4],
-    frame_width: f32,
-    frame_height: f32,
-    label_width: f32,
-    label_height: f32,
-    gap: f32,
-    margin: f32,
-    all_polygons: &[[(f32, f32); 4]],
-) -> Option<((f32, f32), f32)> {
-    let center = (
-        polygon.iter().map(|point| point.0).sum::<f32>() / 4.0,
-        polygon.iter().map(|point| point.1).sum::<f32>() / 4.0,
-    );
-    let offset = label_height / 2.0 + gap;
-    let above = edge_candidate(
-        polygon[0],
-        polygon[1],
-        center,
-        offset,
-        label_width,
-        label_height,
-        frame_width,
-        frame_height,
-        margin,
-        all_polygons,
-    );
-    let below = edge_candidate(
-        polygon[3],
-        polygon[2],
-        center,
-        offset,
-        label_width,
-        label_height,
-        frame_width,
-        frame_height,
-        margin,
-        all_polygons,
-    );
-    let chosen = if !above.collides && above.fits {
-        above
-    } else if !below.collides && below.fits {
-        below
-    } else if !above.collides {
-        above
-    } else if !below.collides {
-        below
-    } else {
-        return None;
-    };
-    Some((chosen.center, chosen.angle))
-}
-
-#[derive(Clone, Copy)]
-struct Candidate {
-    center: (f32, f32),
-    angle: f32,
-    fits: bool,
-    collides: bool,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn edge_candidate(
-    start: (f32, f32),
-    end: (f32, f32),
-    barcode_center: (f32, f32),
-    offset: f32,
-    label_width: f32,
-    label_height: f32,
-    frame_width: f32,
-    frame_height: f32,
-    margin: f32,
-    all_polygons: &[[(f32, f32); 4]],
-) -> Candidate {
-    let middle = ((start.0 + end.0) / 2.0, (start.1 + end.1) / 2.0);
-    let angle = upright_angle((end.1 - start.1).atan2(end.0 - start.0));
-    let normal = (-angle.sin(), angle.cos());
-    let outward = if (middle.0 - barcode_center.0) * normal.0
-        + (middle.1 - barcode_center.1) * normal.1
-        >= 0.0
-    {
-        normal
-    } else {
-        (-normal.0, -normal.1)
-    };
-    let center = (middle.0 + outward.0 * offset, middle.1 + outward.1 * offset);
-    let corners = rotated_corners(center, label_width, label_height, angle);
-    let fits = corners.iter().all(|(x, y)| {
-        *x >= margin && *y >= margin && *x <= frame_width - margin && *y <= frame_height - margin
-    });
-    let collides = all_polygons
-        .iter()
-        .any(|polygon| polygons_intersect(&corners, polygon));
-    Candidate {
-        center,
-        angle,
-        fits,
-        collides,
-    }
-}
-
-fn upright_angle(mut angle: f32) -> f32 {
-    if angle > FRAC_PI_2 {
-        angle -= PI;
-    } else if angle < -FRAC_PI_2 {
-        angle += PI;
-    }
-    angle
-}
-
-fn rotated_corners(center: (f32, f32), width: f32, height: f32, angle: f32) -> [(f32, f32); 4] {
-    let (sin, cos) = angle.sin_cos();
-    let half_width = width / 2.0;
-    let half_height = height / 2.0;
-    [
-        (-half_width, -half_height),
-        (half_width, -half_height),
-        (half_width, half_height),
-        (-half_width, half_height),
-    ]
-    .map(|(x, y)| (center.0 + x * cos - y * sin, center.1 + x * sin + y * cos))
-}
-
-fn polygons_intersect(a: &[(f32, f32); 4], b: &[(f32, f32); 4]) -> bool {
-    for polygon in [a, b] {
-        for index in 0..4 {
-            let (x1, y1) = polygon[index];
-            let (x2, y2) = polygon[(index + 1) % 4];
-            let axis = (-(y2 - y1), x2 - x1);
-            let (amin, amax) = project(polygon, axis);
-            let (bmin, bmax) = project(b, axis);
-            if amax <= bmin + 1e-3 || bmax <= amin + 1e-3 {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-fn project(polygon: &[(f32, f32); 4], axis: (f32, f32)) -> (f32, f32) {
-    let mut min = f32::INFINITY;
-    let mut max = f32::NEG_INFINITY;
-    for (x, y) in polygon {
-        let value = x * axis.0 + y * axis.1;
-        min = min.min(value);
-        max = max.max(value);
-    }
-    (min, max)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,14 +376,18 @@ mod tests {
             (100.0, 150.0),
         ];
         let blocker = [(0.0, 0.0), (640.0, 0.0), (640.0, 480.0), (0.0, 480.0)];
-        let placement = label_placement(
+        let area = LabelArea {
+            left: 10.0,
+            top: 10.0,
+            right: 630.0,
+            bottom: 470.0,
+        };
+        let placement = place_label(
             &polygon,
-            640.0,
-            480.0,
+            area,
             100.0,
             30.0,
             5.0,
-            10.0,
             std::slice::from_ref(&blocker),
         );
         assert!(
