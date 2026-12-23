@@ -49,12 +49,26 @@ jobs:
           FORCE: ${{ github.event.inputs.force || 'false' }}
         run: bash .github/packaging/nightly/resolve-nightly.sh "$FORCE"
 
+  # 只有判定需要新构建时才跑门禁与测试，确保 Nightly 不绕过正式版相同的检查。
+  verify:
+    name: verify
+    needs: gate
+    if: ${{ needs.gate.outputs.build == 'true' }}
+    uses: ./.github/workflows/verify.yml
+    with:
+      mode: ci
+
+  check:
+    name: check
+    needs: gate
+    if: ${{ needs.gate.outputs.build == 'true' }}
+    uses: ./.github/workflows/check.yml
+
   # 直接复用正式发布的 release 构建，确保 Nightly 和正式版使用同一套
   # profile、target 与打包脚本；区别只有注入的版本号和渠道。
-  # main 的 push 已经跑过 CI 的 lint/test，这里不重复门禁，只做编译。
   build:
     name: build
-    needs: gate
+    needs: [gate, verify, check]
     if: ${{ needs.gate.outputs.build == 'true' }}
     uses: ./.github/workflows/build.yml
     with:

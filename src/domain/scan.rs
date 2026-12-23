@@ -132,17 +132,9 @@ fn center(rect: NormalizedRect) -> (f32, f32) {
     (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5)
 }
 
-fn overlap_coefficient(left: NormalizedRect, right: NormalizedRect) -> f32 {
-    let smaller = left.area().min(right.area());
-    if smaller <= f32::EPSILON {
-        return 0.0;
-    }
-    left.intersection_area(right) / smaller
-}
-
 /// 两个框属于同一目标的空间得分；越相关得分越高，明显不相关返回 `None`。
 fn match_score(left: NormalizedRect, right: NormalizedRect) -> Option<f32> {
-    let overlap = overlap_coefficient(left, right);
+    let overlap = left.overlap_coefficient(right);
     if overlap >= MIN_OVERLAP {
         return Some(1.0 + overlap);
     }
@@ -231,7 +223,7 @@ impl ScanTracker {
         self.targets.retain(|target| {
             if &target.identity == key
                 || target.identity.camera != key.camera
-                || overlap_coefficient(target.rect, rect) < MIN_OVERLAP
+                || target.rect.overlap_coefficient(rect) < MIN_OVERLAP
             {
                 return true;
             }
@@ -240,7 +232,7 @@ impl ScanTracker {
             detections.iter().any(|detection| {
                 if detection.kind == DetectionKind::Roi {
                     // 与新目标实际重叠的 ROI 更可能是新目标自己的候选框，不算旧目标独立可见。
-                    if overlap_coefficient(rect, detection.rect) >= MIN_OVERLAP {
+                    if rect.overlap_coefficient(detection.rect) >= MIN_OVERLAP {
                         return false;
                     }
                     return match_score(target.rect, detection.rect).is_some();

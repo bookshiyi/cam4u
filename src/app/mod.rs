@@ -17,7 +17,7 @@ mod control_sliders;
 mod detection_label;
 mod format_select;
 mod notices;
-pub mod registry;
+mod registry;
 pub mod scan_events;
 mod scan_log;
 mod scan_pipeline;
@@ -60,8 +60,10 @@ const REAP_TIMEOUT: Duration = Duration::from_secs(5);
 /// 预览/UI 刷新的最小间隔（约 60Hz），用于合并高频快照通知。
 const SNAPSHOT_RENDER_INTERVAL: Duration = Duration::from_millis(16);
 
-/// 预览纹理上传/创建失败后的延迟重试间隔；与快照刷新节流保持同一量级。
-const PREVIEW_RETRY_INTERVAL: Duration = Duration::from_millis(16);
+/// 预览纹理上传/创建失败后的首次重试间隔；与快照刷新节流保持同一量级。
+const PREVIEW_RETRY_BASE_INTERVAL: Duration = Duration::from_millis(16);
+/// 连续失败时的退避上限，避免后端持续不可用时以 60Hz 无限重试。
+const PREVIEW_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(1);
 
 /// 相机采集邮箱的独立句柄。
 ///
@@ -124,14 +126,8 @@ impl SnapshotWake {
     fn mark(&self, id: CameraId, mailbox: SnapshotMailbox) {
         {
             let mut dirty = self.dirty.lock().unwrap_or_else(|error| error.into_inner());
-            let key = (id, mailbox.generation());
-            // 同一代重复唤醒合并；若同键已有更新（防御性检查），旧代数也不能覆盖。
-            let should_replace = dirty
-                .get(&key)
-                .is_none_or(|existing| existing.generation() <= mailbox.generation());
-            if should_replace {
-                dirty.insert(key, mailbox);
-            }
+            // 同一代重复唤醒合并；不同代数以不同 key 并存，旧代不会覆盖新代。
+            dirty.insert((id, mailbox.generation()), mailbox);
         }
         // 容量为 1：已有待处理唤醒时直接合并，UI 稍后会读取完整脏集合。
         let _ = self.wake.try_send(());
@@ -149,23 +145,35 @@ impl SnapshotWake {
 /// 预览上传失败后的延迟重试槽位。
 ///
 /// 同一时刻只安排一个后台定时器，多个相机同时失败或反复渲染时不会叠加
-/// 定时任务；定时器到点释放槽位并触发下一次渲染，失败时再重新申请。
+/// 定时任务；连续失败按指数退避到 [`PREVIEW_RETRY_MAX_INTERVAL`]，成功或
+/// 不再需要重试时由渲染路径重置退避计数。
 #[derive(Default)]
 struct PreviewRetry {
     scheduled: bool,
+    consecutive_failures: u32,
 }
 
 impl PreviewRetry {
-    fn claim(&mut self) -> bool {
+    fn claim(&mut self) -> Option<Duration> {
         if self.scheduled {
-            return false;
+            return None;
         }
         self.scheduled = true;
-        true
+        let exponent = self.consecutive_failures.min(6);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        Some(
+            PREVIEW_RETRY_BASE_INTERVAL
+                .saturating_mul(1u32 << exponent)
+                .min(PREVIEW_RETRY_MAX_INTERVAL),
+        )
     }
 
     fn complete(&mut self) {
         self.scheduled = false;
+    }
+
+    fn reset_backoff(&mut self) {
+        self.consecutive_failures = 0;
     }
 
     #[cfg(test)]
@@ -558,13 +566,13 @@ impl Cam4uApp {
     }
 
     /// 预览纹理上传/创建失败后安排一次延迟重渲染，保证没有新快照到达时也能
-    /// 重试暂存字节或源帧；同一槽位已占用时合并，避免反复渲染叠加定时任务。
+    /// 重试暂存字节或源帧；同一槽位已占用时合并，连续失败逐步退避。
     pub(crate) fn schedule_preview_retry(&mut self, cx: &mut Context<Self>) {
-        if !self.preview_retry.claim() {
+        let Some(delay) = self.preview_retry.claim() else {
             return;
-        }
+        };
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(PREVIEW_RETRY_INTERVAL).await;
+            cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |app, cx| {
                 app.preview_retry.complete();
                 cx.notify();
@@ -837,8 +845,7 @@ impl Cam4uApp {
         self.scan.remove_camera(device);
 
         if let Some(index) = self.tile_index(device) {
-            let mut tile = self.cameras.remove(index);
-            tile.release();
+            self.cameras.remove(index);
         }
 
         if self.focused.as_ref() == Some(device) {
@@ -1480,14 +1487,40 @@ mod tests {
     }
 
     #[test]
-    fn preview_retry_slot_coalesces_and_reopens_after_timer_fires() {
+    fn preview_retry_coalesces_and_backs_off_to_the_cap() {
         let mut retry = PreviewRetry::default();
-        assert!(retry.claim());
-        assert!(retry.is_scheduled());
-        assert!(!retry.claim(), "a pending timer must coalesce retries");
-        retry.complete();
-        assert!(!retry.is_scheduled());
-        assert!(retry.claim());
+        let delays: Vec<Duration> = (0..8)
+            .map(|index| {
+                let delay = retry.claim().expect("slot is free");
+                assert!(retry.is_scheduled());
+                assert_eq!(retry.claim(), None, "a pending timer must coalesce retries");
+                retry.complete();
+                if index == 0 {
+                    assert_eq!(delay, PREVIEW_RETRY_BASE_INTERVAL);
+                }
+                delay
+            })
+            .collect();
+        assert_eq!(
+            delays,
+            [
+                Duration::from_millis(16),
+                Duration::from_millis(32),
+                Duration::from_millis(64),
+                Duration::from_millis(128),
+                Duration::from_millis(256),
+                Duration::from_millis(512),
+                PREVIEW_RETRY_MAX_INTERVAL,
+                PREVIEW_RETRY_MAX_INTERVAL,
+            ]
+        );
+
+        retry.reset_backoff();
+        assert_eq!(
+            retry.claim(),
+            Some(PREVIEW_RETRY_BASE_INTERVAL),
+            "recovery resets the retry delay"
+        );
     }
 
     #[test]

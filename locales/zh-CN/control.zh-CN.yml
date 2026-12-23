@@ -124,5 +124,3 @@ control:
   mode_disabled: "已禁用"
   mode_50hz: "50 Hz"
   mode_60hz: "60 Hz"
-  on: "开"
-  off: "关"

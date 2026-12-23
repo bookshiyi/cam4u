@@ -5,7 +5,6 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::f32::consts::{FRAC_PI_2, PI};
 use std::sync::{Arc, Once};
 
 use gpui_kit::{
@@ -15,6 +14,7 @@ use gpui_kit::{
 };
 
 use crate::domain::detection::NormalizedQuad;
+use crate::label_layout::{LabelArea, place_label, rotated_corners, upright_angle};
 use crate::ui::theme;
 
 /// 识别内容的旋转放置结果。
@@ -617,190 +617,40 @@ fn reading_angle(quad: Option<NormalizedQuad>, frame: Bounds<Pixels>) -> f32 {
 ///
 /// 条码的“长边”是本地宽度方向（读取方向）：上边放不下时换到下边。
 fn placement_from_points(
-    [top_left, top_right, bottom_right, bottom_left]: [(f32, f32); 4],
+    polygon: [(f32, f32); 4],
     frame: Bounds<Pixels>,
     label_width: Pixels,
     label_height: Pixels,
     gap: Pixels,
     other_quads: &[[(f32, f32); 4]],
 ) -> Option<LabelPlacement> {
-    let center = (
-        (top_left.0 + top_right.0 + bottom_right.0 + bottom_left.0) / 4.0,
-        (top_left.1 + top_right.1 + bottom_right.1 + bottom_left.1) / 4.0,
-    );
-    let offset = label_height.as_f32() / 2.0 + gap.as_f32();
-
-    // 先试本地“上方”的长边，再试另一条长边。标签始终与边保持固定法向间距，
-    // 不再为了塞进画面而平移到框上；放不下时由画面裁剪。
-    let above = edge_candidate(
-        top_left,
-        top_right,
-        center,
-        offset,
+    let placement = place_label(
+        &polygon,
+        LabelArea::from_bounds(
+            (frame.origin.x.as_f32(), frame.origin.y.as_f32()),
+            (frame.size.width.as_f32(), frame.size.height.as_f32()),
+            0.0,
+        ),
         label_width.as_f32(),
         label_height.as_f32(),
-        frame,
+        gap.as_f32(),
         other_quads,
-    );
-    if !above.collides && above.fits {
-        return Some(above.placement);
-    }
-
-    let below = edge_candidate(
-        bottom_left,
-        bottom_right,
-        center,
-        offset,
-        label_width.as_f32(),
-        label_height.as_f32(),
-        frame,
-        other_quads,
-    );
-    if !below.collides && below.fits {
-        return Some(below.placement);
-    }
-
-    if !above.collides {
-        return Some(above.placement);
-    }
-    if !below.collides {
-        return Some(below.placement);
-    }
-    None
-}
-
-#[derive(Clone, Copy)]
-struct EdgeCandidate {
-    placement: LabelPlacement,
-    fits: bool,
-    collides: bool,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn edge_candidate(
-    start: (f32, f32),
-    end: (f32, f32),
-    center: (f32, f32),
-    offset: f32,
-    label_width: f32,
-    label_height: f32,
-    frame: Bounds<Pixels>,
-    other_quads: &[[(f32, f32); 4]],
-) -> EdgeCandidate {
-    let middle = ((start.0 + end.0) / 2.0, (start.1 + end.1) / 2.0);
-    let angle = upright_angle((end.1 - start.1).atan2(end.0 - start.0));
-    // 用文字方向的法向做偏移，保证标签近边与检测框边严格相距 gap。
-    let normal = (-angle.sin(), angle.cos());
-    let outward = if (middle.0 - center.0) * normal.0 + (middle.1 - center.1) * normal.1 >= 0.0 {
-        normal
-    } else {
-        (-normal.0, -normal.1)
-    };
-    let label_center = (middle.0 + outward.0 * offset, middle.1 + outward.1 * offset);
-    let corners = rotated_corners(label_center, label_width, label_height, angle);
-    let collides = other_quads
-        .iter()
-        .any(|quad| polygons_intersect(&corners, quad));
-
-    EdgeCandidate {
-        placement: label_placement(label_center, angle),
-        fits: fits_frame(label_center, label_width, label_height, angle, frame),
-        collides,
-    }
-}
-
-/// 两个凸四边形是否相交（分离轴定理）。
-fn polygons_intersect(a: &[(f32, f32); 4], b: &[(f32, f32); 4]) -> bool {
-    for polygon in [a, b] {
-        for index in 0..4 {
-            let (x1, y1) = polygon[index];
-            let (x2, y2) = polygon[(index + 1) % 4];
-            let axis = (-(y2 - y1), x2 - x1);
-            let (amin, amax) = project(a, axis);
-            let (bmin, bmax) = project(b, axis);
-            if amax <= bmin + 1e-3 || bmax <= amin + 1e-3 {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-fn project(polygon: &[(f32, f32); 4], axis: (f32, f32)) -> (f32, f32) {
-    let mut min = f32::INFINITY;
-    let mut max = f32::NEG_INFINITY;
-    for (x, y) in polygon {
-        let value = x * axis.0 + y * axis.1;
-        min = min.min(value);
-        max = max.max(value);
-    }
-    (min, max)
-}
-
-fn label_placement(center: (f32, f32), angle: f32) -> LabelPlacement {
-    LabelPlacement {
-        center: point(px(center.0), px(center.1)),
-        angle,
-    }
-}
-
-/// 让文字保持正立：角度限制在 [-90°, 90°]，接近倒转时翻转 180°。
-fn upright_angle(mut angle: f32) -> f32 {
-    if angle > FRAC_PI_2 {
-        angle -= PI;
-    } else if angle < -FRAC_PI_2 {
-        angle += PI;
-    }
-    angle
-}
-
-fn fits_frame(
-    center: (f32, f32),
-    width: f32,
-    height: f32,
-    angle: f32,
-    frame: Bounds<Pixels>,
-) -> bool {
-    let (left, top, right, bottom) = rotated_aabb(center, width, height, angle);
-    left >= frame.origin.x.as_f32()
-        && top >= frame.origin.y.as_f32()
-        && right <= frame.origin.x.as_f32() + frame.size.width.as_f32()
-        && bottom <= frame.origin.y.as_f32() + frame.size.height.as_f32()
-}
-
-fn rotated_aabb(center: (f32, f32), width: f32, height: f32, angle: f32) -> (f32, f32, f32, f32) {
-    let bounds = bounds_of_corners(&rotated_corners(center, width, height, angle));
-    let left = bounds.origin.x.as_f32();
-    let top = bounds.origin.y.as_f32();
-    (
-        left,
-        top,
-        left + bounds.size.width.as_f32(),
-        top + bounds.size.height.as_f32(),
-    )
-}
-
-fn rotated_corners(center: (f32, f32), width: f32, height: f32, angle: f32) -> [(f32, f32); 4] {
-    let (sin, cos) = angle.sin_cos();
-    let half_width = width / 2.0;
-    let half_height = height / 2.0;
-    [
-        (-half_width, -half_height),
-        (half_width, -half_height),
-        (half_width, half_height),
-        (-half_width, half_height),
-    ]
-    .map(|(x, y)| (center.0 + x * cos - y * sin, center.1 + x * sin + y * cos))
+    )?;
+    Some(LabelPlacement {
+        center: point(px(placement.center.0), px(placement.center.1)),
+        angle: placement.angle,
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::f32::consts::FRAC_PI_4;
+    use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
     use gpui_kit::{Bounds, point, px, size};
 
     use super::*;
     use crate::domain::detection::NormalizedPoint;
+    use crate::label_layout::polygons_intersect;
 
     fn bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<Pixels> {
         Bounds {

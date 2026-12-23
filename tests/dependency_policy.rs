@@ -24,9 +24,13 @@
 //! 时，官方 gpui 已经是 lock 里的可选依赖，lock 不会变化，这里也发现不了；
 //! 需要时用 `cargo tree -i gpui` 做人工核对。
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+
+use common::{skip_char_literal, skip_raw_string};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -586,62 +590,6 @@ fn identifier_occurs(source: &str, name: &str) -> bool {
         start = index + needle.len();
     }
     false
-}
-
-fn skip_char_literal(bytes: &[u8], index: usize) -> Option<usize> {
-    let mut cursor = index + 1;
-    if cursor >= bytes.len() {
-        return None;
-    }
-    if bytes[cursor] == b'\\' {
-        cursor += 1;
-        while cursor < bytes.len() && cursor < index + 16 {
-            if bytes[cursor] == b'\'' {
-                return Some(cursor + 1);
-            }
-            cursor += 1;
-        }
-        return None;
-    }
-    if bytes.get(cursor + 1) == Some(&b'\'') {
-        return Some(cursor + 2);
-    }
-    None
-}
-
-fn skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut cursor = start;
-    if bytes.get(cursor) == Some(&b'b') {
-        cursor += 1;
-    }
-    if bytes.get(cursor) != Some(&b'r') {
-        return None;
-    }
-    cursor += 1;
-    let mut hashes = 0;
-    while bytes.get(cursor) == Some(&b'#') {
-        hashes += 1;
-        cursor += 1;
-    }
-    if bytes.get(cursor) != Some(&b'"') {
-        return None;
-    }
-    cursor += 1;
-    while cursor < bytes.len() {
-        if bytes[cursor] == b'"' {
-            let mut after = cursor + 1;
-            let mut count = 0;
-            while count < hashes && bytes.get(after) == Some(&b'#') {
-                count += 1;
-                after += 1;
-            }
-            if count == hashes {
-                return Some(after);
-            }
-        }
-        cursor += 1;
-    }
-    Some(bytes.len())
 }
 
 /// Strip comments and string/char literals so dependency references in prose,

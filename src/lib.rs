@@ -9,6 +9,7 @@
 //! - [`update`]：更新清单、渠道、下载与替换，不依赖 UI；
 //! - [`settings`]：应用设置（Webhook 总开关 / URL / 图片开关 / 更新渠道）持久化、URL 校验与脱敏，不依赖 UI；
 //! - [`test_service`]：仅回环地址的本机调试 Webhook 测试服务，不依赖 UI；
+//! - [`label_layout`]：预览与导出叠加共用的标签几何（旋转框、碰撞与上下放置）；
 //! - [`overlay`]：把 ROI 框与扫码标签叠到完整画面（Webhook 图片与截图共用），不依赖 UI；
 //! - [`webhook`]：扫码结果出站 Webhook 发送器（后台线程 + 有界队列），不依赖 UI；
 //! - [`vision`]：帧分析入口；
@@ -22,6 +23,7 @@ pub mod app;
 pub mod capture;
 pub mod domain;
 pub mod i18n;
+mod label_layout;
 pub mod overlay;
 pub mod platform;
 pub mod settings;

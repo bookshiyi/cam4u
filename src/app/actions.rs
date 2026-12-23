@@ -17,7 +17,7 @@ use crate::capture::{recording_path, snapshot_path};
 use crate::domain::camera::{CameraId, CameraStatus};
 use crate::domain::detection::Detection;
 use crate::domain::error::{Issue, io_hint};
-use crate::domain::frame::{Frame, swap_red_blue};
+use crate::domain::frame::Frame;
 use crate::util::panic_message;
 use rust_i18n::t;
 
@@ -374,73 +374,36 @@ fn write_snapshot_png(
         return Err(issue);
     }
 
+    // 截图与 Webhook 共用同一条 BGRA → 叠加 → PNG 路径，只读取共享源帧。
+    let png = crate::overlay::annotated_png(width, height, pixels, detections)
+        .map_err(|error| write_issue(camera, path, error, None))?;
+
     // 先写临时文件再改名：进程在编码中途退出时不会留下截断的最终 PNG。
     let temp_path = path.with_extension("png.tmp");
-    if detections.is_empty() {
-        // 源帧内部是 BGRA，PNG 需要 RGBA；在后台线程复制一份像素后再交换通道，
-        // 避免修改采集线程和其他消费者共享的源帧。
-        let mut rgba = pixels.to_vec();
-        swap_red_blue(&mut rgba);
-        let save_result = image::save_buffer_with_format(
-            &temp_path,
-            &rgba,
-            width,
-            height,
-            image::ColorType::Rgba8,
-            image::ImageFormat::Png,
-        );
-        if let Err(error) = save_result {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(image_write_issue(camera, path, error));
-        }
-    } else {
-        // `annotated_png` 只读取 BGRA 输入，并在内部完成 RGBA 转换与叠加绘制。
-        let png = match crate::overlay::annotated_png(width, height, pixels, detections) {
-            Ok(png) => png,
-            Err(error) => {
-                let _ = std::fs::remove_file(&temp_path);
-                let path_text = path.display().to_string();
-                return Err(Issue::error(
-                    t!("actions.write_failed", camera = camera),
-                    t!("actions.write_detail", path = path_text, error = error).to_string(),
-                ));
-            }
-        };
-        if let Err(error) = std::fs::write(&temp_path, png) {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(image_write_issue(
-                camera,
-                path,
-                image::ImageError::IoError(error),
-            ));
-        }
+    if let Err(error) = std::fs::write(&temp_path, png) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(write_issue(camera, path, &error, io_hint(error.kind())));
     }
-
     if let Err(error) = std::fs::rename(&temp_path, path) {
         let _ = std::fs::remove_file(&temp_path);
-        let path_text = path.display().to_string();
-        let mut issue = Issue::error(
-            t!("actions.write_failed", camera = camera),
-            t!("actions.write_detail", path = path_text, error = error).to_string(),
-        );
-        if let Some(hint) = io_hint(error.kind()) {
-            issue = issue.with_hint(hint);
-        }
-        return Err(issue);
+        return Err(write_issue(camera, path, &error, io_hint(error.kind())));
     }
 
     Ok(())
 }
 
-fn image_write_issue(camera: &str, path: &Path, error: image::ImageError) -> Issue {
+fn write_issue(
+    camera: &str,
+    path: &Path,
+    error: impl std::fmt::Display,
+    hint: Option<String>,
+) -> Issue {
     let path_text = path.display().to_string();
     let mut issue = Issue::error(
         t!("actions.write_failed", camera = camera),
         t!("actions.write_detail", path = path_text, error = error).to_string(),
     );
-    if let image::ImageError::IoError(error) = &error
-        && let Some(hint) = io_hint(error.kind())
-    {
+    if let Some(hint) = hint {
         issue = issue.with_hint(hint);
     }
     issue

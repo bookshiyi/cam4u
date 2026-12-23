@@ -125,5 +125,3 @@ control:
   mode_disabled: "Disabled"
   mode_50hz: "50 Hz"
   mode_60hz: "60 Hz"
-  on: "On"
-  off: "Off"

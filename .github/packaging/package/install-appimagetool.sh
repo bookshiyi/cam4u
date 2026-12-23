@@ -12,7 +12,7 @@ arch="${2:?usage: install-appimagetool.sh <version> <arch>}"
 tool="appimagetool-${arch}.AppImage"
 url="https://github.com/AppImage/appimagetool/releases/download/${version}/${tool}"
 
-destination="${RUNNER_TEMP:-/tmp}/appimagetool"
+destination="$(mktemp "${RUNNER_TEMP:-/tmp}/appimagetool.XXXXXX")"
 curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$destination" "$url"
 
 # 错误页有时也是 200；断言拿到的是 ELF，否则后面 appimagetool 会以莫名其妙的方式失败。

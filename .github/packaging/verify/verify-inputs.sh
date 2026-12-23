@@ -377,8 +377,12 @@ if [ "$fail" -ne 0 ]; then
     exit 1
 fi
 if [ -n "$skipped" ]; then
-    # 跳过不等于通过：把没检查的部分明确写进结论行。
+    # 跳过不等于通过：把没检查的部分明确写进结论行；CI 里不允许任何跳过。
     echo "repository inputs are valid, but these checks were SKIPPED:$skipped" >&2
+    if [ "${CI:-}" = "true" ]; then
+        echo "::error::checks may not be skipped in CI:$skipped" >&2
+        exit 1
+    fi
 else
     echo "all repository inputs are valid" >&2
 fi

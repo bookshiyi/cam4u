@@ -13,12 +13,15 @@
 //! (`locales/en/control.en.yml`, ...), so the checks merge every file in a
 //! language directory before comparing keys.
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use cam4u::domain::control::ControlId;
 use cam4u::i18n::Language;
+use common::{skip_char_literal, skip_raw_string};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -248,68 +251,6 @@ fn literal_t_keys(source: &str) -> Vec<String> {
     }
 
     keys
-}
-
-/// Skip `r"..."`, `r#"..."#`, `br"..."`, etc.; returns the byte after the terminator.
-fn skip_raw_string(bytes: &[u8], index: usize) -> Option<usize> {
-    let mut cursor = index;
-    if bytes[cursor] == b'b' {
-        cursor += 1;
-    }
-    if bytes.get(cursor) != Some(&b'r') {
-        return None;
-    }
-    cursor += 1;
-
-    let mut hashes = 0;
-    while bytes.get(cursor) == Some(&b'#') {
-        hashes += 1;
-        cursor += 1;
-    }
-    if bytes.get(cursor) != Some(&b'"') {
-        return None;
-    }
-    cursor += 1;
-
-    while cursor < bytes.len() {
-        if bytes[cursor] == b'"' {
-            let mut after = cursor + 1;
-            let mut count = 0;
-            while count < hashes && bytes.get(after) == Some(&b'#') {
-                count += 1;
-                after += 1;
-            }
-            if count == hashes {
-                return Some(after);
-            }
-        }
-        cursor += 1;
-    }
-    Some(bytes.len())
-}
-
-/// Skip `'x'`, `'\n'`, `'\''`, `b'"'`, etc.; lifetimes (`'a`) are left alone.
-fn skip_char_literal(bytes: &[u8], index: usize) -> Option<usize> {
-    let mut cursor = index + 1;
-    if cursor >= bytes.len() {
-        return None;
-    }
-
-    if bytes[cursor] == b'\\' {
-        cursor += 1;
-        while cursor < bytes.len() && cursor < index + 16 {
-            if bytes[cursor] == b'\'' {
-                return Some(cursor + 1);
-            }
-            cursor += 1;
-        }
-        return None;
-    }
-
-    if bytes.get(cursor + 1) == Some(&b'\'') {
-        return Some(cursor + 2);
-    }
-    None
 }
 
 /// Skip a normal `"..."` string starting at `quote`; returns the byte after it.
@@ -1010,7 +951,8 @@ fn module_dependencies_follow_the_layering() {
         ("update", &["domain", "settings", "update", "util"]),
         ("settings", &["settings", "util"]),
         ("test_service", &["domain", "test_service"]),
-        ("overlay", &["domain", "overlay"]),
+        ("label_layout", &["label_layout"]),
+        ("overlay", &["domain", "label_layout", "overlay"]),
         ("webhook", &["domain", "overlay", "settings", "webhook"]),
         (
             "app",
@@ -1019,6 +961,7 @@ fn module_dependencies_follow_the_layering() {
                 "capture",
                 "domain",
                 "i18n",
+                "label_layout",
                 "overlay",
                 "platform",
                 "settings",

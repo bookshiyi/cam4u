@@ -397,6 +397,8 @@ impl Render for Cam4uApp {
         // 可变借用 `self` 来安排预览上传失败的延迟重试。
         if needs_preview_retry {
             self.schedule_preview_retry(cx);
+        } else {
+            self.preview_retry.reset_backoff();
         }
         let recording_count = self.recording_count();
         let actions = sidebar_actions(

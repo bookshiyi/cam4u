@@ -1,5 +1,10 @@
 # 工程治理（第二轮）：正确性、生命周期与发布门禁（2026-12-19）
 
+> 后续变更（2026-12-23）：设置文件为迁移现有用户数据保留 v1 读取兼容并写入 v2；
+> #42 性能优化后快照会话归属改为单调 generation（`SnapshotMailbox.generation`），
+> 取代本文当时“不新增 generation 状态”的决定。当前实现与决策见
+> `2026-12-23-engineering-governance.md`。
+
 分支：`chore/engineering-governance-2`（基于 `main@05f3bd7`）
 范围：全仓库（Rust / GPUI 桌面应用 + 发布链路）。目标仍是减少概念、状态与兜底，
 让失败可见、行为确定，并用自动化门禁防止已确认的问题复发。

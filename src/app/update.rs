@@ -105,6 +105,11 @@ impl UpdateModel {
     fn has_known_update(&self) -> bool {
         self.info.is_some() && !self.is_busy()
     }
+
+    fn queue_prompt(&mut self, prompt: UpdatePrompt) {
+        // 槽位只保留最新一条；若当前提示仍打开，等它结束后下一帧再展示。
+        self.pending_prompt = Some(prompt);
+    }
 }
 
 impl Cam4uApp {
@@ -272,10 +277,9 @@ impl Cam4uApp {
     }
 
     fn request_update_prompt(&mut self, prompt: UpdatePrompt, cx: &mut Context<Self>) {
-        if self.update.prompt_open {
-            return;
-        }
-        self.update.pending_prompt = Some(prompt);
+        // 当前提示仍打开时保留最新请求，等 finish_update_prompt 释放槽位后
+        // 在下一帧渲染中展示，避免并发检查/切换渠道的提示被静默丢弃。
+        self.update.queue_prompt(prompt);
         cx.notify();
     }
 
@@ -300,8 +304,16 @@ impl Cam4uApp {
         self.update.prompt_open = false;
         match action {
             PromptAction::Dismiss => {}
-            PromptAction::Install => self.install_update(cx),
-            PromptAction::Recheck => self.start_update_check(true, cx),
+            PromptAction::Install => {
+                // 新操作会接管更新状态；旧的待展示提示已过期，避免下载中或
+                // 重新检查时又弹出上一轮提示。
+                self.update.pending_prompt = None;
+                self.install_update(cx);
+            }
+            PromptAction::Recheck => {
+                self.update.pending_prompt = None;
+                self.start_update_check(true, cx);
+            }
             PromptAction::OpenUrl(url) => cx.open_url(&url),
         }
         cx.notify();
@@ -533,4 +545,31 @@ pub(crate) fn sidebar_update_controls(
         .child(version_button)
         .when_some(update_button, |row, button| row.child(button))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_prompt_is_queued_while_another_is_open() {
+        let mut model = UpdateModel::new(Some(UpdateChannel::Stable));
+        model.prompt_open = true;
+
+        model.queue_prompt(UpdatePrompt::notice(
+            PromptLevel::Info,
+            "first".to_string(),
+            None,
+        ));
+        model.queue_prompt(UpdatePrompt::notice(
+            PromptLevel::Warning,
+            "second".to_string(),
+            Some("detail".to_string()),
+        ));
+
+        let pending = model.pending_prompt.as_ref().expect("pending prompt");
+        assert_eq!(pending.message, "second");
+        assert_eq!(pending.detail.as_deref(), Some("detail"));
+        assert!(model.prompt_open, "the active prompt keeps its slot");
+    }
 }
