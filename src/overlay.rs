@@ -19,7 +19,7 @@ const TEXT_COLOR: &str = "#e6edf3";
 const LABEL_BACKGROUND: &str = "#0b0f14";
 
 struct FontConfig {
-    db: Arc<fontdb::Database>,
+    resolver: usvg::FontdbResolver,
     family: String,
 }
 
@@ -52,7 +52,7 @@ fn font_config() -> &'static FontConfig {
         })
         .unwrap_or_else(|| "sans-serif".to_string());
         FontConfig {
-            db: Arc::new(db),
+            resolver: usvg::FontdbResolver::new(move || Arc::new(db)),
             family,
         }
     })
@@ -78,10 +78,13 @@ pub fn annotated_rgba(
     let fonts = font_config();
     let options = usvg::Options {
         font_family: fonts.family.clone(),
-        fontdb: Arc::clone(&fonts.db),
         ..Default::default()
     };
-    let tree = usvg::Tree::from_str(&svg, &options)
+    let resolvers = usvg::Resolvers {
+        font: &fonts.resolver,
+        ..Default::default()
+    };
+    let tree = usvg::Tree::from_str(&svg, &options, &resolvers)
         .map_err(|error| format!("overlay SVG parse failed: {error}"))?;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
         .ok_or_else(|| "failed to allocate overlay pixmap".to_string())?;
