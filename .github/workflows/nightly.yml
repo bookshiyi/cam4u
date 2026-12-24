@@ -8,8 +8,8 @@ name: Nightly
 
 on:
   schedule:
-    # UTC 02:43，避开整点高峰。具体时刻不影响“有新提交才构建”的判定。
-    - cron: "43 2 * * *"
+    # 每天 UTC 00:00。具体时刻不影响“有新提交才构建”的判定。
+    - cron: "0 0 * * *"
   workflow_dispatch:
     inputs:
       force:

@@ -432,7 +432,7 @@ Windows 包管理器（winget）通过
 
 ### Nightly 构建
 
-`.github/workflows/nightly.yml` 每天 UTC 02:43 检查一次 `main`：只有出现
+`.github/workflows/nightly.yml` 每天 UTC 00:00 检查一次 `main`：只有出现
 上一次成功 Nightly 之后的新提交才重新编译。`nightly` Release 的 body 里记录
 `<!-- nightly-commit: ... -->`，这个标记只在资产上传并线上回验成功后写入，因此
 构建或回验失败后的下一次调度会自动重试；也可以手动 `workflow_dispatch` 并设置
