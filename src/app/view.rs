@@ -429,6 +429,7 @@ impl Render for Cam4uApp {
         let app_settings_button = Button::new("app-settings-open")
             .xsmall()
             .ghost()
+            .flex_none()
             .icon(IconName::Settings)
             .accessibility_label(t!("app_settings.open"))
             .tooltip(t!("app_settings.open"))
@@ -436,6 +437,9 @@ impl Render for Cam4uApp {
         let bottom_controls = div()
             .flex()
             .items_center()
+            .justify_center()
+            .w_full()
+            .min_w_0()
             .gap_2()
             .child(app_settings_button)
             .child(update::sidebar_update_controls(&self.update, cx));

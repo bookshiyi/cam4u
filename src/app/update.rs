@@ -489,7 +489,7 @@ pub(crate) fn sidebar_update_controls(
     };
 
     let has_known_update = model.has_known_update();
-    let version_tooltip = if has_known_update {
+    let version_hint = if has_known_update {
         t!("update.view_update_button").to_string()
     } else if model.channel != build_channel() {
         t!(
@@ -505,10 +505,16 @@ pub(crate) fn sidebar_update_controls(
         )
         .to_string()
     };
+    // 长版本号在按钮内省略显示，tooltip 保留完整版本号，避免信息丢失。
+    let version_tooltip = format!("v{}\n{version_hint}", app_version());
 
     let version_button = Button::new("check-updates")
         .text()
         .xsmall()
+        // 版本号可能很长（例如 nightly 预发布）；允许收缩并在按钮内省略，
+        // 避免把同一行的设置按钮挤出侧栏。完整版本号仍可通过 tooltip 查看。
+        .flex_initial()
+        .min_w_0()
         .label(version_label)
         .tooltip(version_tooltip)
         .disabled(model.is_busy())
@@ -528,6 +534,7 @@ pub(crate) fn sidebar_update_controls(
             Button::new("update-available")
                 .xsmall()
                 .primary()
+                .flex_none()
                 .label(if model.channel != build_channel() {
                     t!("update.switch_button")
                 } else {
@@ -541,6 +548,7 @@ pub(crate) fn sidebar_update_controls(
     div()
         .flex()
         .items_center()
+        .min_w_0()
         .gap_2()
         .child(version_button)
         .when_some(update_button, |row, button| row.child(button))
