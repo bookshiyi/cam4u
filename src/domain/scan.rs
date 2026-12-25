@@ -141,7 +141,7 @@ fn match_score(left: NormalizedRect, right: NormalizedRect) -> Option<f32> {
     let (left_x, left_y) = center(left);
     let (right_x, right_y) = center(right);
     let distance = ((left_x - right_x).powi(2) + (left_y - right_y).powi(2)).sqrt();
-    (distance <= MAX_CENTER_DISTANCE).then(|| 1.0 - distance / MAX_CENTER_DISTANCE)
+    (distance <= MAX_CENTER_DISTANCE).then_some(1.0 - distance / MAX_CENTER_DISTANCE)
 }
 
 /// 按「相机 + 物理目标」跟踪扫码状态，作为扫码事件的唯一生产者。

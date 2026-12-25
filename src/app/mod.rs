@@ -747,7 +747,7 @@ impl Cam4uApp {
         for (tile, weight) in self.cameras.iter_mut().zip(weights) {
             let share = gpu.and_then(|total_gpu| {
                 (total_weight > 0.0 && weight > 0.0)
-                    .then(|| (total_gpu as f64 * weight / total_weight) as f32)
+                    .then_some((total_gpu as f64 * weight / total_weight) as f32)
             });
             tile.sample_metrics(share);
         }

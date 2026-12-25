@@ -242,7 +242,7 @@ pub(crate) fn length(vector: (f32, f32)) -> f32 {
 
 pub(crate) fn normalize(vector: (f32, f32)) -> Option<(f32, f32)> {
     let length = length(vector);
-    (length > 1e-6).then(|| (vector.0 / length, vector.1 / length))
+    (length > 1e-6).then_some((vector.0 / length, vector.1 / length))
 }
 
 /// 一个可以单独开关的码制。
