@@ -5,10 +5,10 @@
 //! - 两者都固定使用 `gpui-fast` 后端，不能悄悄切回默认后端；
 //! - 已解析的 Kit crate 必须属于同一个 1.0.x 版本；
 //! - gpui-fast 系列必须同为 0.1.23+，且不能出现同名多版本（重复核心）。
-//! - `[patch.crates-io]` 的 `nokhwa` 与 `nokhwa-bindings-linux` 必须精确匹配
-//!   对应包名并指向各自 vendor 目录；vendor 版本与 Cargo.lock 唯一版本一致，
-//!   lock 条目不带 source/checksum（确认是本地 path 补丁），且 vendor 源码中
-//!   确实包含声明的修复。
+//! - `[patch.crates-io]` 的 `nokhwa`、`nokhwa-bindings-linux` 与 `gpui-fast`
+//!   必须精确匹配对应包名并指向各自 vendor 目录；vendor 版本与 Cargo.lock
+//!   唯一版本一致，lock 条目不带 source/checksum（确认是本地 path 补丁），
+//!   且 vendor 源码中确实包含声明的修复。
 //!
 //! 迁移到 1.0 之前（0.13 + gpui-pre）这些测试会失败；升级后通过。
 //! 解析函数另外用 fixture 覆盖“旧版本被拒绝”的红灯路径和“1.0 被接受”的绿灯路径。
@@ -19,7 +19,8 @@
 //! `url` 只能在 `src/settings.rs`，`base64` 只能在 webhook/test_service，
 //! `serde` 只能在 `src/domain/scan.rs` 与 `src/settings.rs`；`nokhwa` 只能留在
 //! `src/capture/`，`domain` 不得依赖 `nokhwa`/`gpui_kit`/`gpui_fps`）以及 `vendor/`
-//! 补丁的包名映射、锁定版本、path 来源与修复内容。
+//! 补丁的包名映射、锁定版本、path 来源与修复内容（`gpui-fast` 补丁收紧
+//! path cache 预算，避免动态图表/HUD/检测标签持续堆积一次性 path）。
 //! 其它 crate（含 `[dev-dependencies]`）通过 feature 合并重新启用 `gpui-pre`
 //! 时，官方 gpui 已经是 lock 里的可选依赖，lock 不会变化，这里也发现不了；
 //! 需要时用 `cargo tree -i gpui` 做人工核对。
@@ -1049,6 +1050,83 @@ fn vendored_nokhwa_matches_the_locked_version() {
         backend.contains("x.format() == fourcc"),
         "the vendored AVFoundation filter fix is missing"
     );
+}
+
+#[test]
+fn vendored_gpui_fast_matches_the_locked_version() {
+    let manifest = read_repo_file("Cargo.toml");
+    assert!(
+        patch_entry_is_path(&manifest, "gpui-fast", "vendor/gpui-fast"),
+        "the gpui-fast path-cache memory fix must stay applied through the exact vendor patch key"
+    );
+
+    let vendor = read_repo_file("vendor/gpui-fast/Cargo.toml");
+    let vendored = manifest_version(&vendor);
+    assert_eq!(
+        manifest_package_field(&vendor, "license"),
+        Some("Apache-2.0"),
+        "vendored gpui-fast must keep its Apache-2.0 license declaration"
+    );
+    let license_path = repo_root().join("vendor/gpui-fast/LICENSE");
+    let license = fs::read_to_string(&license_path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", license_path.display()));
+    assert!(
+        license.contains("Apache License") && license.contains("Version 2.0"),
+        "vendored gpui-fast must ship its upstream Apache-2.0 LICENSE"
+    );
+
+    let lock = read_repo_file("Cargo.lock");
+    let packages = lock_packages(&lock);
+    let locked = single_version(&packages, "gpui-fast").expect("gpui-fast is locked");
+    assert_eq!(
+        vendored, locked,
+        "vendor/gpui-fast drifted from Cargo.lock; re-vendor the exact upstream version"
+    );
+    assert_eq!(
+        locked, "0.1.23",
+        "the vendored patch targets upstream 0.1.23"
+    );
+
+    let blocks = lock_package_blocks(&lock, "gpui-fast");
+    assert_eq!(blocks.len(), 1, "gpui-fast must appear once in Cargo.lock");
+    assert!(
+        lock_value(blocks[0], "source").is_none(),
+        "patched gpui-fast must resolve from the local path, not a registry source"
+    );
+    assert!(
+        lock_value(blocks[0], "checksum").is_none(),
+        "patched gpui-fast must not carry a registry checksum"
+    );
+
+    // The patch bounds both the entry count and retained bytes per generation,
+    // and counts the curves referenced by the BINNED cache key as well.
+    let source = read_repo_file("vendor/gpui-fast/src/fast/path_cache.rs");
+    let code = strip_comments_and_strings(&source);
+    assert!(
+        code.contains("const KEPT: usize = 128;"),
+        "vendored path cache must cap the number of retained shapes per generation"
+    );
+    assert!(
+        code.contains("const KEPT_BYTES: usize = 256 * 1024;"),
+        "vendored path cache must cap retained shape bytes per generation"
+    );
+    let bin = function_body(&code, "bin");
+    assert!(
+        bin.contains("std::mem::size_of_val(&*key.0.0)"),
+        "BINNED cache must count the curves held by its key"
+    );
+    assert!(
+        source.contains("Modified by cam4u"),
+        "vendored path_cache.rs must record the cam4u modification"
+    );
+
+    let readme = read_repo_file("vendor/gpui-fast/README.cam4u.md");
+    for expected in ["path_cache.rs", "KEPT_BYTES", "BINNED", "Apache-2.0"] {
+        assert!(
+            readme.contains(expected),
+            "vendor README.cam4u.md must document {expected}"
+        );
+    }
 }
 
 #[test]
