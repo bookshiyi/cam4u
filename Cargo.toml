@@ -16,14 +16,14 @@ dirs = "7"
 env_logger = "0.11"
 # 使用 gpui-kit 的 gpui-fast 后端：它提供 ShapedLine::paint_transformed，
 # 用于让识别文字随条码绿框一起旋转。
-gpui-kit = { version = "~1.0", default-features = false, features = [
+gpui-kit = { version = "~1.1", default-features = false, features = [
     "gpui-fast",
     "component",
     "assets",
     "x11",
 ] }
 # GPUI 现成的性能 HUD：帧率、帧时间、进程 CPU/GPU/内存。
-gpui-fps = { version = "~1.0", default-features = false, features = ["gpui-fast"] }
+gpui-fps = { version = "~1.1", default-features = false, features = ["gpui-fast"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
 # 界面文案国际化：编译期加载 locales/，运行时按系统语言切换。
@@ -145,6 +145,6 @@ nokhwa = { path = "vendor/nokhwa" }
 # nokhwa-bindings-linux 0.1.4 的 frame()/frame_raw() 未按 V4L2 bytesused 截断，
 # 修复与说明见 vendor/nokhwa-bindings-linux/README.cam4u.md。
 nokhwa-bindings-linux = { path = "vendor/nokhwa-bindings-linux" }
-# gpui-fast 0.1.23 的 path cache 每代保留 8MiB，动态图表/HUD/检测标签会持续
+# gpui-fast 0.1.25 的 path cache 每代保留 8MiB，动态图表/HUD/检测标签会持续
 # 堆积一次性 path；收紧缓存预算，说明见 vendor/gpui-fast/README.cam4u.md。
 gpui-fast = { path = "vendor/gpui-fast" }

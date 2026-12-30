@@ -1,6 +1,6 @@
-# cam4u patch: gpui-fast 0.1.23
+# cam4u patch: gpui-fast 0.1.25
 
-`vendor/gpui-fast` 是 crates.io `gpui-fast 0.1.23` 的本地补丁，仅修改
+`vendor/gpui-fast` 是 crates.io `gpui-fast 0.1.25` 的本地补丁，仅修改
 `src/fast/path_cache.rs`：
 
 - 动态图表（指标曲线、`gpui-fps` 帧时间轨迹）与覆盖层（检测框、识别标签）
