@@ -99,7 +99,7 @@ Linux 需要 V4L2、Vulkan，以及 Wayland 或 X11；macOS / Windows 通过 nok
 Rust 版本要求 1.100+。
 条形码检测使用 `zxing-cpp` 的 bundled 构建，首次编译会同时编译 C++ 源码，时间会比之前长。
 Linux 下对 `nokhwa-bindings-linux 0.1.4` 做了内联补丁（`vendor/nokhwa-bindings-linux`），让 V4L2 `frame()` / `frame_raw()` 按 `bytesused` 截断，避免复制整块 mmap 容量和尾部残留脏数据；`nokhwa` 本身的 macOS 格式过滤补丁仍维护在 `vendor/nokhwa`。
-`gpui-fast 0.1.23` 也做了本地补丁（`vendor/gpui-fast`）：指标曲线、性能 HUD 轨迹和检测标签每帧都会生成新的 path，上游 path cache 每代允许保留 8 MiB，长时间运行会把主线程堆内存推高数十 MB；补丁把每代预算收紧到 128 条 / 256 KiB，并把 `BINNED` key 持有的曲线计入预算，说明见 `vendor/gpui-fast/README.cam4u.md`。
+`gpui-fast 0.1.25` 也做了本地补丁（`vendor/gpui-fast`）：指标曲线、性能 HUD 轨迹和检测标签每帧都会生成新的 path，上游 path cache 每代允许保留 8 MiB，长时间运行会把主线程堆内存推高数十 MB；补丁把每代预算收紧到 128 条 / 256 KiB，并把 `BINNED` key 持有的曲线计入预算，说明见 `vendor/gpui-fast/README.cam4u.md`。
 
 ```bash
 # 开发验证：编译速度优先

@@ -1,17 +1,17 @@
 //! 依赖策略检查：把 GPUI 技术栈的升级约束固化成测试。
 //!
 //! 这些检查不需要硬件或 UI，也不会启动应用：
-//! - `gpui-kit` / `gpui-fps` 只跟随 1.0 的补丁版本；
+//! - `gpui-kit` / `gpui-fps` 只跟随 1.1 的补丁版本；
 //! - 两者都固定使用 `gpui-fast` 后端，不能悄悄切回默认后端；
-//! - 已解析的 Kit crate 必须属于同一个 1.0.x 版本；
-//! - gpui-fast 系列必须同为 0.1.23+，且不能出现同名多版本（重复核心）。
+//! - 已解析的 Kit crate 必须属于 1.x 且不低于 1.1.0（允许同族 1.1/1.2 混用）；
+//! - gpui-fast 系列必须同为 0.1.25+，且不能出现同名多版本（重复核心）。
 //! - `[patch.crates-io]` 的 `nokhwa`、`nokhwa-bindings-linux` 与 `gpui-fast`
 //!   必须精确匹配对应包名并指向各自 vendor 目录；vendor 版本与 Cargo.lock
 //!   唯一版本一致，lock 条目不带 source/checksum（确认是本地 path 补丁），
 //!   且 vendor 源码中确实包含声明的修复。
 //!
-//! 迁移到 1.0 之前（0.13 + gpui-pre）这些测试会失败；升级后通过。
-//! 解析函数另外用 fixture 覆盖“旧版本被拒绝”的红灯路径和“1.0 被接受”的绿灯路径。
+//! 迁移到 1.1 之前（1.0 / 0.13 + gpui-pre）这些测试会失败；升级后通过。
+//! 解析函数另外用 fixture 覆盖“旧版本被拒绝”的红灯路径和“1.1 / 1.2 被接受”的绿灯路径。
 //!
 //! 边界：校验本包的 Cargo.toml、已解析的 Cargo.lock、`src/**`/`examples/**`/`tests/**`
 //! 的依赖收敛（`self_update` 只能在 `src/update.rs`，`ureq` 只能在 `src/webhook.rs`，
@@ -133,7 +133,7 @@ fn version_parts(version: &str) -> Result<(u32, u32, u32), String> {
     }
 }
 
-/// 构造一段最小可用的 1.0 lock：六个 Kit crate + gpui-fast 0.1.23，再追加 `extra`。
+/// 构造一段最小可用的 1.1 lock：六个 Kit crate + gpui-fast 0.1.25，再追加 `extra`。
 fn kit_lock_fixture(extra: &str) -> String {
     let mut lock = String::new();
     for name in [
@@ -145,10 +145,10 @@ fn kit_lock_fixture(extra: &str) -> String {
         "gpui-kit-assets",
     ] {
         lock.push_str(&format!(
-            "[[package]]\nname = \"{name}\"\nversion = \"1.0.0\"\n\n"
+            "[[package]]\nname = \"{name}\"\nversion = \"1.1.0\"\n\n"
         ));
     }
-    lock.push_str("[[package]]\nname = \"gpui-fast\"\nversion = \"0.1.23\"\n\n");
+    lock.push_str("[[package]]\nname = \"gpui-fast\"\nversion = \"0.1.25\"\n\n");
     lock.push_str(extra);
     lock
 }
@@ -172,9 +172,9 @@ fn check_manifest(manifest: &str) -> Result<(), String> {
     for name in ["gpui-kit", "gpui-fps"] {
         let table = dependency_table(manifest, name)?;
         let requirement = version_requirement(table)?;
-        if requirement != "~1.0" {
+        if requirement != "~1.1" {
             return Err(format!(
-                "{name} should track the 1.0 patch line with \"~1.0\", got {requirement:?}"
+                "{name} should track the 1.1 patch line with \"~1.1\", got {requirement:?}"
             ));
         }
         check_backend(table, name)?;
@@ -186,14 +186,15 @@ fn check_manifest(manifest: &str) -> Result<(), String> {
 fn check_lock(lock: &str) -> Result<(), String> {
     let packages = lock_packages(lock);
 
-    // 1.0 已用官方 gpui 取代 gpui-pre 快照；出现该包说明有人加回了 0.13 依赖。
+    // 1.x 已用官方 gpui 取代 gpui-pre 快照；出现该包说明有人加回了 0.13 依赖。
     if packages.contains_key("gpui-pre") {
         return Err("Cargo.lock still contains the pre-1.0 gpui-pre snapshot core".to_string());
     }
 
-    // Kit 同族 crate 必须同属一个 1.0.x 版本。
-    // 名单按 gpui-kit 1.0 facade 的组成固定；上游新增 crate 时需要同步更新。
-    let mut kit_minor: Option<(u32, u32)> = None;
+    // Kit 同族 crate 必须同属 1.x，且整体不低于 1.1.0。
+    // 上游 gpui-kit / gpui-fps 1.1.0 对同族 crate 使用 caret 约束，允许
+    // gpui-base / gpui-component 等解析到更高的兼容 1.x minor（当前为 1.2.0）。
+    // 名单按 gpui-kit facade 的组成固定；上游新增 crate 时需要同步更新。
     for name in [
         "gpui-kit",
         "gpui-fps",
@@ -207,26 +208,19 @@ fn check_lock(lock: &str) -> Result<(), String> {
         if major != 1 {
             return Err(format!("{name} should resolve to 1.x, got {version}"));
         }
-        match kit_minor {
-            Some(expected) if expected != (major, minor) => {
-                return Err(format!(
-                    "Kit crates resolved to different 1.x minors: {}.{} and {version}",
-                    expected.0, expected.1
-                ));
-            }
-            Some(_) => {}
-            None => kit_minor = Some((major, minor)),
+        if (major, minor) < (1, 1) {
+            return Err(format!("{name} should resolve to 1.1+, got {version}"));
         }
     }
 
-    // gpui-fast 全家桶同版本发布，必须都在 0.1.23+，且不能混入旧版。
+    // gpui-fast 全家桶同版本发布，必须都在 0.1.25+，且不能混入旧版。
     let mut fast_version: Option<&str> = None;
     for name in packages.keys().filter(|name| name.starts_with("gpui-fast")) {
         let version = single_version(&packages, name)?;
         let (major, minor, patch) = version_parts(version)?;
-        if (major, minor) != (0, 1) || patch < 23 {
+        if (major, minor) != (0, 1) || patch < 25 {
             return Err(format!(
-                "{name} should be on gpui-fast 0.1.23+, got {version}"
+                "{name} should be on gpui-fast 0.1.25+, got {version}"
             ));
         }
         match fast_version {
@@ -260,12 +254,12 @@ fn repository_lock_follows_the_policy() {
 fn upgraded_manifest_is_accepted() {
     let manifest = r#"
 [dependencies]
-gpui-kit = { version = "~1.0", default-features = false, features = [
+gpui-kit = { version = "~1.1", default-features = false, features = [
     "gpui-fast",
 ] }
-gpui-fps = { version = "~1.0", default-features = false, features = ["gpui-fast"] }
+gpui-fps = { version = "~1.1", default-features = false, features = ["gpui-fast"] }
 "#;
-    check_manifest(manifest).expect("the 1.0 manifest must pass");
+    check_manifest(manifest).expect("the 1.1 manifest must pass");
 }
 
 #[test]
@@ -285,8 +279,8 @@ gpui-fps = { version = "0.13", default-features = false, features = ["gpui-fast"
 fn fps_dependency_must_disable_default_features() {
     let manifest = r#"
 [dependencies]
-gpui-kit = { version = "~1.0", default-features = false, features = ["gpui-fast"] }
-gpui-fps = { version = "~1.0", features = ["gpui-fast"] }
+gpui-kit = { version = "~1.1", default-features = false, features = ["gpui-fast"] }
+gpui-fps = { version = "~1.1", features = ["gpui-fast"] }
 "#;
     let error = check_manifest(manifest).expect_err("gpui-fps defaults must be rejected");
     assert!(error.contains("gpui-fps"), "unexpected error: {error}");
@@ -296,8 +290,8 @@ gpui-fps = { version = "~1.0", features = ["gpui-fast"] }
 fn fps_dependency_must_not_enable_the_snapshot_backend() {
     let manifest = r#"
 [dependencies]
-gpui-kit = { version = "~1.0", default-features = false, features = ["gpui-fast"] }
-gpui-fps = { version = "~1.0", default-features = false, features = ["gpui-fast", "gpui-pre"] }
+gpui-kit = { version = "~1.1", default-features = false, features = ["gpui-fast"] }
+gpui-fps = { version = "~1.1", default-features = false, features = ["gpui-fast", "gpui-pre"] }
 "#;
     let error = check_manifest(manifest).expect_err("gpui-fps gpui-pre must be rejected");
     assert!(error.contains("gpui-fps"), "unexpected error: {error}");
@@ -308,10 +302,10 @@ gpui-fps = { version = "~1.0", default-features = false, features = ["gpui-fast"
 fn manifest_with_snapshot_backend_is_rejected() {
     let manifest = r#"
 [dependencies]
-gpui-kit = { version = "~1.0", default-features = false, features = [
+gpui-kit = { version = "~1.1", default-features = false, features = [
     "gpui-pre",
 ] }
-gpui-fps = { version = "~1.0", default-features = false, features = ["gpui-fast"] }
+gpui-fps = { version = "~1.1", default-features = false, features = ["gpui-fast"] }
 "#;
     let error = check_manifest(manifest).expect_err("gpui-pre must be rejected");
     assert!(error.contains("gpui-pre"), "unexpected error: {error}");
@@ -322,33 +316,33 @@ fn upgraded_lock_is_accepted() {
     let lock = r#"
 [[package]]
 name = "gpui-kit"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "gpui-fps"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "gpui-base"
-version = "1.0.0"
+version = "1.2.0"
 
 [[package]]
 name = "gpui-component"
-version = "1.0.0"
+version = "1.2.0"
 
 [[package]]
 name = "gpui-component-macros"
-version = "1.0.0"
+version = "1.2.0"
 
 [[package]]
 name = "gpui-kit-assets"
-version = "1.0.0"
+version = "1.2.0"
 
 [[package]]
 name = "gpui-fast"
-version = "0.1.23"
+version = "0.1.25"
 "#;
-    check_lock(lock).expect("the 1.0 lock must pass");
+    check_lock(lock).expect("the 1.1/1.2 lock must pass");
 }
 
 #[test]
@@ -357,14 +351,14 @@ fn upgraded_lock_with_multiple_gpui_fast_platform_crates_is_accepted() {
         r#"
 [[package]]
 name = "gpui-fast-linux"
-version = "0.1.23"
+version = "0.1.25"
 
 [[package]]
 name = "gpui-fast-wgpu"
-version = "0.1.23"
+version = "0.1.25"
 "#,
     );
-    check_lock(&lock).expect("all gpui-fast platform crates on 0.1.23 must pass");
+    check_lock(&lock).expect("all gpui-fast platform crates on 0.1.25 must pass");
 }
 
 #[test]
@@ -407,41 +401,76 @@ version = "0.3.16"
 }
 
 #[test]
-fn lock_with_mixed_kit_versions_is_rejected() {
+fn lock_with_mixed_kit_majors_is_rejected() {
     let lock = r#"
 [[package]]
 name = "gpui-kit"
-version = "1.0.0"
-
-[[package]]
-name = "gpui-fps"
-version = "1.0.0"
-
-[[package]]
-name = "gpui-base"
 version = "1.1.0"
 
 [[package]]
+name = "gpui-fps"
+version = "1.1.0"
+
+[[package]]
+name = "gpui-base"
+version = "2.0.0"
+
+[[package]]
 name = "gpui-component"
-version = "1.0.0"
+version = "1.2.0"
 
 [[package]]
 name = "gpui-component-macros"
-version = "1.0.0"
+version = "1.2.0"
 
 [[package]]
 name = "gpui-kit-assets"
-version = "1.0.0"
+version = "1.2.0"
 
 [[package]]
 name = "gpui-fast"
-version = "0.1.23"
+version = "0.1.25"
 "#;
-    let error = check_lock(lock).expect_err("mixed Kit minors must be rejected");
+    let error = check_lock(lock).expect_err("mixed Kit majors must be rejected");
     assert!(
-        error.contains("different 1.x minors"),
+        error.contains("should resolve to 1.x"),
         "unexpected error: {error}"
     );
+}
+
+#[test]
+fn lock_with_pre_1_1_kit_version_is_rejected() {
+    let lock = r#"
+[[package]]
+name = "gpui-kit"
+version = "1.1.0"
+
+[[package]]
+name = "gpui-fps"
+version = "1.1.0"
+
+[[package]]
+name = "gpui-base"
+version = "1.0.0"
+
+[[package]]
+name = "gpui-component"
+version = "1.1.0"
+
+[[package]]
+name = "gpui-component-macros"
+version = "1.1.0"
+
+[[package]]
+name = "gpui-kit-assets"
+version = "1.1.0"
+
+[[package]]
+name = "gpui-fast"
+version = "0.1.25"
+"#;
+    let error = check_lock(lock).expect_err("pre-1.1 Kit crates must be rejected");
+    assert!(error.contains("1.1+"), "unexpected error: {error}");
 }
 
 #[test]
@@ -449,35 +478,35 @@ fn lock_with_duplicate_gpui_fast_versions_is_rejected() {
     let lock = r#"
 [[package]]
 name = "gpui-kit"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "gpui-fps"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "gpui-base"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "gpui-component"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "gpui-component-macros"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "gpui-kit-assets"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "gpui-fast"
-version = "0.1.23"
+version = "0.1.25"
 
 [[package]]
 name = "gpui-fast"
-version = "0.1.22"
+version = "0.1.24"
 "#;
     let error = check_lock(lock).expect_err("duplicate cores must be rejected");
     assert!(
@@ -492,7 +521,7 @@ fn lock_with_mixed_gpui_fast_family_versions_is_rejected() {
         r#"
 [[package]]
 name = "gpui-fast-linux"
-version = "0.1.24"
+version = "0.1.26"
 "#,
     );
     let error = check_lock(&lock).expect_err("a mismatched platform crate must be rejected");
@@ -508,11 +537,11 @@ fn lock_with_stale_gpui_fast_platform_crate_is_rejected() {
         r#"
 [[package]]
 name = "gpui-fast-linux"
-version = "0.1.22"
+version = "0.1.24"
 "#,
     );
-    let error = check_lock(&lock).expect_err("0.1.22 must be rejected");
-    assert!(error.contains("0.1.23+"), "unexpected error: {error}");
+    let error = check_lock(&lock).expect_err("0.1.24 must be rejected");
+    assert!(error.contains("0.1.25+"), "unexpected error: {error}");
 }
 
 #[test]
@@ -520,34 +549,34 @@ fn lock_with_newer_gpui_fast_minor_is_rejected() {
     let lock = r#"
 [[package]]
 name = "gpui-kit"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "gpui-fps"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "gpui-base"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "gpui-component"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "gpui-component-macros"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "gpui-kit-assets"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "gpui-fast"
 version = "0.2.0"
 "#;
     let error = check_lock(lock).expect_err("gpui-fast 0.2 is a breaking core change");
-    assert!(error.contains("0.1.23+"), "unexpected error: {error}");
+    assert!(error.contains("0.1.25+"), "unexpected error: {error}");
 }
 
 /// Recursively collect every `.rs` file under `directory`.
@@ -1083,8 +1112,8 @@ fn vendored_gpui_fast_matches_the_locked_version() {
         "vendor/gpui-fast drifted from Cargo.lock; re-vendor the exact upstream version"
     );
     assert_eq!(
-        locked, "0.1.23",
-        "the vendored patch targets upstream 0.1.23"
+        locked, "0.1.25",
+        "the vendored patch targets upstream 0.1.25"
     );
 
     let blocks = lock_package_blocks(&lock, "gpui-fast");
